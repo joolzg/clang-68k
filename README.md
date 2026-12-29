@@ -44,6 +44,19 @@ The default code model reaches data with 16-bit offsets, which overflow in large
 programs. `-fno-pic -Xclang -mcmodel=large` avoids that. The compiler uses the
 FPU only to return `float` and `double`; `libclang_softfp.a` has the arithmetic.
 
+C++ exceptions work on Linux since patch 0016. There is no C++ library or exception
+support for a bare 68000: use `-fno-exceptions -fno-rtti` there.
+
+### Listing with the C source
+
+`-g` does not change the code, so a listing shows what really runs:
+
+    install/bin/clang --target=m68k-linux-gnu -mcpu=68000 -O2 -gdwarf-4 -ffreestanding \
+      -fno-pic -Xclang -mcmodel=large -c game.c
+    m68k-linux-gnu-objdump -d -S -m m68k:68000 game.o
+
+Plain `-g` works as well, but GNU objdump then reports a harmless "DWARF error".
+
 ## Compared with gcc
 
 Two Atari ST games in C and assembly, built by gcc 16.2 and by this clang with the
@@ -152,7 +165,8 @@ With a limit of 200 seconds they pass on both CPUs at -O0 and -O2.
 
 The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
 [Musashi](https://github.com/kstenerud/Musashi), and a gcc that supports `-m68000`:
-see the comments at the top of the scripts.
+see [HANDOVER.md](HANDOVER.md), which also explains how to change the compiler and
+what is planned.
 
 ## Known problems
 
