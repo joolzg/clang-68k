@@ -53,18 +53,18 @@ in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
 |---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 23348 | -14.9% |
-| Galaga, C code only (bytes) | 64328 | 54712 | -14.9% |
-| Phoenix, code and constants (bytes) | 74548 | 70988 | -4.8% |
-| Galaga, code and constants (bytes) | 106728 | 98116 | -8.1% |
-| Phoenix, cycles per frame without key presses | 56340 | 57472 | +2.0% |
-| Galaga, cycles per frame without key presses | 116570 | 120055 | +3.0% |
-| Phoenix, cycles per frame, whole run with key presses | 86151 | 92109 | +6.9% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 172982 | +6.2% |
+| Phoenix, C code only (bytes) | 27424 | 22960 | -16.3% |
+| Galaga, C code only (bytes) | 64328 | 54050 | -16.0% |
+| Phoenix, code and constants (bytes) | 74548 | 70600 | -5.3% |
+| Galaga, code and constants (bytes) | 106728 | 97460 | -8.7% |
+| Phoenix, cycles per frame without key presses | 56340 | 57324 | +1.7% |
+| Galaga, cycles per frame without key presses | 116570 | 118150 | +1.4% |
+| Phoenix, cycles per frame, whole run with key presses | 86151 | 90334 | +4.9% |
+| Galaga, cycles per frame, whole run with key presses | 162820 | 168534 | +3.5% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
-key presses leave out the first 150 frames. Clang does not use `dbra` or
-auto-increment addressing in loops yet, which costs time in the busiest loops of Phoenix.
+key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
+where possible, but `dbra` only if the counter is tested at the end of the loop.
 
 At -O1 and -O2 this clang inlines less than on other targets, and unrolls loops only
 if the code hardly grows. `-O3`, or `inline` on a function, gives speed priority.
@@ -85,13 +85,14 @@ this repository.
 | 0008 | Loads that extend read too much memory; wrong zero extension in address registers; `va_arg` of `double`; `float` and `double` results of library functions; instructions that a 68000 does not have; `move` from `%sr`, which is privileged on later CPUs |
 | 0009 | Calls and structure layout did not match gcc, and returning a struct could overwrite the caller's variables; size and speed of the code |
 | 0010 | Larger code than gcc; the disassembler could read behind the end of a section |
+| 0011 | Loops without `dbra` and auto-increment addressing; slow shifts by 9 to 15 bits on the 68000 |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0010 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0011 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 183 of 183 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 185 of 185 pass. The expected
   output of about 70 of them was regenerated, because the code is different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2 and -Os for 68020
   and 68040: 32 of 32 pass.
@@ -101,8 +102,8 @@ been submitted upstream.
 
 | | 68000 -O0 | 68000 -O2 | 68020 -O0 | 68020 -O2 |
 |---|---|---|---|---|
-| Pass | 1525 | 1530 | 1587 | 1579 |
-| Rejected by clang, mostly GCC-only extensions | 55 | 58 | 63 | 62 |
+| Pass | 1526 | 1530 | 1592 | 1579 |
+| Rejected by clang, mostly GCC-only extensions | 54 | 58 | 58 | 62 |
 | Skipped, also fails with gcc here | 88 | 89 | 23 | 34 |
 | Compiler error or crash | 14 | 11 | 16 | 11 |
 | Runs but gives a wrong result | 16 | 13 | 12 | 16 |
@@ -110,9 +111,9 @@ been submitted upstream.
 
 Not every wrong result is a compiler bug: some programs need flags such as
 `-fwrapv` that the scripts do not pass, or rely on GCC-specific behaviour. The
-rest have not all been investigated. The rejections include `memclr` and
+rest have not all been investigated. The rejections include some of `memclr` and
 `memcpy-a1` to `-a8`, which took longer than the 20-second limit on a busy machine.
-With more time they pass on the 68000, and at -O0 on the 68020 (-O2 not repeated).
+With a limit of 200 seconds they pass on both CPUs at -O0 and -O2.
 
 The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
 [Musashi](https://github.com/kstenerud/Musashi), and a gcc that supports `-m68000`:

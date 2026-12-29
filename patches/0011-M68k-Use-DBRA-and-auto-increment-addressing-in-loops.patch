@@ -1,0 +1,1816 @@
+From 282b7fcff00609734f523068bb59f18dc3ffdfe7 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:55:19 +0100
+Subject: [PATCH] [M68k] Use DBRA and auto-increment addressing in loops
+
+- M68kLoopCounter gives loops with a known count of up to 65536 a 16-bit
+  counter that ends with a borrow, which becomes DBRA.
+- LSR prefers post-incremented addresses. M68kAutoIncrement merges the
+  pointer steps into (An)+ and -(An), M68kPointerSteps prepares that before
+  register allocation.
+- ADD, SUB, AND, OR, CMP, TST and CLR with these addressing modes.
+- LEA merged into an indexed address, CMPA for pointers.
+- On CPUs without a barrel shifter, a shift by 9 to 15 whose other bits are
+  masked out is a rotation of the word in the other direction. Shifts of a
+  zero-extended byte use word size.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/M68k/CMakeLists.txt           |   3 +
+ llvm/lib/Target/M68k/M68k.h                   |  12 +
+ llvm/lib/Target/M68k/M68kAutoIncrement.cpp    | 530 ++++++++++++++++++
+ llvm/lib/Target/M68k/M68kExpandPseudo.cpp     |   6 +
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     |  57 ++
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  25 +-
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   |  37 +-
+ llvm/lib/Target/M68k/M68kInstrControl.td      |  18 +
+ llvm/lib/Target/M68k/M68kLoopCounter.cpp      | 171 ++++++
+ llvm/lib/Target/M68k/M68kLoopCounter.h        |  24 +
+ llvm/lib/Target/M68k/M68kPeephole.cpp         | 157 +++++-
+ llvm/lib/Target/M68k/M68kTargetMachine.cpp    |  18 +-
+ .../lib/Target/M68k/M68kTargetTransformInfo.h |  28 +
+ .../CodeGen/M68k/Data/address-reg-extend.ll   |  15 +-
+ llvm/test/CodeGen/M68k/PR57660.ll             |   5 +-
+ llvm/test/CodeGen/M68k/code-size.ll           |   2 +-
+ llvm/test/CodeGen/M68k/late-peephole.ll       |   4 +-
+ llvm/test/CodeGen/M68k/loops.ll               | 240 ++++++++
+ llvm/test/CodeGen/M68k/pipeline.ll            |   5 +
+ llvm/test/CodeGen/M68k/shift-mask.ll          |  51 ++
+ 20 files changed, 1381 insertions(+), 27 deletions(-)
+ create mode 100644 llvm/lib/Target/M68k/M68kAutoIncrement.cpp
+ create mode 100644 llvm/lib/Target/M68k/M68kLoopCounter.cpp
+ create mode 100644 llvm/lib/Target/M68k/M68kLoopCounter.h
+ create mode 100644 llvm/test/CodeGen/M68k/loops.ll
+ create mode 100644 llvm/test/CodeGen/M68k/shift-mask.ll
+
+diff --git a/llvm/lib/Target/M68k/CMakeLists.txt b/llvm/lib/Target/M68k/CMakeLists.txt
+index ef8f31545..7f36686db 100644
+--- a/llvm/lib/Target/M68k/CMakeLists.txt
++++ b/llvm/lib/Target/M68k/CMakeLists.txt
+@@ -24,6 +24,7 @@ add_llvm_target(M68kCodeGen
+   GISel/M68kLegalizerInfo.cpp
+   GISel/M68kRegisterBankInfo.cpp
+   M68kAsmPrinter.cpp
++  M68kAutoIncrement.cpp
+   M68kCCRCopies.cpp
+   M68kCollapseMOVEMPass.cpp
+   M68kExpandPseudo.cpp
+@@ -31,6 +32,7 @@ add_llvm_target(M68kCodeGen
+   M68kInstrInfo.cpp
+   M68kISelLowering.cpp
+   M68kISelDAGToDAG.cpp
++  M68kLoopCounter.cpp
+   M68kMachineFunction.cpp
+   M68kMCInstLower.cpp
+   M68kPeephole.cpp
+@@ -54,6 +56,7 @@ add_llvm_target(M68kCodeGen
+   Support
+   Target
+   TargetParser
++  TransformUtils
+ 
+   ADD_TO_COMPONENT
+   M68k
+diff --git a/llvm/lib/Target/M68k/M68k.h b/llvm/lib/Target/M68k/M68k.h
+index dc5ac364b..645c1d649 100644
+--- a/llvm/lib/Target/M68k/M68k.h
++++ b/llvm/lib/Target/M68k/M68k.h
+@@ -45,6 +45,15 @@ FunctionPass *createM68kCollapseMOVEMPass();
+ /// Return a pass that replaces instructions by shorter and faster ones.
+ FunctionPass *createM68kPeepholePass();
+ 
++/// Count loops in the way DBRA does.
++FunctionPass *createM68kLoopCounterPass();
++
++/// Keep the pointers of loops in one address register.
++FunctionPass *createM68kPointerStepsPass();
++
++/// Use the addressing modes (An)+ and -(An).
++FunctionPass *createM68kAutoIncrementPass();
++
+ /// Test a result again instead of saving CCR.
+ FunctionPass *createM68kCCRCopiesPass();
+ 
+@@ -59,6 +68,9 @@ void initializeM68kGlobalBaseRegPass(PassRegistry &);
+ void initializeM68kCollapseMOVEMPass(PassRegistry &);
+ void initializeM68kPeepholePass(PassRegistry &);
+ void initializeM68kCCRCopiesPass(PassRegistry &);
++void initializeM68kLoopCounterPass(PassRegistry &);
++void initializeM68kAutoIncrementPass(PassRegistry &);
++void initializeM68kPointerStepsPass(PassRegistry &);
+ 
+ } // namespace llvm
+ 
+diff --git a/llvm/lib/Target/M68k/M68kAutoIncrement.cpp b/llvm/lib/Target/M68k/M68kAutoIncrement.cpp
+new file mode 100644
+index 000000000..b379ed5fd
+--- /dev/null
++++ b/llvm/lib/Target/M68k/M68kAutoIncrement.cpp
+@@ -0,0 +1,530 @@
++//===-- M68kAutoIncrement.cpp - Use (An)+ and -(An) -------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// Uses the addressing modes that change the address register, if consecutive
++/// memory is accessed before the register changes or is not used any more:
++///
++///   move.b (%a0),%d0 ; addq.l #1,%a0            ->  move.b (%a0)+,%d0
++///   move.w (%a0),%d0 ; move.w (2,%a0),%d1       ->  move.w (%a0)+,%d0
++///                                                   move.w (%a0)+,%d1
++///   move.b (-1,%a0),%d0 ; subq.l #1,%a0         ->  move.b -(%a0),%d0
++///
++/// A loop that goes backwards can start with a higher address:
++///
++///         loop: move.b (%a0),%d0 ; subq.l #1,%a0 ; dbra %d1,loop
++///   ->    addq.l #1,%a0 ; loop: move.b -(%a0),%d0 ; dbra %d1,loop
++///
++/// Runs after register allocation, before the peephole optimizations.
++///
++/// M68kPointerSteps prepares this before register allocation: a pointer that is
++/// changed in a loop stays in one address register.
++///
++//===----------------------------------------------------------------------===//
++
++#include "M68k.h"
++#include "M68kInstrInfo.h"
++#include "M68kSubtarget.h"
++
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/CodeGen/LiveRegUnits.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineRegisterInfo.h"
++
++#include <optional>
++
++using namespace llvm;
++
++#define DEBUG_TYPE "m68k-auto-increment"
++#define PASS_NAME "M68k auto-increment addressing"
++
++namespace {
++
++/// A memory operand (An) or (d16,An) of an instruction.
++struct Form {
++  unsigned Opcode;
++  unsigned Base; // Number of the operand An. d16 is the one before it.
++  bool HasDisp;
++  unsigned Size;     // In bytes
++  unsigned Inc, Dec; // The same instruction with (An)+ and -(An)
++  unsigned WithDisp; // and with (d16,An)
++};
++
++struct Access {
++  MachineInstr *MI;
++  const Form *F;
++  int64_t Disp;
++};
++
++class M68kAutoIncrement : public MachineFunctionPass {
++public:
++  static char ID;
++  M68kAutoIncrement() : MachineFunctionPass(ID) {}
++  bool runOnMachineFunction(MachineFunction &MF) override;
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesCFG();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++private:
++  const M68kInstrInfo *TII;
++  const M68kRegisterInfo *TRI;
++
++  bool change(ArrayRef<Access> Accesses, MCRegister Reg,
++              MachineInstr *Step) const;
++  bool runOnRegister(MachineBasicBlock &MBB, MCRegister Reg,
++                     bool IsLiveOut) const;
++  bool changeLoop(MachineBasicBlock &MBB, MCRegister Reg) const;
++};
++
++char M68kAutoIncrement::ID = 0;
++} // end anonymous namespace
++
++INITIALIZE_PASS(M68kAutoIncrement, DEBUG_TYPE, PASS_NAME, false, false)
++
++FunctionPass *llvm::createM68kAutoIncrementPass() {
++  return new M68kAutoIncrement();
++}
++
++// The operand starts at number OP.
++#define FORMS(NAME, SUFFIX, OP, SIZE)                                          \
++  {M68k::NAME##j##SUFFIX,                                                      \
++   OP,                                                                         \
++   false,                                                                      \
++   SIZE / 8,                                                                   \
++   M68k::NAME##o##SUFFIX,                                                      \
++   M68k::NAME##e##SUFFIX,                                                      \
++   M68k::NAME##p##SUFFIX},                                                     \
++  {                                                                            \
++    M68k::NAME##p##SUFFIX, OP + 1, true, SIZE / 8, M68k::NAME##o##SUFFIX,      \
++        M68k::NAME##e##SUFFIX, M68k::NAME##p##SUFFIX                           \
++  }
++
++static const Form Forms[] = {
++#define FOR_SIZE(N)                                                            \
++  /* Register <- memory */                                                     \
++  FORMS(MOV##N##d, , 1, N), FORMS(ADD##N##d, , 2, N),                          \
++      FORMS(SUB##N##d, , 2, N), FORMS(AND##N##d, , 2, N),                      \
++      FORMS(OR##N##d, , 2, N), FORMS(CMP##N##d, , 1, N), /* Memory <- */       \
++      FORMS(MOV##N, d, 0, N), FORMS(MOV##N, i, 0, N), FORMS(MOV##N, j, 0, N),  \
++      FORMS(MOV##N, p, 0, N), FORMS(MOV##N, o, 0, N), FORMS(MOV##N, e, 0, N),  \
++      FORMS(MOV##N, f, 0, N), FORMS(MOV##N, b, 0, N), FORMS(MOV##N, k, 0, N),  \
++      FORMS(MOV##N, q, 0, N), /* Memory <- memory, the source */               \
++      FORMS(MOV##N##j, , 1, N), FORMS(MOV##N##o, , 1, N),                      \
++      FORMS(MOV##N##e, , 1, N), FORMS(MOV##N##b, , 1, N),                      \
++      FORMS(MOV##N##p, , 2, N), FORMS(MOV##N##f, , 3, N), /* Test */           \
++      {M68k::CMP##N##ji, 1, false, N / 8, M68k::CMP##N##oi, M68k::CMP##N##ei,  \
++       M68k::CMP##N##pi},                                                      \
++  {                                                                            \
++    M68k::CMP##N##pi, 2, true, N / 8, M68k::CMP##N##oi, M68k::CMP##N##ei,      \
++        M68k::CMP##N##pi                                                       \
++  }
++    FOR_SIZE(8),     FOR_SIZE(16),    FOR_SIZE(32),
++#undef FOR_SIZE
++#define FOR_ADDRESS(N)                                                         \
++  FORMS(MOV##N##r, , 1, N), FORMS(MOV##N##a, , 1, N), FORMS(MOV##N, r, 0, N),  \
++      FORMS(MOV##N, a, 0, N)
++    FOR_ADDRESS(16), FOR_ADDRESS(32),
++#undef FOR_ADDRESS
++};
++#undef FORMS
++
++/// If \p MI uses \p Reg for nothing but one memory operand, return it.
++static std::optional<Access> getAccess(MachineInstr &MI, Register Reg,
++                                       const M68kRegisterInfo *TRI) {
++  static const DenseMap<unsigned, SmallVector<const Form *, 2>> Table = [] {
++    DenseMap<unsigned, SmallVector<const Form *, 2>> T;
++    for (const Form &F : Forms)
++      T[F.Opcode].push_back(&F);
++    return T;
++  }();
++  auto Found = Table.find(MI.getOpcode());
++  if (Found == Table.end())
++    return std::nullopt;
++  unsigned Count = 0;
++  for (const MachineOperand &MO : MI.operands())
++    Count +=
++        MO.isReg() && MO.getReg() &&
++        (MO.getReg() == Reg || (Reg.isPhysical() && MO.getReg().isPhysical() &&
++                                TRI->regsOverlap(MO.getReg(), Reg)));
++  if (Count != 1)
++    return std::nullopt;
++  for (const Form *F : Found->second) {
++    const MachineOperand &Base = MI.getOperand(F->Base);
++    if (!Base.isReg() || Base.getReg() != Reg)
++      continue;
++    if (!F->HasDisp)
++      return Access{&MI, F, 0};
++    const MachineOperand &Disp = MI.getOperand(F->Base - 1);
++    if (!Disp.isImm())
++      return std::nullopt;
++    return Access{&MI, F, Disp.getImm()};
++  }
++  return std::nullopt;
++}
++
++static void changeForm(const Access &A, MCRegister Reg, bool IsInc, bool IsDead,
++                       const M68kInstrInfo *TII) {
++  MachineInstr &MI = *A.MI;
++  MI.getOperand(A.F->Base).setIsKill(false);
++  if (A.F->HasDisp)
++    MI.removeOperand(A.F->Base - 1);
++  MI.setDesc(TII->get(IsInc ? A.F->Inc : A.F->Dec));
++  MI.addOperand(MachineOperand::CreateReg(Reg, /*isDef=*/true, /*isImp=*/true,
++                                          /*isKill=*/false, IsDead));
++}
++
++/// The constant that \p MI adds to \p Reg, or 0.
++static int64_t getStep(const MachineInstr &MI, MCRegister Reg) {
++  unsigned Opc = MI.getOpcode();
++  if ((Opc != M68k::ADD32ai && Opc != M68k::SUB32ai) ||
++      MI.getOperand(0).getReg() != Reg || !MI.getOperand(2).isImm())
++    return 0;
++  int64_t Imm = SignExtend64<32>(MI.getOperand(2).getImm());
++  return Opc == M68k::ADD32ai ? Imm : -Imm;
++}
++
++/// Change the last of \p Accesses that are consecutive. After them \p Step
++/// changes \p Reg, or its value is not used any more if there is no \p Step.
++bool M68kAutoIncrement::change(ArrayRef<Access> Accesses, MCRegister Reg,
++                               MachineInstr *Step) const {
++  int64_t Total = Step ? getStep(*Step, Reg) : 0;
++  for (bool IsInc : {true, false}) {
++    if (Step && (Total > 0) != IsInc)
++      continue;
++    for (ArrayRef<Access> Rest = Accesses; !Rest.empty();
++         Rest = Rest.drop_front()) {
++      int64_t Offset = 0;
++      unsigned Saved = 0;
++      bool Fits = true;
++      for (const Access &A : Rest) {
++        if (!IsInc)
++          Offset -= A.F->Size;
++        Fits &= A.Disp == Offset;
++        if (IsInc)
++          Offset += A.F->Size;
++        Saved += A.Disp != 0;
++      }
++      if (!Fits || (Step && std::abs(Offset) > std::abs(Total)))
++        continue;
++      if (Step && Offset == Total)
++        ++Saved;
++      if (!Saved)
++        return false;
++      for (const Access &A : Rest)
++        changeForm(A, Reg, IsInc, !Step && &A == &Rest.back(), TII);
++      if (Step && Offset == Total) {
++        Step->eraseFromParent();
++      } else if (Step) {
++        Step->setDesc(TII->get(IsInc ? M68k::ADD32ai : M68k::SUB32ai));
++        Step->getOperand(2).setImm(std::abs(Total - Offset));
++      }
++      return true;
++    }
++  }
++  return false;
++}
++
++bool M68kAutoIncrement::runOnRegister(MachineBasicBlock &MBB, MCRegister Reg,
++                                      bool IsLiveOut) const {
++  bool Changed = false;
++  SmallVector<Access, 8> Accesses;
++  // A change of the register that the next accesses could do: a subtraction
++  // before the first one, or an addition of what they use with negative
++  // offsets.
++  MachineInstr *Early = nullptr;
++  int64_t EarlyOffset = 0;
++  SmallVector<Access, 4> EarlyAccesses;
++  for (MachineInstr &MI : make_early_inc_range(MBB)) {
++    if (MI.isDebugInstr())
++      continue;
++    bool Reads = MI.readsRegister(Reg, TRI);
++    bool Writes = MI.modifiesRegister(Reg, TRI);
++    if (!Reads && !Writes)
++      continue;
++    if (int64_t Step = getStep(MI, Reg)) {
++      bool Done = change(Accesses, Reg, &MI);
++      Changed |= Done;
++      Accesses.clear();
++      EarlyAccesses.clear();
++      Early = Done ? nullptr : &MI;
++      EarlyOffset = Step < 0 ? 0 : -Step;
++      continue;
++    }
++    if (auto A = getAccess(MI, Reg, TRI)) {
++      Accesses.push_back(*A);
++      if (!Early)
++        continue;
++      if (A->Disp != EarlyOffset) {
++        Early = nullptr;
++        continue;
++      }
++      EarlyAccesses.push_back(*A);
++      int64_t Step = getStep(*Early, Reg);
++      EarlyOffset += A->F->Size;
++      if (Step > 0 && EarlyOffset < 0)
++        continue; // More of them are needed.
++      if (Step > 0 ? EarlyOffset == 0 : Step == -int64_t(A->F->Size)) {
++        for (const Access &E : EarlyAccesses)
++          changeForm(E, Reg, /*IsInc=*/Step > 0, /*IsDead=*/false, TII);
++        Early->eraseFromParent();
++        Accesses.clear();
++        Changed = true;
++      }
++      Early = nullptr;
++      continue;
++    }
++    if (!Reads)
++      Changed |= change(Accesses, Reg, nullptr);
++    Accesses.clear();
++    Early = nullptr;
++  }
++  if (!IsLiveOut)
++    Changed |= change(Accesses, Reg, nullptr);
++  return Changed;
++}
++
++/// Use -(An) in a loop of one block that subtracts after the access.
++bool M68kAutoIncrement::changeLoop(MachineBasicBlock &MBB,
++                                   MCRegister Reg) const {
++  if (!MBB.isSuccessor(&MBB) || MBB.pred_size() != 2 || MBB.isEHPad())
++    return false;
++  MachineBasicBlock *Before = *MBB.pred_begin();
++  if (Before == &MBB)
++    Before = *std::next(MBB.pred_begin());
++  // Nothing else may see the different value.
++  for (MachineBasicBlock *From : {Before, &MBB})
++    for (MachineBasicBlock *Succ : From->successors())
++      if (Succ != &MBB && Succ->isLiveIn(Reg))
++        return false;
++
++  MachineInstr *Step = nullptr;
++  std::optional<Access> A;
++  for (MachineInstr &MI : MBB) {
++    if (MI.isDebugInstr() ||
++        (!MI.readsRegister(Reg, TRI) && !MI.modifiesRegister(Reg, TRI)))
++      continue;
++    if (Step)
++      return false;
++    if (!A) {
++      A = getAccess(MI, Reg, TRI);
++      if (!A || A->Disp != 0)
++        return false;
++    } else if (getStep(MI, Reg) == -int64_t(A->F->Size)) {
++      Step = &MI;
++    } else {
++      return false;
++    }
++  }
++  if (!Step)
++    return false;
++  // Add to the last constant if there is one.
++  MachineInstr *Last = nullptr;
++  for (MachineInstr &MI : reverse(*Before))
++    if (MI.readsRegister(Reg, TRI) || MI.modifiesRegister(Reg, TRI)) {
++      Last = &MI;
++      break;
++    }
++  if (Last && Last->isTerminator())
++    return false;
++  if (int64_t Start = Last ? getStep(*Last, Reg) : 0) {
++    Start += A->F->Size;
++    if (Start) {
++      Last->setDesc(TII->get(M68k::ADD32ai));
++      Last->getOperand(2).setImm(Start);
++    } else {
++      Last->eraseFromParent();
++    }
++  } else {
++    BuildMI(*Before, Before->getFirstTerminator(), Step->getDebugLoc(),
++            TII->get(M68k::ADD32ai), Reg)
++        .addReg(Reg)
++        .addImm(A->F->Size);
++  }
++  changeForm(*A, Reg, /*IsInc=*/false, /*IsDead=*/false, TII);
++  Step->eraseFromParent();
++  return true;
++}
++
++bool M68kAutoIncrement::runOnMachineFunction(MachineFunction &MF) {
++  if (skipFunction(MF.getFunction()))
++    return false;
++  const M68kSubtarget &STI = MF.getSubtarget<M68kSubtarget>();
++  TII = STI.getInstrInfo();
++  TRI = STI.getRegisterInfo();
++  const MachineRegisterInfo &MRI = MF.getRegInfo();
++
++  bool Changed = false;
++  for (MachineBasicBlock &MBB : MF) {
++    LiveRegUnits LiveOut(*TRI);
++    LiveOut.addLiveOuts(MBB);
++    for (MCRegister Reg :
++         {M68k::A0, M68k::A1, M68k::A2, M68k::A3, M68k::A4, M68k::A5, M68k::A6})
++      if (!MRI.isReserved(Reg))
++        Changed |= changeLoop(MBB, Reg) ||
++                   runOnRegister(MBB, Reg, !LiveOut.available(Reg));
++  }
++  return Changed;
++}
++
++//===----------------------------------------------------------------------===//
++// M68kPointerSteps
++//===----------------------------------------------------------------------===//
++
++namespace {
++class M68kPointerSteps : public MachineFunctionPass {
++public:
++  static char ID;
++  M68kPointerSteps() : MachineFunctionPass(ID) {}
++  bool runOnMachineFunction(MachineFunction &MF) override;
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesCFG();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++private:
++  const M68kInstrInfo *TII;
++  const M68kRegisterInfo *TRI;
++  MachineRegisterInfo *MRI;
++
++  bool changeLaterUses(MachineInstr &Add) const;
++  bool useAddressRegister(MachineInstr &Add) const;
++};
++
++char M68kPointerSteps::ID = 0;
++} // end anonymous namespace
++
++INITIALIZE_PASS(M68kPointerSteps, "m68k-pointer-steps",
++                "M68k pointers in loops", false, false)
++
++FunctionPass *llvm::createM68kPointerStepsPass() {
++  return new M68kPointerSteps();
++}
++
++/// If the old value is only used for memory after \p Add, use the new one
++/// there, so that both can have the same register.
++bool M68kPointerSteps::changeLaterUses(MachineInstr &Add) const {
++  Register Old = Add.getOperand(1).getReg(), New = Add.getOperand(0).getReg();
++  int64_t Step = Add.getOperand(2).getImm();
++  SmallPtrSet<MachineInstr *, 8> Users;
++  for (MachineInstr &MI : MRI->use_nodbg_instructions(Old)) {
++    if (&MI != &Add && (MI.isPHI() || MI.getParent() != Add.getParent()))
++      return false;
++    Users.insert(&MI);
++  }
++  SmallVector<Access, 4> Later;
++  for (auto I = std::next(Add.getIterator()); I != Add.getParent()->end();
++       ++I) {
++    if (I->isDebugInstr() || !Users.contains(&*I))
++      continue;
++    auto A = getAccess(*I, Old, TRI);
++    if (!A || !isInt<16>(A->Disp - Step))
++      return false;
++    Later.push_back(*A);
++  }
++  if (Later.empty())
++    return false;
++  for (const Access &A : Later) {
++    MachineInstr &MI = *A.MI;
++    // Make the instruction again, an operand has to be inserted.
++    auto MIB =
++        BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), TII->get(A.F->WithDisp));
++    unsigned Disp = A.F->HasDisp ? A.F->Base - 1 : A.F->Base;
++    for (unsigned N = 0; N != MI.getNumExplicitOperands(); ++N) {
++      if (N == Disp)
++        MIB.addImm(A.Disp - Step);
++      if (N == A.F->Base)
++        MIB.addReg(New);
++      else if (N != Disp)
++        MIB.add(MI.getOperand(N));
++    }
++    // CCR
++    for (const MachineOperand &MO : MI.implicit_operands())
++      if (MO.isReg() && MO.isDef() && MO.isDead())
++        MIB->addRegisterDead(MO.getReg(), TRI);
++    MIB.cloneMemRefs(MI).setMIFlags(MI.getFlags());
++    MI.eraseFromParent();
++  }
++  MRI->clearKillFlags(New);
++  MRI->clearKillFlags(Old);
++  return true;
++}
++
++/// The result goes back to the address register. Do not calculate it in a data
++/// register because of another use, that gets a copy.
++bool M68kPointerSteps::useAddressRegister(MachineInstr &Add) const {
++  Register New = Add.getOperand(0).getReg();
++  if (MRI->getRegClass(Add.getOperand(1).getReg()) != &M68k::AR32RegClass ||
++      MRI->getRegClass(New) == &M68k::AR32RegClass)
++    return false;
++  SmallVector<MachineOperand *, 4> Copies;
++  for (MachineOperand &MO : MRI->use_operands(New)) {
++    MachineInstr &MI = *MO.getParent();
++    if (MI.isDebugInstr())
++      continue;
++    if (MI.isPHI()) {
++      if (MRI->getRegClass(MI.getOperand(0).getReg()) == &M68k::DR32RegClass)
++        return false;
++      continue;
++    }
++    if (!MO.getSubReg() && MI.isCopy())
++      continue;
++    if (!MO.getSubReg() && !MO.isTied()) {
++      const TargetRegisterClass *RC =
++          MI.getRegClassConstraint(MO.getOperandNo(), TII, TRI);
++      if (RC && RC->hasSubClassEq(&M68k::AR32RegClass))
++        continue;
++    }
++    if (MO.isTied() || MI.getParent() != Add.getParent())
++      return false;
++    Copies.push_back(&MO);
++  }
++  MRI->setRegClass(New, &M68k::AR32RegClass);
++  MRI->clearKillFlags(New);
++  for (MachineOperand *MO : Copies) {
++    MachineInstr &MI = *MO->getParent();
++    Register Copy = MRI->createVirtualRegister(&M68k::DR32RegClass);
++    BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), TII->get(TargetOpcode::COPY),
++            Copy)
++        .addReg(New);
++    MO->setReg(Copy);
++  }
++  return true;
++}
++
++bool M68kPointerSteps::runOnMachineFunction(MachineFunction &MF) {
++  if (skipFunction(MF.getFunction()))
++    return false;
++  const M68kSubtarget &STI = MF.getSubtarget<M68kSubtarget>();
++  TII = STI.getInstrInfo();
++  TRI = STI.getRegisterInfo();
++  MRI = &MF.getRegInfo();
++
++  // %new = %old + constant, and %old = phi(..., %new)
++  SmallVector<MachineInstr *, 16> Adds;
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : MBB) {
++      if ((MI.getOpcode() != M68k::ADD32xi &&
++           MI.getOpcode() != M68k::ADD32ai) ||
++          !MI.getOperand(2).isImm() || !MI.getOperand(1).getReg().isVirtual() ||
++          MI.getOperand(1).getSubReg())
++        continue;
++      MachineInstr *Phi = MRI->getUniqueVRegDef(MI.getOperand(1).getReg());
++      if (Phi && Phi->isPHI() &&
++          Phi->readsRegister(MI.getOperand(0).getReg(), TRI))
++        Adds.push_back(&MI);
++    }
++
++  bool Changed = false;
++  for (MachineInstr *Add : Adds) {
++    Changed |= useAddressRegister(*Add);
++    Changed |= changeLaterUses(*Add);
++  }
++  return Changed;
++}
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index 00cd6c4fb..c55ca735c 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -230,6 +230,12 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+   case M68k::MOVM32mp_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM32mp), /*IsRM=*/true);
+ 
++  case M68k::CMP32xr:
++    MI.setDesc(TII->get(
++        M68k::DR32RegClass.contains(MI.getOperand(1).getReg()) ? M68k::CMP32dr
++                                                               : M68k::CMP32ar));
++    return true;
++
+   case M68k::CMP32xi:
+     MI.setDesc(TII->get(
+         M68k::DR32RegClass.contains(MI.getOperand(1).getReg()) ? M68k::CMP32di
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 8424e8cf9..21d424285 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -284,6 +284,7 @@ private:
+   }
+ 
+   void Select(SDNode *N) override;
++  void PreprocessISelDAG() override;
+ 
+   // Insert instructions to initialize the global base register in the
+   // first MBB of the function.
+@@ -765,6 +766,62 @@ bool M68kDAGToDAGISel::matchWrapper(SDValue N, M68kISelAddressMode &AM) {
+ // Selectors
+ //===----------------------------------------------------------------------===//
+ 
++/// A shift takes 2 cycles per bit on a CPU without a barrel shifter, and more
++/// than 8 bits need a register for the number. If a mask selects bits of the low
++/// word, rotate this word in the other direction instead.
++/// This is not a DAG combine because the generic ones do the opposite.
++static SDValue rotateInsteadOfShift(SDNode *N, SelectionDAG &DAG) {
++  EVT VT = N->getValueType(0);
++  if (VT != MVT::i32 && VT != MVT::i16)
++    return SDValue();
++  SDValue Shift = N->getOperand(0);
++  auto *Mask = dyn_cast<ConstantSDNode>(N->getOperand(1));
++  bool IsLeft = Shift.getOpcode() == ISD::SHL;
++  if (!Mask || (!IsLeft && Shift.getOpcode() != ISD::SRL) || !Shift.hasOneUse())
++    return SDValue();
++  auto *Amount = dyn_cast<ConstantSDNode>(Shift.getOperand(1));
++  if (!Amount || Amount->getZExtValue() <= 8 || Amount->getZExtValue() > 15)
++    return SDValue();
++  unsigned Bits = Amount->getZExtValue();
++  uint64_t M = Mask->getZExtValue();
++  // The selected bits have to come from the low word, and stay in it.
++  if (IsLeft ? (M >> 16) || (M & maskTrailingOnes<uint64_t>(Bits))
++             : (M >> (16 - Bits)) != 0)
++    return SDValue();
++
++  SDLoc DL(N);
++  SDValue Src = Shift.getOperand(0);
++  if (VT == MVT::i32)
++    Src = DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, Src);
++  SDValue Rotate = DAG.getNode(IsLeft ? ISD::ROTR : ISD::ROTL, DL, MVT::i16, Src,
++                               DAG.getConstant(16 - Bits, DL, MVT::i16));
++  if (VT == MVT::i32)
++    Rotate = DAG.getNode(ISD::ANY_EXTEND, DL, VT, Rotate);
++  return DAG.getNode(ISD::AND, DL, VT, Rotate, N->getOperand(1));
++}
++
++void M68kDAGToDAGISel::PreprocessISelDAG() {
++  if (OptLevel == CodeGenOptLevel::None || Subtarget->atLeastM68020())
++    return;
++  bool Changed = false;
++  for (SelectionDAG::allnodes_iterator I = CurDAG->allnodes_begin();
++       I != CurDAG->allnodes_end();) {
++    SDNode *N = &*I++;
++    if (N->getOpcode() != ISD::AND || N->use_empty())
++      continue;
++    SDValue New = rotateInsteadOfShift(N, *CurDAG);
++    if (!New)
++      continue;
++    // The iterator must not point to a node that goes away.
++    --I;
++    CurDAG->ReplaceAllUsesOfValueWith(SDValue(N, 0), New);
++    ++I;
++    Changed = true;
++  }
++  if (Changed)
++    CurDAG->RemoveDeadNodes();
++}
++
+ void M68kDAGToDAGISel::Select(SDNode *Node) {
+   unsigned Opcode = Node->getOpcode();
+   SDLoc DL(Node);
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 2a7eb6bac..f69f0f675 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -2555,16 +2555,21 @@ SDValue M68kTargetLowering::LowerBRCOND(SDValue Op, SelectionDAG &DAG) const {
+   bool Inverted = false;
+ 
+   if (Cond.getOpcode() == ISD::SETCC) {
+-    // Check for setcc([su]{add,sub}o == 0).
+-    if (cast<CondCodeSDNode>(Cond.getOperand(2))->get() == ISD::SETEQ &&
+-        isNullConstant(Cond.getOperand(1)) &&
+-        Cond.getOperand(0).getResNo() == 1 &&
+-        (Cond.getOperand(0).getOpcode() == ISD::SADDO ||
+-         Cond.getOperand(0).getOpcode() == ISD::UADDO ||
+-         Cond.getOperand(0).getOpcode() == ISD::SSUBO ||
+-         Cond.getOperand(0).getOpcode() == ISD::USUBO)) {
+-      Inverted = true;
+-      Cond = Cond.getOperand(0);
++    // Check for setcc([su]{add,sub}o == 0), also with a mask that clears nothing
++    // because the result is 0 or 1.
++    SDValue Overflow = Cond.getOperand(0);
++    if (Overflow.getOpcode() == ISD::AND &&
++        isOneConstant(Overflow.getOperand(1)))
++      Overflow = Overflow.getOperand(0);
++    ISD::CondCode SetCC = cast<CondCodeSDNode>(Cond.getOperand(2))->get();
++    if ((SetCC == ISD::SETEQ || SetCC == ISD::SETNE) &&
++        isNullConstant(Cond.getOperand(1)) && Overflow.getResNo() == 1 &&
++        (Overflow.getOpcode() == ISD::SADDO ||
++         Overflow.getOpcode() == ISD::UADDO ||
++         Overflow.getOpcode() == ISD::SSUBO ||
++         Overflow.getOpcode() == ISD::USUBO)) {
++      Inverted = SetCC == ISD::SETEQ;
++      Cond = Overflow;
+     } else {
+       if (SDValue NewCond = LowerSETCC(Cond, DAG))
+         Cond = NewCond;
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 35db0eb98..e92967108 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -192,6 +192,19 @@ class MxBiArOp_MI<string MN, MxType TYPE,
+ } // mayLoad, mayStore
+ } // Defs = [CCR]
+ 
++// (An)+ and -(An) as the source, see M68kAutoIncrement.cpp
++multiclass MxBiArOp_AutoInc<string MN, SDNode NODE, bits<4> CMD> {
++  let isCodeGenOnly = 1, Pattern = [(null_frag)], Defs = [CCR],
++      Constraints = "$src = $dst" in
++  foreach SZ = [8, 16, 32] in {
++    defvar TYPE = !cast<MxType>("MxType"#SZ#"d");
++    def NAME#SZ#"do" : MxBiArOp_R_RM<MN, NODE, TYPE, TYPE.OOp, TYPE.JPat, CMD,
++                                     MxEncAddrMode_o<"opd">>;
++    def NAME#SZ#"de" : MxBiArOp_R_RM<MN, NODE, TYPE, TYPE.EOp, TYPE.JPat, CMD,
++                                     MxEncAddrMode_e<"opd">>;
++  }
++}
++
+ multiclass MxBiArOp_DF<string MN, SDNode NODE, bit isComm,
+                        bits<4> CMD, bits<4> CMDI> {
+ 
+@@ -389,7 +402,7 @@ multiclass MxTstClr<string MN, bits<8> CMD, bit IS_CLR> {
+       let Inst = (descend CMD, !cast<MxEncSize>("MxEncSize"#SZ).Value, 0b000,
+                           (operand "$dst", 3));
+     }
+-    foreach AM = ["p", "f", "j", "b"] in
++    foreach AM = ["p", "f", "j", "b", "o", "e"] in
+     let mayLoad = 1, mayStore = IS_CLR in
+     def NAME#SZ#AM
+         : MxInst<(outs), (ins !cast<MxOpBundle>("MxOp"#SZ#"AddrMode_"#AM).Op:$dst),
+@@ -474,6 +487,10 @@ defm SUBX : MxBiArOp_RFF<"subx", MxSubX, 0, 0x9>;
+ 
+ defm AND : MxBiArOp_DF<"and", MxAnd, 1, 0xC, 0x2>;
+ defm OR  : MxBiArOp_DF<"or",  MxOr,  1, 0x8, 0x0>;
++defm OR  : MxBiArOp_AutoInc<"or",  MxOr,  0x8>;
++defm AND : MxBiArOp_AutoInc<"and", MxAnd, 0xC>;
++defm ADD : MxBiArOp_AutoInc<"add", MxAdd, 0xD>;
++defm SUB : MxBiArOp_AutoInc<"sub", MxSub, 0x9>;
+ 
+ multiclass MxBiArOp_DF_EAd<string MN, SDNode NODE, bits<4> CMD, bits<4> CMDI> {
+   foreach SZ = [8, 16, 32] in {
+@@ -638,10 +655,19 @@ def CMP32ai : MxInst<(outs), (ins Mxi32imm:$imm, MxARD32:$reg),
+ }
+ // The register allocator chooses between CMPI and CMPA.
+ def CMP32xi : MxPseudo<(outs), (ins Mxi32imm:$imm, MxXRD32:$reg)>;
++def CMP32xr : MxPseudo<(outs), (ins MxXRD32:$lhs, MxXRD32:$rhs)>;
++def CMP32ar : MxInst<(outs), (ins MxXRD32:$lhs, MxARD32:$rhs),
++                     "cmpa.l\t$lhs, $rhs", []> {
++  let isCodeGenOnly = 1;
++  let Inst = (descend 0b1011, (operand "$rhs", 3), 0b111, 0b00,
++                      (operand "$lhs", 4));
++}
+ }
+ def Mxi32immNonZero : PatLeaf<(i32 imm), [{ return !N->isZero(); }]>;
+ let AddedComplexity = 1 in
+ def : Pat<(MxCmp Mxi32immNonZero:$imm, i32:$reg), (CMP32xi imm:$imm, $reg)>;
++let AddedComplexity = 1 in
++def : Pat<(MxCmp i32:$lhs, i32:$rhs), (CMP32xr $lhs, $rhs)>;
+ 
+ def CMP8dd : MxCmp_RR<MxType8d>;
+ foreach S = [16, 32] in {
+@@ -654,6 +680,15 @@ defm CMP8d  : MMxCmp_RM<MxType8d>;
+ defm CMP16d : MMxCmp_RM<MxType16d>;
+ defm CMP32d : MMxCmp_RM<MxType32d>;
+ 
++let isCodeGenOnly = 1, Pattern = [(null_frag)], Defs = [CCR], mayLoad = 1 in
++foreach S = [8, 16, 32] in {
++  defvar TYPE = !cast<MxType>("MxType"#S#"d");
++  def CMP#S#do : MxCmp_RM<TYPE, TYPE.OOp, TYPE.JPat, MxEncAddrMode_o<"mem">>;
++  def CMP#S#oi : MxCmp_MI<TYPE, TYPE.OOp, TYPE.JPat, MxEncAddrMode_o<"mem">>;
++  def CMP#S#ei : MxCmp_MI<TYPE, TYPE.EOp, TYPE.JPat, MxEncAddrMode_e<"mem">>;
++  def CMP#S#de : MxCmp_RM<TYPE, TYPE.EOp, TYPE.JPat, MxEncAddrMode_e<"mem">>;
++}
++
+ // cmp #imm, mem
+ defm CMP8  : MMxCmp_MI<MxType8d>;
+ defm CMP16 : MMxCmp_MI<MxType16d>;
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index a651be0c7..92b609019 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -245,6 +245,24 @@ def BRA32 : MxBra<MxBrTarget32, (descend 0b1111, 0b1111),
+ 
+ def : Pat<(br bb:$target), (BRA8 MxBrTarget8:$target)>;
+ 
++/// -------------------------------------------------
++///  F  E  D  C | B  A  9  8 | 7  6  5  4  3 | 2  1  0
++/// -------------------------------------------------
++///  0  1  0  1 | CONDITION  | 1  1  0  0  1 |  REG
++/// -------------------------------------------------
++///  16-BIT DISPLACEMENT
++/// -------------------------------------------------
++// Decrements the low word of the register and branches unless it is -1 then. CCR
++// does not change. This is made of SUB and BCC after register allocation.
++let isBranch = 1, isTerminator = 1, Constraints = "$src = $dst" in
++def DBRA : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxBrTarget16:$target),
++                  "dbra\t$dst, $target", []> {
++  let Inst = (ascend
++    (descend 0b0101, MxCCf.Value, 0b11001, (operand "$dst", 3)),
++    (operand "$target", 16, (encoder "encodePCRelImm<16>"))
++  );
++}
++
+ /// -------------------------------------------------
+ ///  F  E  D  C  B  A  9  8 | 7  6  5  4  3  2  1  0
+ /// -------------------------------------------------
+diff --git a/llvm/lib/Target/M68k/M68kLoopCounter.cpp b/llvm/lib/Target/M68k/M68kLoopCounter.cpp
+new file mode 100644
+index 000000000..25ee63bc5
+--- /dev/null
++++ b/llvm/lib/Target/M68k/M68kLoopCounter.cpp
+@@ -0,0 +1,171 @@
++//===-- M68kLoopCounter.cpp - Loop counters for DBRA ------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// Counts the iterations of a loop down in 16 bits, from the number of times
++/// the loop is repeated to below zero:
++///
++///   subq.w #1,%d0 ; bcc loop
++///
++/// The late peephole pass makes one DBRA of these, if they are still together
++/// and the counter is in a data register.
++///
++/// This is done after loop strength reduction. M68kTTIImpl::canSaveCmp tells it
++/// for which loops the comparison is going to disappear, so that it does not
++/// keep a variable for it.
++///
++//===----------------------------------------------------------------------===//
++
++#include "M68kLoopCounter.h"
++#include "M68k.h"
++
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/Analysis/ScalarEvolution.h"
++#include "llvm/Analysis/ScalarEvolutionExpressions.h"
++#include "llvm/Analysis/TargetTransformInfo.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++#include "llvm/Transforms/Utils/Local.h"
++#include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "m68k-loop-counter"
++#define PASS_NAME "M68k loop counters"
++
++CondBrInst *llvm::getM68kCountedLoopBranch(const Loop *L, ScalarEvolution &SE,
++                                           const SCEV **Count) {
++  BasicBlock *Latch = L->getLoopLatch();
++  if (!Latch || !L->getLoopPreheader() || !L->isLoopExiting(Latch))
++    return nullptr;
++  auto *Branch = dyn_cast<CondBrInst>(Latch->getTerminator());
++  if (!Branch || Branch->getSuccessor(0) == Branch->getSuccessor(1))
++    return nullptr;
++  auto *Cmp = dyn_cast<ICmpInst>(Branch->getCondition());
++  if (!Cmp || !Cmp->hasOneUse())
++    return nullptr;
++  const SCEV *Taken = SE.getExitCount(L, Latch);
++  if (isa<SCEVCouldNotCompute>(Taken) || !Taken->getType()->isIntegerTy() ||
++      Taken->getType()->getIntegerBitWidth() > 32 ||
++      SE.getUnsignedRangeMax(Taken).ugt(0xffff))
++    return nullptr;
++  if (Count)
++    *Count = Taken;
++  return Branch;
++}
++
++namespace {
++class M68kLoopCounter : public FunctionPass {
++public:
++  static char ID;
++  M68kLoopCounter() : FunctionPass(ID) {}
++
++  bool runOnFunction(Function &F) override;
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesCFG();
++    AU.addRequired<LoopInfoWrapperPass>();
++    AU.addRequired<ScalarEvolutionWrapperPass>();
++    AU.addRequired<TargetTransformInfoWrapperPass>();
++  }
++
++private:
++  bool addCounter(Loop *L, ScalarEvolution &SE, const TargetTransformInfo &TTI);
++};
++
++char M68kLoopCounter::ID = 0;
++} // end anonymous namespace
++
++INITIALIZE_PASS_BEGIN(M68kLoopCounter, DEBUG_TYPE, PASS_NAME, false, false)
++INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
++INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
++INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
++INITIALIZE_PASS_END(M68kLoopCounter, DEBUG_TYPE, PASS_NAME, false, false)
++
++FunctionPass *llvm::createM68kLoopCounterPass() {
++  return new M68kLoopCounter();
++}
++
++/// Is \p Cmp a comparison with zero of a variable that the loop needs anyway?
++/// Then SUBQ and BNE do it without another register.
++static bool isFreeCompare(ICmpInst *Cmp, const Loop *L) {
++  auto *Zero = dyn_cast<ConstantInt>(Cmp->getOperand(1));
++  auto *Next = dyn_cast<Instruction>(Cmp->getOperand(0));
++  // The variable itself has the value from before the subtraction, that is not
++  // what SUBQ compares.
++  if (!Zero || !Zero->isZero() || !Next || !L->contains(Next) ||
++      isa<PHINode>(Next))
++    return false;
++  for (User *U : Next->users()) {
++    if (U == Cmp)
++      continue;
++    auto *Phi = dyn_cast<PHINode>(U);
++    if (!Phi || Phi->getParent() != L->getHeader())
++      return true;
++    for (User *PhiUser : Phi->users())
++      if (PhiUser != Next)
++        return true;
++  }
++  return false;
++}
++
++bool M68kLoopCounter::addCounter(Loop *L, ScalarEvolution &SE,
++                                 const TargetTransformInfo &TTI) {
++  const SCEV *Taken;
++  CondBrInst *Branch = getM68kCountedLoopBranch(L, SE, &Taken);
++  if (!Branch)
++    return false;
++  auto *Cmp = cast<ICmpInst>(Branch->getCondition());
++  if (isFreeCompare(Cmp, L))
++    return false;
++
++  BasicBlock *Preheader = L->getLoopPreheader(), *Header = L->getHeader(),
++             *Latch = L->getLoopLatch();
++  Instruction *At = Preheader->getTerminator();
++  Type *CountTy = Type::getInt16Ty(Header->getContext());
++  Taken = SE.getTruncateOrZeroExtend(Taken, CountTy);
++  SCEVExpander Expander(SE, "dbra");
++  if (!Expander.isSafeToExpandAt(Taken, At) ||
++      Expander.isHighCostExpansion(Taken, L, 4, &TTI, At))
++    return false;
++  Value *Start = Expander.expandCodeFor(Taken, CountTy, At);
++
++  IRBuilder<> B(Header, Header->begin());
++  PHINode *Counter = B.CreatePHI(CountTy, 2, "dbra.count");
++  B.SetInsertPoint(Branch);
++  Value *Sub = B.CreateBinaryIntrinsic(Intrinsic::usub_with_overflow, Counter,
++                                       ConstantInt::get(CountTy, 1));
++  Value *Next = B.CreateExtractValue(Sub, 0, "dbra.next");
++  Value *Done = B.CreateExtractValue(Sub, 1, "dbra.done");
++  Counter->addIncoming(Start, Preheader);
++  Counter->addIncoming(Next, Latch);
++  Branch->setCondition(Done);
++  if (Branch->getSuccessor(0) == Header)
++    Branch->swapSuccessors();
++
++  SE.forgetLoop(L);
++  RecursivelyDeleteTriviallyDeadInstructions(Cmp);
++  DeleteDeadPHIs(Header);
++  return true;
++}
++
++bool M68kLoopCounter::runOnFunction(Function &F) {
++  if (skipFunction(F))
++    return false;
++  auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
++  auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
++  auto &TTI = getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
++  bool Changed = false;
++  for (Loop *L : LI.getLoopsInPreorder())
++    Changed |= addCounter(L, SE, TTI);
++  return Changed;
++}
+diff --git a/llvm/lib/Target/M68k/M68kLoopCounter.h b/llvm/lib/Target/M68k/M68kLoopCounter.h
+new file mode 100644
+index 000000000..6008e3b77
+--- /dev/null
++++ b/llvm/lib/Target/M68k/M68kLoopCounter.h
+@@ -0,0 +1,24 @@
++//===-- M68kLoopCounter.h - Loop counters for DBRA --------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIB_TARGET_M68K_M68KLOOPCOUNTER_H
++#define LLVM_LIB_TARGET_M68K_M68KLOOPCOUNTER_H
++
++namespace llvm {
++class CondBrInst;
++class Loop;
++class ScalarEvolution;
++class SCEV;
++
++/// Return the branch at the end of \p L if a 16-bit counter can replace its
++/// comparison. \p Count gets how often the branch goes back.
++CondBrInst *getM68kCountedLoopBranch(const Loop *L, ScalarEvolution &SE,
++                                     const SCEV **Count = nullptr);
++} // namespace llvm
++
++#endif
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index 48e36b4b3..300e04fac 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -19,6 +19,8 @@
+ ///   lsl.w   #1,%d0          ->  add.w   %d0,%d0
+ ///   andi.l  #15,%d0         ->  moveq   #15,%d1 ; and.l %d1,%d0
+ ///   seq %d0; andi.b #1,%d0  ->  seq %d0; neg.b %d0
++///   subq.w #1,%d0; bcc x    ->  dbra    %d0,x
++///   lea (60,%sp),%a0; move.l (0,%a0,%d0),%d1  ->  move.l (60,%sp,%d0),%d1
+ ///
+ //===----------------------------------------------------------------------===//
+ 
+@@ -72,6 +74,9 @@ private:
+   bool changeBoolean(MachineInstr &MI) const;
+   bool changeLongImmediate(MachineInstr &MI) const;
+   bool changeShift(MachineInstr &MI) const;
++  bool isZeroExtendedByte(MachineInstr &MI, MCRegister Reg) const;
++  bool changeLoopBranch(MachineInstr &MI) const;
++  bool mergeAddress(MachineInstr &MI) const;
+   bool changeSavedRegisters(MachineBasicBlock &MBB) const;
+ };
+ 
+@@ -301,6 +306,12 @@ bool M68kPeephole::changeCompareWithZero(MachineInstr &MI) const {
+     break;                                                                     \
+   case M68k::CMP##SIZE##bi:                                                    \
+     Opc = M68k::TST##SIZE##b;                                                  \
++    break;                                                                     \
++  case M68k::CMP##SIZE##oi:                                                    \
++    Opc = M68k::TST##SIZE##o;                                                  \
++    break;                                                                     \
++  case M68k::CMP##SIZE##ei:                                                    \
++    Opc = M68k::TST##SIZE##e;                                                  \
+     break;
+     CMP_TST(8)
+     CMP_TST(16)
+@@ -345,6 +356,12 @@ bool M68kPeephole::changeStoreZero(MachineInstr &MI) const {
+     break;                                                                     \
+   case M68k::MOV##SIZE##bi:                                                    \
+     Opc = M68k::CLR##SIZE##b;                                                  \
++    break;                                                                     \
++  case M68k::MOV##SIZE##oi:                                                    \
++    Opc = M68k::CLR##SIZE##o;                                                  \
++    break;                                                                     \
++  case M68k::MOV##SIZE##ei:                                                    \
++    Opc = M68k::CLR##SIZE##e;                                                  \
+     break;
+     MOV_CLR(8)
+     MOV_CLR(16)
+@@ -513,8 +530,57 @@ bool M68kPeephole::changeLongImmediate(MachineInstr &MI) const {
+   return true;
+ }
+ 
++/// Is \p Reg made of MOVEQ #0 and MOVE.B before \p MI?
++bool M68kPeephole::isZeroExtendedByte(MachineInstr &MI, MCRegister Reg) const {
++  MachineBasicBlock &MBB = *MI.getParent();
++  bool HasByte = false;
++  for (auto I = MI.getIterator(); I != MBB.begin();) {
++    --I;
++    if (I->isDebugInstr() || !I->modifiesRegister(Reg, TRI))
++      continue;
++    if (I->isCall() || I->isInlineAsm() || I->getNumExplicitDefs() != 1)
++      return false;
++    Register Dst = I->getOperand(0).getReg();
++    if (!HasByte) {
++      if (Dst != TRI->getSubReg(Reg, M68k::MxSubRegIndex8Lo) || !I->mayLoad())
++        return false;
++      HasByte = true;
++      continue;
++    }
++    return Dst == Reg && I->getOpcode() == M68k::MOVQ && I->getOperand(1).isImm() &&
++           I->getOperand(1).getImm() == 0;
++  }
++  return false;
++}
++
+ /// Adding a register to itself is faster than shifting it by 1.
+ bool M68kPeephole::changeShift(MachineInstr &MI) const {
++  // A byte that is shifted by up to 8 bits fits in 16 bits, and the word form is
++  // faster. In small loops two additions are better still.
++  if (MI.getOpcode() == M68k::SHL32di && MI.getOperand(2).isImm() &&
++      isUInt<3>(MI.getOperand(2).getImm() - 1) && !getCCRUse(MI).Any &&
++      isZeroExtendedByte(MI, MI.getOperand(0).getReg())) {
++    MachineBasicBlock &MBB = *MI.getParent();
++    MCRegister Reg = MI.getOperand(0).getReg();
++    MCRegister Word = TRI->getSubReg(Reg, M68k::MxSubRegIndex16Lo);
++    unsigned Bits = MI.getOperand(2).getImm();
++    bool UseAdd =
++        Bits == 1 || (Bits == 2 && MBB.isSuccessor(&MBB) &&
++                      !MBB.getParent()->getFunction().hasOptSize());
++    for (unsigned N = UseAdd ? Bits : 1; N; --N) {
++      auto New = BuildMI(MBB, MI, MI.getDebugLoc(),
++                         TII->get(UseAdd ? M68k::ADD16dd : M68k::SHL16di), Word)
++                     .addReg(Word);
++      if (UseAdd)
++        New.addReg(Word);
++      else
++        New.addImm(Bits);
++      New.addReg(Reg, RegState::Implicit).addReg(Reg, RegState::ImplicitDefine);
++    }
++    MI.eraseFromParent();
++    return true;
++  }
++
+   unsigned Opc;
+   switch (MI.getOpcode()) {
+   default:
+@@ -636,6 +702,94 @@ bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
+   return Changed;
+ }
+ 
++/// Put the constant of an LEA into the only instruction that uses the result.
++bool M68kPeephole::mergeAddress(MachineInstr &MI) const {
++  if (MI.getOpcode() != M68k::LEA32p || !MI.getOperand(1).isImm())
++    return false;
++  MachineBasicBlock &MBB = *MI.getParent();
++  Register Dst = MI.getOperand(0).getReg(), Base = MI.getOperand(2).getReg();
++  if (Dst == Base)
++    return false;
++  auto I = std::next(MI.getIterator());
++  for (; I != MBB.end(); ++I) {
++    if (I->isDebugInstr())
++      continue;
++    if (I->readsRegister(Dst, TRI))
++      break;
++    if (I->modifiesRegister(Base, TRI) || I->modifiesRegister(Dst, TRI))
++      return false;
++  }
++  if (I == MBB.end())
++    return false;
++
++  // Find (d8,Dst,Xn) among the operands.
++  const MCInstrDesc &Desc = I->getDesc();
++  unsigned Found = 0;
++  for (unsigned N = 1; N + 1 < Desc.getNumOperands(); ++N) {
++    const MachineOperand &MO = I->getOperand(N);
++    if (!MO.isReg() || MO.getReg() != Dst)
++      continue;
++    if (Found || MO.isDef() || !I->getOperand(N - 1).isImm() ||
++        Desc.operands()[N].OperandType != MCOI::OPERAND_MEMORY ||
++        Desc.operands()[N + 1].OperandType != MCOI::OPERAND_MEMORY ||
++        !I->getOperand(N + 1).isReg() || I->getOperand(N + 1).getReg() == Dst)
++      return false;
++    Found = N;
++  }
++  if (!Found)
++    return false;
++  for (const MachineOperand &MO : I->implicit_operands())
++    if (MO.isReg() && MO.readsReg() && TRI->regsOverlap(MO.getReg(), Dst))
++      return false;
++  int64_t Disp = MI.getOperand(1).getImm() + I->getOperand(Found - 1).getImm();
++  if (!isInt<8>(Disp))
++    return false;
++
++  // The address must not be needed after that.
++  if (!I->modifiesRegister(Dst, TRI)) {
++    LiveRegUnits Live(*TRI);
++    Live.addLiveOuts(MBB);
++    for (auto J = std::prev(MBB.end()); J != I; --J)
++      Live.stepBackward(*J);
++    if (!Live.available(Dst))
++      return false;
++  }
++  I->getOperand(Found - 1).setImm(Disp);
++  I->getOperand(Found).setReg(Base);
++  I->getOperand(Found).setIsKill(false);
++  for (auto J = std::next(MI.getIterator()); J != I; ++J)
++    J->clearRegisterKills(Base, TRI);
++  MI.eraseFromParent();
++  return true;
++}
++
++/// SUB sets the carry if the counter was 0 and is -1 now.
++bool M68kPeephole::changeLoopBranch(MachineInstr &MI) const {
++  if (MI.getOpcode() != M68k::Bcc8 || getCCRUse(MI).Any)
++    return false;
++  MachineBasicBlock &MBB = *MI.getParent();
++  MachineBasicBlock::iterator Sub = MI;
++  do {
++    if (Sub == MBB.begin())
++      return false;
++    --Sub;
++  } while (Sub->isDebugInstr() || !changesCCR(*Sub, TRI));
++  if ((Sub->getOpcode() != M68k::SUB16di &&
++       Sub->getOpcode() != M68k::SUBQ16di) ||
++      !Sub->getOperand(2).isImm() || Sub->getOperand(2).getImm() != 1)
++    return false;
++  Register Counter = Sub->getOperand(0).getReg();
++  for (auto I = std::next(Sub); I != MI.getIterator(); ++I)
++    if (I->readsRegister(Counter, TRI) || I->modifiesRegister(Counter, TRI))
++      return false;
++  BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(M68k::DBRA), Counter)
++      .addReg(Counter)
++      .add(MI.getOperand(0));
++  Sub->eraseFromParent();
++  MI.eraseFromParent();
++  return true;
++}
++
+ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+   if (skipFunction(MF.getFunction()))
+     return false;
+@@ -653,6 +807,7 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+       Changed |= changeAddSub(MI) || changeCompareWithZero(MI) ||
+                  changeStoreZero(MI) || changeMovem(MI) ||
+                  changeBoolean(MI) || changeLongImmediate(MI) ||
+-                 changeShift(MI);
++                 changeShift(MI) || changeLoopBranch(MI) ||
++                 mergeAddress(MI);
+   return Changed;
+ }
+diff --git a/llvm/lib/Target/M68k/M68kTargetMachine.cpp b/llvm/lib/Target/M68k/M68kTargetMachine.cpp
+index 75d3b2c87..074b2829d 100644
+--- a/llvm/lib/Target/M68k/M68kTargetMachine.cpp
++++ b/llvm/lib/Target/M68k/M68kTargetMachine.cpp
+@@ -45,6 +45,9 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeM68kTarget() {
+   initializeM68kCollapseMOVEMPass(*PR);
+   initializeM68kPeepholePass(*PR);
+   initializeM68kCCRCopiesPass(*PR);
++  initializeM68kLoopCounterPass(*PR);
++  initializeM68kAutoIncrementPass(*PR);
++  initializeM68kPointerStepsPass(*PR);
+ }
+ 
+ namespace {
+@@ -129,6 +132,7 @@ public:
+   bool addLegalizeMachineIR() override;
+   bool addRegBankSelect() override;
+   bool addGlobalInstructionSelect() override;
++  bool addPreISel() override;
+   bool addInstSelector() override;
+   void addPreRegAlloc() override;
+   void addPreSched2() override;
+@@ -145,6 +149,12 @@ void M68kPassConfig::addIRPasses() {
+   TargetPassConfig::addIRPasses();
+ }
+ 
++bool M68kPassConfig::addPreISel() {
++  if (getOptLevel() != CodeGenOptLevel::None)
++    addPass(createM68kLoopCounterPass());
++  return false;
++}
++
+ bool M68kPassConfig::addInstSelector() {
+   // Install an instruction selector.
+   addPass(createM68kISelDag(getM68kTargetMachine()));
+@@ -173,14 +183,18 @@ bool M68kPassConfig::addGlobalInstructionSelect() {
+ }
+ 
+ void M68kPassConfig::addPreRegAlloc() {
+-  if (getOptLevel() != CodeGenOptLevel::None)
++  if (getOptLevel() != CodeGenOptLevel::None) {
+     addPass(createM68kCCRCopiesPass());
++    addPass(createM68kPointerStepsPass());
++  }
+ }
+ 
+ void M68kPassConfig::addPreSched2() { addPass(createM68kExpandPseudoPass()); }
+ 
+ void M68kPassConfig::addPreEmitPass() {
+   addPass(createM68kCollapseMOVEMPass());
+-  if (getOptLevel() != CodeGenOptLevel::None)
++  if (getOptLevel() != CodeGenOptLevel::None) {
++    addPass(createM68kAutoIncrementPass());
+     addPass(createM68kPeepholePass());
++  }
+ }
+diff --git a/llvm/lib/Target/M68k/M68kTargetTransformInfo.h b/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
+index c844f8b88..b005d755b 100644
+--- a/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
++++ b/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
+@@ -15,6 +15,7 @@
+ #define LLVM_LIB_TARGET_M68K_M68KTARGETTRANSFORMINFO_H
+ 
+ #include "M68kSubtarget.h"
++#include "M68kLoopCounter.h"
+ #include "M68kTargetMachine.h"
+ #include "llvm/Analysis/TargetTransformInfo.h"
+ #include "llvm/CodeGen/BasicTTIImpl.h"
+@@ -23,6 +24,7 @@ namespace llvm {
+ 
+ class M68kTTIImpl final : public BasicTTIImplBase<M68kTTIImpl> {
+   using BaseT = BasicTTIImplBase<M68kTTIImpl>;
++  using TTI = TargetTransformInfo;
+   friend BaseT;
+ 
+   const M68kSubtarget *ST;
+@@ -46,6 +48,32 @@ public:
+     // higher default threshold and gets more.
+     UP.Threshold = UP.Threshold >= 300 ? 100 : 10;
+   }
++
++  // Pointers that go through memory are cheaper than an index: (An)+ and -(An)
++  // do not need an ADD. There are no such nodes in the DAG, M68kAutoIncrement
++  // makes them after register allocation.
++  TTI::AddressingModeKind
++  getPreferredAddressingMode(const Loop *L,
++                             ScalarEvolution *SE) const override {
++    return TTI::AMK_PostIndexed;
++  }
++  bool isIndexedLoadLegal(TTI::MemIndexedMode M, Type *Ty) const override {
++    return M == TTI::MIM_PostInc;
++  }
++  bool isIndexedStoreLegal(TTI::MemIndexedMode M, Type *Ty) const override {
++    return M == TTI::MIM_PostInc;
++  }
++
++  // DBRA has its own counter.
++  bool canSaveCmp(Loop *L, CondBrInst **BI, ScalarEvolution *SE, LoopInfo *LI,
++                  DominatorTree *DT, AssumptionCache *AC,
++                  TargetLibraryInfo *LibInfo) const override {
++    CondBrInst *Branch = getM68kCountedLoopBranch(L, *SE);
++    if (!Branch)
++      return false;
++    *BI = Branch;
++    return true;
++  }
+ };
+ 
+ } // end namespace llvm
+diff --git a/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll b/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll
+index 1d79e8a17..ff562d390 100644
+--- a/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll
++++ b/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll
+@@ -10,18 +10,17 @@ define void @index(i16 %a, i16 %n, ptr %o) nounwind {
+ ; CHECK:       ; %bb.0: ; %entry
+ ; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.l (16,%sp), %a0
+-; CHECK-NEXT:    move.w (14,%sp), %d0
+-; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    moveq #-1, %d1
++; CHECK-NEXT:    add.w (14,%sp), %d1
+ ; CHECK-NEXT:    lea memory+32768, %a1
+ ; CHECK-NEXT:  .LBB0_1: ; %loop
+ ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
+-; CHECK-NEXT:    move.l %d1, %d2
++; CHECK-NEXT:    move.l %d0, %d2
+ ; CHECK-NEXT:    ext.l %d2
+-; CHECK-NEXT:    move.b (0,%a1,%d2), (%a0)
+-; CHECK-NEXT:    addq.w #1, %d1
+-; CHECK-NEXT:    addq.l #1, %a0
+-; CHECK-NEXT:    subq.w #1, %d0
+-; CHECK-NEXT:    bne .LBB0_1
++; CHECK-NEXT:    move.b (0,%a1,%d2), (%a0)+
++; CHECK-NEXT:    addq.w #1, %d0
++; CHECK-NEXT:    dbra %d1, .LBB0_1
+ ; CHECK-NEXT:  ; %bb.2: ; %exit
+ ; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/PR57660.ll b/llvm/test/CodeGen/M68k/PR57660.ll
+index ed45993ec..b1423e4ae 100644
+--- a/llvm/test/CodeGen/M68k/PR57660.ll
++++ b/llvm/test/CodeGen/M68k/PR57660.ll
+@@ -12,8 +12,9 @@ define dso_local void @foo1() {
+ ; CHECK-NEXT:  .LBB0_1: ; %do.body
+ ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
+ ; CHECK-NEXT:    move.w (0,%sp), %d0
+-; CHECK-NEXT:    tst.b %d0
+-; CHECK-NEXT:    bne .LBB0_1
++; CHECK-NEXT:    subq.w #1, %d0
++; CHECK-NEXT:    movem.w %d0, (0,%sp)
++; CHECK-NEXT:    bcc .LBB0_1
+ ; CHECK-NEXT:  ; %bb.2: ; %do.end
+ ; CHECK-NEXT:    addq.l #2, %sp
+ ; CHECK-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/code-size.ll b/llvm/test/CodeGen/M68k/code-size.ll
+index 0d4d52516..db436032d 100644
+--- a/llvm/test/CodeGen/M68k/code-size.ll
++++ b/llvm/test/CodeGen/M68k/code-size.ll
+@@ -11,7 +11,7 @@ define i32 @insert_bytes(ptr %p) nounwind {
+ ; CHECK-NEXT:    move.b (5,%a0), %d1
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (%a0), %d0
+-; CHECK-NEXT:    lsl.l #8, %d0
++; CHECK-NEXT:    lsl.w #8, %d0
+ ; CHECK-NEXT:    move.b %d1, %d0
+ ; CHECK-NEXT:    rts
+   %q = getelementptr i8, ptr %p, i32 5
+diff --git a/llvm/test/CodeGen/M68k/late-peephole.ll b/llvm/test/CodeGen/M68k/late-peephole.ll
+index fb5c2d1e8..e2eb1d1aa 100644
+--- a/llvm/test/CodeGen/M68k/late-peephole.ll
++++ b/llvm/test/CodeGen/M68k/late-peephole.ll
+@@ -129,11 +129,11 @@ define i16 @copy_in_loop(ptr %p, i32 %n) nounwind {
+ ; CHECK-NEXT:    add.l %d2, %d2
+ ; CHECK-NEXT:    add.l (8,%sp), %d2
+ ; CHECK-NEXT:    move.l %d2, %a0
++; CHECK-NEXT:    addq.l #2, %a0
+ ; CHECK-NEXT:  .LBB10_1: ; %loop
+ ; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
+ ; CHECK-NEXT:    add.w %d0, %d0
+-; CHECK-NEXT:    or.w (%a0), %d0
+-; CHECK-NEXT:    subq.l #2, %a0
++; CHECK-NEXT:    or.w -(%a0), %d0
+ ; CHECK-NEXT:    subq.l #1, %d1
+ ; CHECK-NEXT:    bne .LBB10_1
+ ; CHECK-NEXT:  ; %bb.2: ; %exit
+diff --git a/llvm/test/CodeGen/M68k/loops.ll b/llvm/test/CodeGen/M68k/loops.ll
+new file mode 100644
+index 000000000..88722518f
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/loops.ll
+@@ -0,0 +1,240 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -code-model=large -relocation-model=static -verify-machineinstrs | FileCheck %s
++
++; Loops count down with DBRA and step pointers with the auto-increment modes.
++; DBRA has a 16-bit counter, so the last one must not use it.
++
++
++define dso_local void @fill(ptr nofree noundef writeonly captures(none) %p, i16 noundef zeroext %v, i16 noundef zeroext %n) {
++; CHECK-LABEL: fill:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    moveq #-1, %d1
++; CHECK-NEXT:    add.w (14,%sp), %d1
++; CHECK-NEXT:  .LBB0_1: ; %do.body
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.w %d0, (%a0)+
++; CHECK-NEXT:    dbra %d1, .LBB0_1
++; CHECK-NEXT:  ; %bb.2: ; %do.end
++; CHECK-NEXT:    rts
++entry:
++  br label %do.body
++
++do.body:                                          ; preds = %do.body, %entry
++  %p.addr.0 = phi ptr [ %p, %entry ], [ %incdec.ptr, %do.body ]
++  %n.addr.0 = phi i16 [ %n, %entry ], [ %dec, %do.body ]
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.0, i32 2
++  store i16 %v, ptr %p.addr.0, align 2
++  %dec = add i16 %n.addr.0, -1
++  %tobool.not = icmp eq i16 %dec, 0
++  br i1 %tobool.not, label %do.end, label %do.body
++
++do.end:                                           ; preds = %do.body
++  ret void
++}
++
++define dso_local void @copy(ptr nofree noundef writeonly captures(none) %d, ptr nofree noundef readonly captures(none) %s) {
++; CHECK-LABEL: copy:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    moveq #99, %d0
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (4,%sp), %a1
++; CHECK-NEXT:  .LBB1_1: ; %for.body
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.l (%a0)+, (%a1)+
++; CHECK-NEXT:    dbra %d0, .LBB1_1
++; CHECK-NEXT:  ; %bb.2: ; %for.end
++; CHECK-NEXT:    rts
++entry:
++  br label %for.body
++
++for.body:                                         ; preds = %entry, %for.body
++  %i.05 = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %arrayidx = getelementptr inbounds nuw [4 x i8], ptr %s, i32 %i.05
++  %0 = load i32, ptr %arrayidx, align 2
++  %arrayidx1 = getelementptr inbounds nuw [4 x i8], ptr %d, i32 %i.05
++  store i32 %0, ptr %arrayidx1, align 2
++  %inc = add nuw nsw i32 %i.05, 1
++  %exitcond.not = icmp eq i32 %inc, 100
++  br i1 %exitcond.not, label %for.end, label %for.body
++
++for.end:                                          ; preds = %for.body
++  ret void
++}
++
++define dso_local zeroext i16 @sum(ptr nofree noundef readonly captures(none) %p, i16 noundef zeroext %n) {
++; CHECK-LABEL: sum:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    beq .LBB2_1
++; CHECK-NEXT:  ; %bb.2: ; %while.body.preheader
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    subq.w #1, %d1
++; CHECK-NEXT:  .LBB2_3: ; %while.body
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    add.w (%a0)+, %d0
++; CHECK-NEXT:    dbra %d1, .LBB2_3
++; CHECK-NEXT:  ; %bb.4: ; %while.end
++; CHECK-NEXT:    rts
++; CHECK-NEXT:  .LBB2_1:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    rts
++entry:
++  %tobool.not4 = icmp eq i16 %n, 0
++  br i1 %tobool.not4, label %while.end, label %while.body
++
++while.body:                                       ; preds = %entry, %while.body
++  %s.07 = phi i16 [ %add, %while.body ], [ 0, %entry ]
++  %n.addr.06 = phi i16 [ %dec, %while.body ], [ %n, %entry ]
++  %p.addr.05 = phi ptr [ %incdec.ptr, %while.body ], [ %p, %entry ]
++  %dec = add i16 %n.addr.06, -1
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.05, i32 2
++  %0 = load i16, ptr %p.addr.05, align 2
++  %add = add i16 %0, %s.07
++  %tobool.not = icmp eq i16 %dec, 0
++  br i1 %tobool.not, label %while.end, label %while.body
++
++while.end:                                        ; preds = %while.body, %entry
++  %s.0.lcssa = phi i16 [ 0, %entry ], [ %add, %while.body ]
++  ret i16 %s.0.lcssa
++}
++
++define dso_local void @back(ptr nofree noundef captures(none) %p) {
++; CHECK-LABEL: back:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    moveq #99, %d0
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    lea (99,%a0), %a0
++; CHECK-NEXT:  .LBB3_1: ; %for.body
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    or.b #1, (%a0)
++; CHECK-NEXT:    subq.l #1, %a0
++; CHECK-NEXT:    dbra %d0, .LBB3_1
++; CHECK-NEXT:  ; %bb.2: ; %for.end
++; CHECK-NEXT:    rts
++entry:
++  br label %for.body
++
++for.body:                                         ; preds = %entry, %for.body
++  %i.04 = phi i32 [ 99, %entry ], [ %dec, %for.body ]
++  %arrayidx = getelementptr inbounds nuw i8, ptr %p, i32 %i.04
++  %0 = load i8, ptr %arrayidx, align 1
++  %1 = or i8 %0, 1
++  store i8 %1, ptr %arrayidx, align 1
++  %dec = add nsw i32 %i.04, -1
++  %cmp.not = icmp eq i32 %i.04, 0
++  br i1 %cmp.not, label %for.end, label %for.body
++
++for.end:                                          ; preds = %for.body
++  ret void
++}
++
++define dso_local void @clear(ptr nofree noundef writeonly captures(none) %p) {
++; CHECK-LABEL: clear:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    moveq #49, %d0
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:  .LBB4_1: ; %for.body
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    clr.l (%a0)+
++; CHECK-NEXT:    dbra %d0, .LBB4_1
++; CHECK-NEXT:  ; %bb.2: ; %for.end
++; CHECK-NEXT:    rts
++entry:
++  br label %for.body
++
++for.body:                                         ; preds = %entry, %for.body
++  %i.03 = phi i32 [ 0, %entry ], [ %inc, %for.body ]
++  %arrayidx = getelementptr inbounds nuw [4 x i8], ptr %p, i32 %i.03
++  store i32 0, ptr %arrayidx, align 2
++  %inc = add nuw nsw i32 %i.03, 1
++  %exitcond.not = icmp eq i32 %inc, 50
++  br i1 %exitcond.not, label %for.end, label %for.body
++
++for.end:                                          ; preds = %for.body
++  ret void
++}
++
++define dso_local range(i32 -1, 64) i32 @find(ptr nofree noundef readonly captures(none) %p, i8 noundef zeroext %v) {
++; CHECK-LABEL: find:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    subq.l #8, %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset -12
++; CHECK-NEXT:    movem.l %d2-%d3, (0,%sp) ; 12-byte Folded Spill
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    moveq #63, %d1
++; CHECK-NEXT:    move.b (19,%sp), %d2
++; CHECK-NEXT:    move.l (12,%sp), %a1
++; CHECK-NEXT:    move.w #-1, %a0
++; CHECK-NEXT:  .LBB5_1: ; %for.body
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.b (%a1), %d3
++; CHECK-NEXT:    cmp.b %d2, %d3
++; CHECK-NEXT:    beq .LBB5_4
++; CHECK-NEXT:  ; %bb.2: ; %for.inc
++; CHECK-NEXT:    ; in Loop: Header=BB5_1 Depth=1
++; CHECK-NEXT:    addq.l #1, %a1
++; CHECK-NEXT:    addq.l #1, %d0
++; CHECK-NEXT:    dbra %d1, .LBB5_1
++; CHECK-NEXT:  ; %bb.3:
++; CHECK-NEXT:    move.l %a0, %d0
++; CHECK-NEXT:  .LBB5_4: ; %return
++; CHECK-NEXT:    movem.l (0,%sp), %d2-%d3 ; 12-byte Folded Reload
++; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    rts
++entry:
++  br label %for.body
++
++for.body:                                         ; preds = %entry, %for.inc
++  %i.07 = phi i32 [ 0, %entry ], [ %inc, %for.inc ]
++  %arrayidx = getelementptr inbounds nuw i8, ptr %p, i32 %i.07
++  %0 = load i8, ptr %arrayidx, align 1
++  %cmp2 = icmp eq i8 %0, %v
++  br i1 %cmp2, label %return, label %for.inc
++
++for.inc:                                          ; preds = %for.body
++  %inc = add nuw nsw i32 %i.07, 1
++  %exitcond.not = icmp eq i32 %inc, 64
++  br i1 %exitcond.not, label %return, label %for.body
++
++return:                                           ; preds = %for.inc, %for.body
++  %retval.0 = phi i32 [ %i.07, %for.body ], [ -1, %for.inc ]
++  ret i32 %retval.0
++}
++
++define dso_local void @big(ptr nofree noundef writeonly captures(none) %p, i32 noundef %n) {
++; CHECK-LABEL: big:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:  .LBB6_1: ; %do.body
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.b #7, (%a0)+
++; CHECK-NEXT:    subq.l #1, %d0
++; CHECK-NEXT:    bne .LBB6_1
++; CHECK-NEXT:  ; %bb.2: ; %do.end
++; CHECK-NEXT:    rts
++entry:
++  br label %do.body
++
++do.body:                                          ; preds = %do.body, %entry
++  %p.addr.0 = phi ptr [ %p, %entry ], [ %incdec.ptr, %do.body ]
++  %n.addr.0 = phi i32 [ %n, %entry ], [ %dec, %do.body ]
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.0, i32 1
++  store i8 7, ptr %p.addr.0, align 1
++  %dec = add i32 %n.addr.0, -1
++  %tobool.not = icmp eq i32 %dec, 0
++  br i1 %tobool.not, label %do.end, label %do.body
++
++do.end:                                           ; preds = %do.body
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/pipeline.ll b/llvm/test/CodeGen/M68k/pipeline.ll
+index 13f925c74..4bac44675 100644
+--- a/llvm/test/CodeGen/M68k/pipeline.ll
++++ b/llvm/test/CodeGen/M68k/pipeline.ll
+@@ -42,6 +42,9 @@
+ ; CHECK-NEXT:      CodeGen Prepare
+ ; CHECK-NEXT:      Dominator Tree Construction
+ ; CHECK-NEXT:      Exception handling preparation
++; CHECK-NEXT:      Natural Loop Information
++; CHECK-NEXT:      Scalar Evolution Analysis
++; CHECK-NEXT:      M68k loop counters
+ ; CHECK-NEXT:      Prepare inline asm insts
+ ; CHECK-NEXT:      Safe Stack instrumentation pass
+ ; CHECK-NEXT:      Insert stack protectors
+@@ -77,6 +80,7 @@
+ ; CHECK-NEXT:      Peephole Optimizations
+ ; CHECK-NEXT:      Remove dead machine instructions
+ ; CHECK-NEXT:      M68k CCR copy elimination
++; CHECK-NEXT:      M68k pointers in loops
+ ; CHECK-NEXT:      Detect Dead Lanes
+ ; CHECK-NEXT:      Init Undef Pass
+ ; CHECK-NEXT:      Process Implicit Definitions
+@@ -132,6 +136,7 @@
+ ; CHECK-NEXT:      Insert XRay ops
+ ; CHECK-NEXT:      Implement the 'patchable-function' attribute
+ ; CHECK-NEXT:      M68k MOVEM collapser pass
++; CHECK-NEXT:      M68k auto-increment addressing
+ ; CHECK-NEXT:      M68k late peephole optimizations
+ ; CHECK-NEXT:      Contiguously Lay Out Funclets
+ ; CHECK-NEXT:      Remove Loads Into Fake Uses
+diff --git a/llvm/test/CodeGen/M68k/shift-mask.ll b/llvm/test/CodeGen/M68k/shift-mask.ll
+new file mode 100644
+index 000000000..24532f97c
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/shift-mask.ll
+@@ -0,0 +1,51 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -code-model=large -relocation-model=static -verify-machineinstrs | FileCheck %s
++
++; Shifts take 2 cycles per bit: rotate the word the other way when the mask
++; removes the bits that differ. That is not possible in the last function.
++
++
++define dso_local noundef range(i32 0, 64) i32 @hi(i32 noundef %x) {
++; CHECK-LABEL: hi:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    rol.w #6, %d0
++; CHECK-NEXT:    moveq #63, %d1
++; CHECK-NEXT:    and.l %d1, %d0
++; CHECK-NEXT:    rts
++entry:
++  %shr = lshr i32 %x, 10
++  %and = and i32 %shr, 63
++  ret i32 %and
++}
++
++define dso_local noundef zeroext range(i16 0, 28673) i16 @lo(i16 noundef zeroext %x) {
++; CHECK-LABEL: lo:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    ror.w #4, %d0
++; CHECK-NEXT:    and.w #28672, %d0
++; CHECK-NEXT:    rts
++entry:
++  %shl = shl i16 %x, 12
++  %and = and i16 %shl, 28672
++  ret i16 %and
++}
++
++define dso_local noundef range(i32 0, 128) i32 @no(i32 noundef %x) {
++; CHECK-LABEL: no:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  ; %bb.0: ; %entry
++; CHECK-NEXT:    moveq #10, %d1
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    lsr.l %d1, %d0
++; CHECK-NEXT:    moveq #127, %d1
++; CHECK-NEXT:    and.l %d1, %d0
++; CHECK-NEXT:    rts
++entry:
++  %shr = lshr i32 %x, 10
++  %and = and i32 %shr, 127
++  ret i32 %and
++}
+-- 
+2.53.0
+
