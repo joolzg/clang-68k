@@ -2,16 +2,18 @@
 # Run gcc.c-torture/execute programs on the strict 68000 emulator.
 # usage: torture.sh <dir with *.c> <results file> [-O levels...]
 # RUN68000: run68000 binary (see README). REFGCC: a gcc that supports -m68000;
-# tests that fail with it as well are skipped.
+# tests that fail with it as well are skipped. MODEL="-fno-pic" selects the small code
+# model, which is the default of clang, instead of the large one.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 export here bin="${BIN:-$here/../../install/bin}" run="${RUN68000:?}" ref="${REFGCC:-m68k-linux-gnu-gcc}"
 export rt="${RT68000:-$here/../../install/lib/m68k/libclang_rt68000.a}" dir="$1"; res="$2"; shift 2
 export tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT; prlimit --pid $$ --core=1:1
-export cf="--target=m68k-linux-gnu -mcpu=68000 -fno-pic -Xclang -mcmodel=large -w -std=gnu89"
+export cf="--target=m68k-linux-gnu -mcpu=68000 ${MODEL--fno-pic -Xclang -mcmodel=large} -w -std=gnu89"
 export ld="-T $here/link.ld --no-warn-rwx-segments --gc-sections"
 m68k-linux-gnu-as -m68000 "$here/start.S" -o "$tmp/start.o"
-"$bin/clang" $cf -O1 -ffreestanding -c "$here/lib.c" -o "$tmp/lib.o"
+# The heap is too big for the small code model.
+"$bin/clang" $cf -Xclang -mcmodel=large -O1 -ffreestanding -c "$here/lib.c" -o "$tmp/lib.o"
 "$ref" -m68000 -w -O1 -ffreestanding -c "$here/lib.c" -o "$tmp/reflib.o"
 "$ref" -m68000 -w -O1 -ffreestanding -fno-tree-loop-distribute-patterns -c "$here/../../runtime/mem.c" -o "$tmp/refmem.o"
 exe() { m68k-linux-gnu-objcopy -O binary "$1.x" "$1.bin" && timeout 20 "$run" "$1.bin" 200000000 2>&1 >/dev/null; }

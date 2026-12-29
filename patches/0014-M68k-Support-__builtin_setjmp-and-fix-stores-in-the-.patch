@@ -1,0 +1,534 @@
+From e5e5ca0a38a6ba731ba42bba65ccd91c5e20dffc Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:27:40 +0100
+Subject: [PATCH] [M68k] Support __builtin_setjmp and fix stores in the small
+ code model
+
+- __builtin_setjmp and __builtin_longjmp. The buffer has the layout of GCC,
+  so that a jump between code of both compilers works. The call has the
+  attribute returns_twice: the spill slots of values that are only needed
+  after the jump are not used again, and the last call of the function is
+  not a tail call.
+- A store to a global variable with a constant offset, e.g. array[2] = x,
+  could not be selected in the small code model, which is the default, and
+  sometimes with -fPIC. The address is in a register now, because nothing
+  can be written relative to PC.
+- Small negative offsets from %a6 in functions with a realigned stack were
+  calculated as if they needed 32 bits.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/lib/Basic/Targets/M68k.h            |  2 +
+ clang/lib/CodeGen/CGBuiltin.cpp           |  6 +-
+ clang/test/CodeGen/M68k/setjmp.c          | 17 +++++
+ llvm/lib/Target/M68k/M68kAsmPrinter.cpp   |  2 +
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp | 28 +++++++
+ llvm/lib/Target/M68k/M68kISelLowering.cpp | 93 +++++++++++++++++++++++
+ llvm/lib/Target/M68k/M68kISelLowering.h   |  1 +
+ llvm/lib/Target/M68k/M68kInstrCompiler.td | 16 ++++
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp    | 18 +++++
+ llvm/lib/Target/M68k/M68kInstrInfo.td     |  8 ++
+ llvm/lib/Target/M68k/M68kRegisterInfo.cpp |  8 ++
+ llvm/lib/Target/M68k/M68kRegisterInfo.h   |  3 +
+ llvm/test/CodeGen/M68k/setjmp.ll          | 64 ++++++++++++++++
+ llvm/test/CodeGen/M68k/store-pcrel.ll     | 31 ++++++++
+ 14 files changed, 296 insertions(+), 1 deletion(-)
+ create mode 100644 clang/test/CodeGen/M68k/setjmp.c
+ create mode 100644 llvm/test/CodeGen/M68k/setjmp.ll
+ create mode 100644 llvm/test/CodeGen/M68k/store-pcrel.ll
+
+diff --git a/clang/lib/Basic/Targets/M68k.h b/clang/lib/Basic/Targets/M68k.h
+index 4799a1078..b787f8f79 100644
+--- a/clang/lib/Basic/Targets/M68k.h
++++ b/clang/lib/Basic/Targets/M68k.h
+@@ -63,6 +63,8 @@ public:
+   }
+   CallingConvCheckResult checkCallingConvention(CallingConv CC) const override;
+ 
++  bool hasSjLjLowering() const override { return true; }
++
+   std::pair<unsigned, unsigned> hardwareInterferenceSizes() const override {
+     return std::make_pair(32, 32);
+   }
+diff --git a/clang/lib/CodeGen/CGBuiltin.cpp b/clang/lib/CodeGen/CGBuiltin.cpp
+index 37846bbb0..bf70336a4 100644
+--- a/clang/lib/CodeGen/CGBuiltin.cpp
++++ b/clang/lib/CodeGen/CGBuiltin.cpp
+@@ -5439,7 +5439,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
+ 
+     // Call LLVM's EH setjmp, which is lightweight.
+     Function *F = CGM.getIntrinsic(Intrinsic::eh_sjlj_setjmp);
+-    return RValue::get(Builder.CreateCall(F, Buf.emitRawPointer(*this)));
++    CallInst *Call = Builder.CreateCall(F, Buf.emitRawPointer(*this));
++    // No tail calls behind it: the frame must be there for the longjmp.
++    if (getTarget().getTriple().getArch() == llvm::Triple::m68k)
++      Call->addFnAttr(llvm::Attribute::ReturnsTwice);
++    return RValue::get(Call);
+   }
+   case Builtin::BI__builtin_longjmp: {
+     Value *Buf = EmitScalarExpr(E->getArg(0));
+diff --git a/clang/test/CodeGen/M68k/setjmp.c b/clang/test/CodeGen/M68k/setjmp.c
+new file mode 100644
+index 000000000..7bca185dd
+--- /dev/null
++++ b/clang/test/CodeGen/M68k/setjmp.c
+@@ -0,0 +1,17 @@
++// REQUIRES: m68k-registered-target
++// RUN: %clang_cc1 -triple m68k -O2 -emit-llvm -o - %s | FileCheck %s
++
++void *buf[5];
++int g(void);
++
++// The call is not a tail call: the frame is needed after a longjmp.
++// CHECK-LABEL: @f(
++// CHECK: call i32 @llvm.eh.sjlj.setjmp(ptr {{.*}}@buf) [[TWICE:#[0-9]+]]
++// CHECK: {{^ +}}%{{.*}} = call i32 @g()
++int f(void) { return __builtin_setjmp(buf) ? 1 : g(); }
++
++// CHECK-LABEL: @h(
++// CHECK: call void @llvm.eh.sjlj.longjmp(ptr {{.*}}@buf)
++void h(void) { __builtin_longjmp(buf, 1); }
++
++// CHECK: attributes [[TWICE]] = { {{.*}}returns_twice
+diff --git a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+index 052481d4c..1cf7a9def 100644
+--- a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
++++ b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+@@ -194,6 +194,8 @@ void M68kAsmPrinter::emitInstruction(const MachineInstr *MI) {
+     }
+     break;
+   }
++  case M68k::EH_SJLJ_SETUP:
++    return;
+   case M68k::TAILJMPj:
+   case M68k::TAILJMPq:
+     // Lower these as normal, but add some comments.
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 0fee3a189..0bf9bf2e2 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -303,6 +303,7 @@ private:
+ 
+   std::pair<bool, SDNode *> selectNode(SDNode *Node);
+ 
++  bool isPCRelativeDestination(SDNode *Parent, SDValue N);
+   bool SelectARI(SDNode *Parent, SDValue N, SDValue &Base);
+   bool SelectARIPI(SDNode *Parent, SDValue N, SDValue &Base);
+   bool SelectARIPD(SDNode *Parent, SDValue N, SDValue &Base);
+@@ -884,6 +885,16 @@ bool M68kDAGToDAGISel::SelectARIPD(SDNode *Parent, SDValue N, SDValue &Base) {
+ bool M68kDAGToDAGISel::SelectARID(SDNode *Parent, SDValue N, SDValue &Disp,
+                                   SDValue &Base) {
+   LLVM_DEBUG(dbgs() << "Selecting AddrType::ARID: ");
++  if (isPCRelativeDestination(Parent, N) && N.getOpcode() == ISD::ADD) {
++    auto *Offset = dyn_cast<ConstantSDNode>(N.getOperand(1));
++    if (Offset && isInt<16>(Offset->getSExtValue())) {
++      Base = N.getOperand(0);
++      Disp = getI16Imm(Offset->getSExtValue(), SDLoc(N));
++      LLVM_DEBUG(dbgs() << "SUCCESS, PC relative base\n");
++      return true;
++    }
++  }
++
+   M68kISelAddressMode AM(M68kISelAddressMode::AddrType::ARID);
+ 
+   if (!matchAddress(N, AM))
+@@ -1159,8 +1170,25 @@ bool M68kDAGToDAGISel::SelectPCIBD(SDNode *Parent, SDValue N, SDValue &Disp,
+   }
+   return false;
+ }
++/// Nothing can be written with an address relative to PC, so the address must
++/// be in a register. LEA can calculate it.
++bool M68kDAGToDAGISel::isPCRelativeDestination(SDNode *Parent, SDValue N) {
++  auto *Mem = dyn_cast_or_null<MemSDNode>(Parent);
++  if (!Mem || isa<LoadSDNode>(Mem) || Mem->getOpcode() == ISD::ATOMIC_LOAD ||
++      Mem->getBasePtr() != N)
++    return false;
++  M68kISelAddressMode AM(M68kISelAddressMode::AddrType::PCD);
++  return matchAddress(N, AM) && AM.isPCRelative();
++}
++
+ bool M68kDAGToDAGISel::SelectARI(SDNode *Parent, SDValue N, SDValue &Base) {
+   LLVM_DEBUG(dbgs() << "Selecting AddrType::ARI: ");
++  if (isPCRelativeDestination(Parent, N)) {
++    Base = N;
++    LLVM_DEBUG(dbgs() << "SUCCESS, PC relative address\n");
++    return true;
++  }
++
+   M68kISelAddressMode AM(M68kISelAddressMode::AddrType::ARI);
+ 
+   if (!matchAddress(N, AM)) {
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 7d5c8ef79..ab37d3717 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "M68kISelLowering.h"
+ #include "M68kCallingConv.h"
++#include "M68kInstrBuilder.h"
+ #include "M68kMachineFunction.h"
+ #include "M68kSelectionDAGInfo.h"
+ #include "M68kSubtarget.h"
+@@ -155,6 +156,9 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+ 
+   setOperationAction({ISD::FRAMEADDR, ISD::RETURNADDR}, MVT::i32, Custom);
+ 
++  setOperationAction(ISD::EH_SJLJ_SETJMP, MVT::i32, Custom);
++  setOperationAction(ISD::EH_SJLJ_LONGJMP, MVT::Other, Custom);
++
+   setOperationAction(ISD::VASTART, MVT::Other, Custom);
+   setOperationAction(ISD::VAEND, MVT::Other, Expand);
+   setOperationAction(ISD::VAARG, MVT::Other, Expand);
+@@ -1488,6 +1492,14 @@ SDValue M68kTargetLowering::LowerOperation(SDValue Op,
+     llvm_unreachable("Should not custom lower this!");
+   case ISD::FRAMEADDR:
+     return LowerFRAMEADDR(Op, DAG);
++  case ISD::EH_SJLJ_SETJMP:
++    // %a6 is the only register besides %sp that is known afterwards.
++    DAG.getMachineFunction().getFrameInfo().setFrameAddressIsTaken(true);
++    return DAG.getNode(M68kISD::EH_SJLJ_SETJMP, SDLoc(Op), Op->getVTList(),
++                       Op.getOperand(0), Op.getOperand(1));
++  case ISD::EH_SJLJ_LONGJMP:
++    return DAG.getNode(M68kISD::EH_SJLJ_LONGJMP, SDLoc(Op), MVT::Other,
++                       Op.getOperand(0), Op.getOperand(1));
+   case ISD::RETURNADDR:
+     return LowerRETURNADDR(Op, DAG);
+   case ISD::SADDO:
+@@ -3469,11 +3481,92 @@ M68kTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
+     return EmitLoweredSelect(MI, BB);
+   case M68k::SALLOCA:
+     return EmitLoweredSegAlloca(MI, BB);
++  case M68k::EH_SJLJ_SETJMP:
++    return EmitSetJmp(MI, BB);
+   case M68k::COPY_LOOP:
+     return EmitCopyLoop(MI, BB);
+   }
+ }
+ 
++/// The buffer has the layout of GCC: frame pointer, address, stack pointer. The
++/// frontend stores the first and the last one.
++///
++///   BB:      buf[1] = Restore
++///            EH_SJLJ_SETUP Restore
++///   Main:    main = 0
++///   Sink:    dst = phi(main, restore)
++///            ...
++///   Restore: restore = 1
++MachineBasicBlock *M68kTargetLowering::EmitSetJmp(MachineInstr &MI,
++                                                  MachineBasicBlock *BB) const {
++  const TargetInstrInfo *TII = Subtarget.getInstrInfo();
++  const M68kRegisterInfo *TRI = Subtarget.getRegisterInfo();
++  const DebugLoc &DL = MI.getDebugLoc();
++  MachineFunction &MF = *BB->getParent();
++  MachineRegisterInfo &MRI = MF.getRegInfo();
++  Register Dst = MI.getOperand(0).getReg(), Buf = MI.getOperand(1).getReg();
++  // The spill slots of values that only Restore needs must not be used again.
++  MF.setExposesReturnsTwice(true);
++
++  MachineBasicBlock *Main = MF.CreateMachineBasicBlock(BB->getBasicBlock());
++  MachineBasicBlock *Sink = MF.CreateMachineBasicBlock(BB->getBasicBlock());
++  MachineBasicBlock *Restore = MF.CreateMachineBasicBlock(BB->getBasicBlock());
++  MachineFunction::iterator Next = std::next(BB->getIterator());
++  MF.insert(Next, Main);
++  MF.insert(Next, Sink);
++  MF.push_back(Restore);
++  Restore->setMachineBlockAddressTaken();
++  Sink->splice(Sink->begin(), BB, std::next(MI.getIterator()), BB->end());
++  Sink->transferSuccessorsAndUpdatePHIs(BB);
++
++  if (isPositionIndependent()) {
++    Register Address = MRI.createVirtualRegister(&M68k::AR32_NOSPRegClass);
++    BuildMI(*BB, MI, DL, TII->get(M68k::LEA32q), Address).addMBB(Restore);
++    BuildMI(*BB, MI, DL, TII->get(M68k::MOV32pr))
++        .addImm(4)
++        .addReg(Buf)
++        .addReg(Address);
++  } else {
++    BuildMI(*BB, MI, DL, TII->get(M68k::MOV32pi))
++        .addImm(4)
++        .addReg(Buf)
++        .addMBB(Restore);
++  }
++
++  if (TRI->hasBasePointer(MF)) {
++    // This object is below the saved frame pointer, and addressed with %a6.
++    int FI = MF.getFrameInfo().CreateFixedSpillStackObject(4, -12);
++    M68k::addFrameReference(BuildMI(*BB, MI, DL, TII->get(M68k::MOV32pr)), FI)
++        .addReg(TRI->getBaseRegister());
++    M68k::addFrameReference(
++        BuildMI(Restore, DL, TII->get(M68k::MOV32rp), TRI->getBaseRegister()),
++        FI);
++  }
++
++  BuildMI(*BB, MI, DL, TII->get(M68k::EH_SJLJ_SETUP))
++      .addMBB(Restore)
++      .addRegMask(TRI->getNoPreservedMask());
++  BB->addSuccessor(Main, BranchProbability::getOne());
++  BB->addSuccessor(Restore, BranchProbability::getZero());
++
++  Register MainDst = MRI.createVirtualRegister(&M68k::DR32RegClass);
++  BuildMI(Main, DL, TII->get(M68k::MOVI32ri), MainDst).addImm(0);
++  Main->addSuccessor(Sink);
++
++  Register RestoreDst = MRI.createVirtualRegister(&M68k::DR32RegClass);
++  BuildMI(Restore, DL, TII->get(M68k::MOVI32ri), RestoreDst).addImm(1);
++  BuildMI(Restore, DL, TII->get(M68k::BRA8)).addMBB(Sink);
++  Restore->addSuccessor(Sink);
++
++  BuildMI(*Sink, Sink->begin(), DL, TII->get(M68k::PHI), Dst)
++      .addReg(MainDst)
++      .addMBB(Main)
++      .addReg(RestoreDst)
++      .addMBB(Restore);
++  MI.eraseFromParent();
++  return Sink;
++}
++
+ /// The later passes change the loop to MOVE (An)+,(Am)+ and DBRA.
+ MachineBasicBlock *
+ M68kTargetLowering::EmitCopyLoop(MachineInstr &MI,
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index 93a9a6bb2..5a5a31830 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -238,6 +238,7 @@ private:
+ 
+   MachineBasicBlock *EmitCopyLoop(MachineInstr &MI,
+                                   MachineBasicBlock *BB) const;
++  MachineBasicBlock *EmitSetJmp(MachineInstr &MI, MachineBasicBlock *BB) const;
+   MachineBasicBlock *EmitLoweredSelect(MachineInstr &I,
+                                        MachineBasicBlock *MBB) const;
+   MachineBasicBlock *EmitLoweredSegAlloca(MachineInstr &MI,
+diff --git a/llvm/lib/Target/M68k/M68kInstrCompiler.td b/llvm/lib/Target/M68k/M68kInstrCompiler.td
+index d7bbeab75..c6d544626 100644
+--- a/llvm/lib/Target/M68k/M68kInstrCompiler.td
++++ b/llvm/lib/Target/M68k/M68kInstrCompiler.td
+@@ -73,6 +73,22 @@ def COPY_LOOP
+                [(MxCopyLoop i32:$dst, i32:$src, timm:$count, timm:$size)]>;
+ 
+ 
++let hasSideEffects = 1, isNotDuplicable = 1 in {
++let usesCustomInserter = 1, Defs = [CCR], mayStore = 1 in
++def EH_SJLJ_SETJMP : MxPseudo<(outs MxDRD32:$dst), (ins MxARD32:$buf),
++                              [(set i32:$dst, (MxSetJmp i32:$buf))]>;
++
++// Execution can continue at $dst, with all registers changed but %sp and the
++// frame pointer. This generates no code.
++let isBranch = 1, isTerminator = 1 in
++def EH_SJLJ_SETUP : MxPseudo<(outs), (ins MxBrTarget16:$dst)>;
++}
++
++let isBranch = 1, isIndirectBranch = 1, isTerminator = 1, isBarrier = 1,
++    hasSideEffects = 1, mayLoad = 1, Constraints = "@earlyclobber $target" in
++def EH_SJLJ_LONGJMP : MxPseudo<(outs AR32_TC:$target), (ins AR32_TC:$buf)>;
++def : Pat<(MxLongJmp i32:$buf), (EH_SJLJ_LONGJMP AR32_TC:$buf)>;
++
+ // An instruction of the assembler that is encoded by M68kEncoder. It has
+ // three operands for every part: M68k::RawKind, the word, and an expression.
+ let isCodeGenOnly = 1, hasSideEffects = 1 in
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 9d5a23703..f0b9e560d 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -696,6 +696,24 @@ bool M68kInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+     return Expand2AddrUndef(MIB, get(M68k::SUBX16dd));
+   case M68k::SETCS_C32d:
+     return Expand2AddrUndef(MIB, get(M68k::SUBX32dd));
++
++  case M68k::EH_SJLJ_LONGJMP: {
++    MachineBasicBlock &MBB = *MI.getParent();
++    const DebugLoc &DL = MI.getDebugLoc();
++    Register Target = MI.getOperand(0).getReg();
++    Register Buf = MI.getOperand(1).getReg();
++    BuildMI(MBB, MI, DL, get(M68k::MOV32rp), Target).addImm(4).addReg(Buf);
++    BuildMI(MBB, MI, DL, get(M68k::MOV32rj), M68k::A6).addReg(Buf);
++    // This is the last one: the buffer can be on the stack that this frees, and
++    // an interrupt can change it then.
++    BuildMI(MBB, MI, DL, get(M68k::MOV32rp), M68k::SP).addImm(8).addReg(Buf);
++    BuildMI(MBB, MI, DL, get(M68k::JMP32j))
++        .addReg(Target, RegState::Kill)
++        .addReg(M68k::A6, RegState::Implicit)
++        .addReg(M68k::SP, RegState::Implicit);
++    MI.eraseFromParent();
++    return true;
++  }
+   }
+   return false;
+ }
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index 9a29ed424..319c91aa8 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -157,6 +157,14 @@ def MxCmov    : SDNode<"M68kISD::CMOV",        MxSDT_Cmov>;
+ // is the block to branch if condition is true, operand 2 is the
+ // condition code, and operand 3 is the flag operand produced by a CMP
+ // or TEST instruction.
++// __builtin_setjmp and __builtin_longjmp; the operand is the buffer.
++def MxSetJmp  : SDNode<"M68kISD::EH_SJLJ_SETJMP",
++                       SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>,
++                       [SDNPHasChain, SDNPMayStore, SDNPSideEffect]>;
++def MxLongJmp : SDNode<"M68kISD::EH_SJLJ_LONGJMP",
++                       SDTypeProfile<0, 1, [SDTCisVT<0, i32>]>,
++                       [SDNPHasChain, SDNPMayLoad, SDNPSideEffect]>;
++
+ // Copy loop: destination, source, number of elements, bytes per element
+ def MxCopyLoop : SDNode<"M68kISD::COPY_LOOP",
+                         SDTypeProfile<0, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index 78e18d9bc..4f806c1a2 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -67,6 +67,10 @@ M68kRegisterInfo::getCallPreservedMask(const MachineFunction &MF,
+   return CSR_STD_RegMask;
+ }
+ 
++const uint32_t *M68kRegisterInfo::getNoPreservedMask() const {
++  return CSR_NoRegs_RegMask;
++}
++
+ const TargetRegisterClass *
+ M68kRegisterInfo::getRegsForTailCall(const MachineFunction &MF) const {
+   return &M68k::XR32_TCRegClass;
+@@ -139,6 +143,8 @@ BitVector M68kRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
+ 
+   setBitVector(M68k::PC);
+   setBitVector(M68k::SP);
++  // Many instructions read this, but nothing defines it.
++  setBitVector(M68k::FPC);
+ 
+   if (TFI->hasFP(MF)) {
+     setBitVector(FramePtr);
+@@ -203,6 +209,8 @@ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+ 
+   if (BasePtr == StackPtr)
+     FIOffset += SPAdj;
++  // The calculation is unsigned, and an address has 32 bits.
++  FIOffset = SignExtend64<32>(FIOffset);
+ 
+   if (isInt<16>(FIOffset + Imm)) {
+     Disp.ChangeToImmediate(FIOffset + Imm);
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.h b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+index 5e0928ca0..3b20b6be3 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.h
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+@@ -55,6 +55,9 @@ public:
+   const uint32_t *getCallPreservedMask(const MachineFunction &MF,
+                                        CallingConv::ID) const override;
+ 
++  /// All registers are changed.
++  const uint32_t *getNoPreservedMask() const override;
++
+   /// Returns a register class with registers that can be used in forming tail
+   /// calls.
+   const TargetRegisterClass *
+diff --git a/llvm/test/CodeGen/M68k/setjmp.ll b/llvm/test/CodeGen/M68k/setjmp.ll
+new file mode 100644
+index 000000000..9b7e7f037
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/setjmp.ll
+@@ -0,0 +1,64 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -code-model=large -relocation-model=static -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -relocation-model=pic -verify-machineinstrs | FileCheck %s --check-prefix=PIC
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -O0 -verify-machineinstrs -o /dev/null
++
++; The buffer has the layout of GCC: frame pointer, address, stack pointer.
++
++@buf = external global [5 x ptr]
++declare i32 @llvm.eh.sjlj.setjmp(ptr) returns_twice
++declare void @llvm.eh.sjlj.longjmp(ptr)
++declare void @g(i32)
++declare void @use(ptr, ptr)
++
++; All registers are saved, and %x is on the stack.
++define i32 @setjmp(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: setjmp:
++; CHECK:         link.w %a6
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a5,
++; CHECK:         move.l #[[RESTORE:.LBB0_[0-9]+]], (4,%a{{[0-7]}})
++; CHECK:         jsr g
++; CHECK:         rts
++; CHECK:       [[RESTORE]]: | Block address taken
++; CHECK:         moveq #1, %d0
++; PIC-LABEL: setjmp:
++; PIC:           lea ([[RESTORE:.LBB0_[0-9]+]],%pc), [[A:%a[0-7]]]
++; PIC:           move.l [[A]], (4,%a{{[0-7]}})
++; PIC:         [[RESTORE]]: | Block address taken
++entry:
++  %x = mul i32 %a, 3
++  %r = call i32 @llvm.eh.sjlj.setjmp(ptr @buf) returns_twice
++  %c = icmp eq i32 %r, 0
++  br i1 %c, label %first, label %second
++first:
++  call void @g(i32 %a)
++  ret i32 %b
++second:
++  %y = add i32 %x, %b
++  ret i32 %y
++}
++
++; %sp is last, because the buffer can be on the stack that this frees.
++define void @longjmp(ptr %buf) noreturn nounwind {
++; CHECK-LABEL: longjmp:
++; CHECK:         move.l (4,%sp), %a0
++; CHECK-NEXT:    move.l (4,%a0), %a1
++; CHECK-NEXT:    move.l (%a0), %a6
++; CHECK-NEXT:    move.l (8,%a0), %sp
++; CHECK-NEXT:    jmp (%a1)
++  call void @llvm.eh.sjlj.longjmp(ptr %buf)
++  unreachable
++}
++
++; The base pointer has a copy that %a6 can address.
++define void @base_pointer(i32 %n) nounwind {
++; CHECK-LABEL: base_pointer:
++; CHECK:         move.l %sp, %a4
++; CHECK:         move.l %a4, (-4,%a6)
++; CHECK:       | Block address taken
++; CHECK:         move.l (-4,%a6), %a4
++  %aligned = alloca [16 x i8], align 64
++  %array = alloca i8, i32 %n
++  %r = call i32 @llvm.eh.sjlj.setjmp(ptr @buf) returns_twice
++  call void @use(ptr %aligned, ptr %array)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/store-pcrel.ll b/llvm/test/CodeGen/M68k/store-pcrel.ll
+new file mode 100644
+index 000000000..3aaacd95b
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/store-pcrel.ll
+@@ -0,0 +1,31 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -relocation-model=static -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -relocation-model=pic -verify-machineinstrs | FileCheck %s
++
++; Nothing can be written with an address relative to PC. A store to a global
++; variable with an offset could not be selected.
++
++@a = internal global [5 x i32] zeroinitializer
++@b = internal global [5 x i8] zeroinitializer
++
++define void @element(i32 %x) nounwind {
++; CHECK-LABEL: element:
++; CHECK:         lea (a,%pc), [[A:%a[0-7]]]
++; CHECK:         move.l {{.*}}, (8,[[A]])
++  store i32 %x, ptr getelementptr inbounds ([5 x i32], ptr @a, i32 0, i32 2)
++  ret void
++}
++
++define void @byte(i8 %x) nounwind {
++; CHECK-LABEL: byte:
++; CHECK:         lea (b,%pc), [[A:%a[0-7]]]
++; CHECK:         move.b {{.*}}, (3,[[A]])
++  store volatile i8 %x, ptr getelementptr inbounds ([5 x i8], ptr @b, i32 0, i32 3)
++  ret void
++}
++
++define i32 @load() nounwind {
++; CHECK-LABEL: load:
++; CHECK:         move.l (a+4,%pc), %d0
++  %x = load volatile i32, ptr getelementptr inbounds ([5 x i32], ptr @a, i32 0, i32 1)
++  ret i32 %x
++}
+-- 
+2.53.0
+

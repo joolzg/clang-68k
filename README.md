@@ -88,17 +88,18 @@ this repository.
 | 0011 | Loops without `dbra` and auto-increment addressing; slow shifts by 9 to 15 bits on the 68000 |
 | 0012 | Values in the wrong stack slots when several registers are saved with one `movem`; wrong results of some comparisons (`cmp` followed by `subx` or `addx`); `__builtin_mul_overflow` missed overflows and used `mulu.l` on a 68000; arguments without a size or with an alignment above 4; crashes with stack frames over 32 KB, vector comparisons, `__builtin_return_address` and `__builtin_frame_address` |
 | 0013 | Inline assembly and `.s` files: only some instructions were known, and some gave wrong code without a message (everything after a `;` was dropped, `move.w #x,%sr` changed `%d0`, 16-bit index registers were used as 32-bit ones); `cmpi` with an operand relative to PC on the 68000 in the small code model; 32-bit displacements relative to PC in assembly for the 68020 |
+| 0014 | `__builtin_setjmp` and `__builtin_longjmp` were missing; the compiler stopped with "Cannot select" at a store like `array[2] = x` to a global array in the small code model, which is the default, and sometimes with `-fPIC` |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0013 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0014 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 195 of 195 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 197 of 197 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2 and -Os for 68020
-  and 68040: 72 of 72 pass.
+  and 68040: 80 of 80 pass.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
   addressing modes. All but two are accepted, `sub.b` and `subq.b` with an address
   register, which do not exist. The bytes are the same, or a longer form of the same
@@ -110,17 +111,21 @@ been submitted upstream.
 
 | | 68000 -O0 | 68000 -O2 | 68020 -O0 | 68020 -O2 |
 |---|---|---|---|---|
-| Pass | 1546 | 1545 | 1613 | 1593 |
-| Rejected by clang, mostly GCC-only extensions | 51 | 57 | 56 | 61 |
+| Pass | 1549 | 1552 | 1616 | 1595 |
+| Rejected by clang, mostly GCC-only extensions | 48 | 49 | 53 | 58 |
 | Skipped, also fails with gcc here | 88 | 89 | 23 | 34 |
 | Compiler error or crash | 0 | 0 | 0 | 0 |
-| Runs but gives a wrong result, or takes too long | 13 | 10 | 9 | 14 |
+| Runs but gives a wrong result, or takes too long | 13 | 11 | 9 | 15 |
 | Does not link | 4 | 1 | 1 | 0 |
+
+These runs use the large code model. In the small one, the default, the 68000 gives the
+same results, except for programs that are too large for it: it reaches 32 KB.
 
 None of the remaining wrong results is a known M68k bug. Most of these programs also
 fail with clang on x86-64, because they need flags such as `-fwrapv` that the scripts
 do not pass, or rely on GCC-specific behaviour. `20010122-1` needs a frame pointer in
-the caller. `920501-6`, `memcpy-2`, `strcpy-1` and `pr23135` pass on the 68000 with a
+the caller. `pr64242` compares a new `alloca` with a pointer from memory, and LLVM
+assumes that these are never equal. `920501-6`, `memcpy-2`, `strcpy-1` and `pr23135` pass on the 68000 with a
 higher cycle limit. `printf-chk-1`, `vprintf-chk-1` and the programs that do not link
 were not investigated. The rejections include some of `memclr` and
 `memcpy-a1` to `-a8`, which took longer than the 20-second limit on a busy machine.
@@ -136,7 +141,6 @@ see the comments at the top of the scripts.
   in calls between the two.
 - A struct with a bit-field that is exactly as wide as a machine type and already
   aligned can have alignment 1 instead of gcc's 2. Its size and contents match.
-- `__builtin_setjmp` is not supported.
 - The assembler covers the 68000. Of the additions in later CPUs and the FPU it
   only knows what the compiler uses. For other instructions use a separate file for
   GNU as, or `-fno-integrated-as`.
