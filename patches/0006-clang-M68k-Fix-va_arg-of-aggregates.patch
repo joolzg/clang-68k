@@ -1,0 +1,87 @@
+From 5cced266f79b8ceb2cafe1bcca33c8f30127fa7a Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:28:05 +0100
+Subject: [PATCH 6/7] [clang][M68k] Fix va_arg of aggregates
+
+Aggregates are passed byval, but va_arg expected a pointer to them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/lib/CodeGen/Targets/M68k.cpp      | 25 ++++++++++++++++++++++++-
+ clang/test/CodeGen/M68k/va-arg-struct.c | 19 +++++++++++++++++++
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+ create mode 100644 clang/test/CodeGen/M68k/va-arg-struct.c
+
+diff --git a/clang/lib/CodeGen/Targets/M68k.cpp b/clang/lib/CodeGen/Targets/M68k.cpp
+index 120022105..e9d7fc371 100644
+--- a/clang/lib/CodeGen/Targets/M68k.cpp
++++ b/clang/lib/CodeGen/Targets/M68k.cpp
+@@ -18,16 +18,39 @@ using namespace clang::CodeGen;
+ 
+ namespace {
+ 
++class M68kABIInfo : public DefaultABIInfo {
++public:
++  M68kABIInfo(CodeGenTypes &CGT) : DefaultABIInfo(CGT) {}
++
++  RValue EmitVAArg(CodeGenFunction &CGF, Address VAListAddr, QualType Ty,
++                   AggValueSlot Slot) const override;
++};
++
+ class M68kTargetCodeGenInfo : public TargetCodeGenInfo {
+ public:
+   M68kTargetCodeGenInfo(CodeGenTypes &CGT)
+-      : TargetCodeGenInfo(std::make_unique<DefaultABIInfo>(CGT)) {}
++      : TargetCodeGenInfo(std::make_unique<M68kABIInfo>(CGT)) {}
+   void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
+                            CodeGen::CodeGenModule &M) const override;
+ };
+ 
+ } // namespace
+ 
++RValue M68kABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
++                              QualType Ty, AggValueSlot Slot) const {
++  if (!isAggregateTypeForABI(Ty))
++    return DefaultABIInfo::EmitVAArg(CGF, VAListAddr, Ty, Slot);
++
++  // Aggregates are passed byval, i.e. the object itself is on the stack. Only
++  // C++ records that cannot be copied bitwise are passed as a pointer.
++  bool IsIndirect =
++      getRecordArgABI(Ty, getCXXABI()) == CGCXXABI::RAA_Indirect;
++  return emitVoidPtrVAArg(CGF, VAListAddr, Ty, IsIndirect,
++                          getContext().getTypeInfoInChars(Ty),
++                          CharUnits::fromQuantity(4),
++                          /*AllowHigherAlign=*/false, Slot);
++}
++
+ void M68kTargetCodeGenInfo::setTargetAttributes(
+     const Decl *D, llvm::GlobalValue *GV, CodeGen::CodeGenModule &M) const {
+   if (const auto *FD = dyn_cast_or_null<FunctionDecl>(D)) {
+diff --git a/clang/test/CodeGen/M68k/va-arg-struct.c b/clang/test/CodeGen/M68k/va-arg-struct.c
+new file mode 100644
+index 000000000..7df3709c8
+--- /dev/null
++++ b/clang/test/CodeGen/M68k/va-arg-struct.c
+@@ -0,0 +1,19 @@
++// RUN: %clang_cc1 -triple m68k-linux -emit-llvm -o - %s | FileCheck %s
++
++// Aggregates are passed byval, so va_arg must read the object itself from the
++// argument area instead of a pointer to it.
++
++struct S { int a, b; };
++
++// CHECK-LABEL: define{{.*}} i32 @f(
++// CHECK:      %[[CUR:.*]] = load ptr, ptr %ap
++// CHECK-NEXT: %[[NEXT:.*]] = getelementptr inbounds i8, ptr %[[CUR]], i32 8
++// CHECK-NEXT: store ptr %[[NEXT]], ptr %ap
++// CHECK-NEXT: call void @llvm.memcpy{{.*}}(ptr {{.*}} %s, ptr {{.*}} %[[CUR]], i32 8, i1 false)
++int f(int n, ...) {
++  __builtin_va_list ap;
++  __builtin_va_start(ap, n);
++  struct S s = __builtin_va_arg(ap, struct S);
++  __builtin_va_end(ap);
++  return s.b;
++}
+-- 
+2.53.0
+

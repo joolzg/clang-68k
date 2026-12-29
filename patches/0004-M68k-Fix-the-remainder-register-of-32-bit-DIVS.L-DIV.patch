@@ -1,0 +1,69 @@
+From 9c6a95a26c034aa2323727e7322f604c818756b9 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:28:00 +0100
+Subject: [PATCH 4/7] [M68k] Fix the remainder register of 32-bit DIVS.L/DIVU.L
+
+Dr was always encoded as %d0, so a division into any other register overwrote %d0 with the remainder. The assembly output looked correct; only object files were affected.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td | 13 +++++++++----
+ llvm/test/MC/M68k/Arith/Classes/MxDiMu.s    |  7 +++++++
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 56b71db2d..bb45cd08b 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -590,7 +590,12 @@ class MxDiMuOp_DD<string MN, bits<4> CMD, bit SIGNED = false,
+ }
+ 
+ // $dreg <- $dreg op $dreg
+-class MxDiMuOp_DD_Long<string MN, SDNode NODE, bits<10> CMD, bit SIGNED = false>
++// The extension word names two registers: Dq (or Dl) and Dr (or Dh). For the
++// 32-bit forms of DIVS.L/DIVU.L the remainder is written to Dr unless Dr is the
++// same register as Dq, so Dr must be $dst or an unrelated register is clobbered.
++// MULS.L/MULU.L ignore Dh in their 32-bit form.
++class MxDiMuOp_DD_Long<string MN, SDNode NODE, bits<10> CMD, bit SIGNED = false,
++                       bit IS_DIV = false>
+     : MxInst<(outs MxDRD32:$dst), (ins MxDRD32:$src, MxDRD32:$opd), MN#"\t$opd, $dst",
+              [(set i32:$dst, CCR, (NODE i32:$src, i32:$opd))]> {
+   let Inst = (ascend
+@@ -602,7 +607,7 @@ class MxDiMuOp_DD_Long<string MN, SDNode NODE, bits<10> CMD, bit SIGNED = false>
+       !if(SIGNED, 0b1, 0b0),
+       /*SIZE*/0b0, 0b0000000,
+       // Dr REGISTER
+-      0b000)
++      !if(IS_DIV, (operand "$dst", 3), (descend 0b000)))
+   );
+ }
+ 
+@@ -633,8 +638,8 @@ multiclass MxDiMuOp<string MN, bits<4> CMD> {
+ 
+ defm DIV : MxDiMuOp<"div", 0x8>;
+ 
+-def SDIVd32d32 : MxDiMuOp_DD_Long<"divs.l", sdiv, 0x131, /*SIGNED*/true>;
+-def UDIVd32d32 : MxDiMuOp_DD_Long<"divu.l", udiv, 0x131, /*SIGNED*/false>;
++def SDIVd32d32 : MxDiMuOp_DD_Long<"divs.l", sdiv, 0x131, /*SIGNED*/true, /*IS_DIV*/true>;
++def UDIVd32d32 : MxDiMuOp_DD_Long<"divu.l", udiv, 0x131, /*SIGNED*/false, /*IS_DIV*/true>;
+ 
+ // This is used to cast immediates to 16-bits for operations which don't
+ // support smaller immediate sizes.
+diff --git a/llvm/test/MC/M68k/Arith/Classes/MxDiMu.s b/llvm/test/MC/M68k/Arith/Classes/MxDiMu.s
+index 964dbfcc1..46278f2f5 100644
+--- a/llvm/test/MC/M68k/Arith/Classes/MxDiMu.s
++++ b/llvm/test/MC/M68k/Arith/Classes/MxDiMu.s
+@@ -36,3 +36,10 @@ muls.l	%d1, %d0
+ ; CHECK:      mulu.l  %d1, %d0
+ ; CHECK-SAME: encoding: [0x4c,0x01,0x00,0x00]
+ mulu.l	%d1, %d0
++; The remainder register must be the same as the quotient register.
++; CHECK:	divs.l	%d0, %d1
++; CHECK-SAME: encoding: [0x4c,0x40,0x18,0x01]
++divs.l	%d0, %d1
++; CHECK:	divu.l	%d2, %d3
++; CHECK-SAME: encoding: [0x4c,0x42,0x30,0x03]
++divu.l	%d2, %d3
+-- 
+2.53.0
+
