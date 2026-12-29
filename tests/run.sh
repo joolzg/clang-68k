@@ -11,13 +11,14 @@ gcc=m68k-linux-gnu-gcc
 flags="-fno-pic -Xclang -mcmodel=large"
 # Soft-float helpers built by clang; libgcc returns doubles in %fp0 instead.
 rt="${RT-$here/../install/lib/m68k/libclang_softfp.a}"
-# The last seven check themselves.
-tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c"
+# The last eight check themselves.
+tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c unwind.cpp"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 
 for src in $tests; do
-  "$gcc" -O1 -static -fno-exceptions -fno-rtti "$here/$src" -lm -o "$out/$src.ref" 2>"$out/$src.referr" \
+  [[ $src == unwind.cpp ]] && { ref=m68k-linux-gnu-g++; noeh=; } || { ref="$gcc"; noeh="-fno-exceptions -fno-rtti"; }
+  "$ref" -O1 -static $noeh "$here/$src" -lm -o "$out/$src.ref" 2>"$out/$src.referr" \
     && timeout 20 "$qemu" "$out/$src.ref" >"$out/$src.want" \
     || { echo "REFERENCE FAILED $src"; cat "$out/$src.referr"; exit 2; }
 done
@@ -25,7 +26,8 @@ done
 one() { # src opt cpu
   local id="$1-$2-$3" cc="$bin/clang" extra=()
   [[ $1 == *.cpp ]] && { cc="$bin/clang++"; extra=(-fno-exceptions -fno-rtti); }
-  if ! timeout 60 "$cc" --target=m68k-linux-gnu -mcpu="$3" "$2" "${extra[@]}" $flags -c "$here/$1" -o "$out/$id.o" 2>"$out/$id.err"; then
+  [[ $1 == unwind.cpp ]] && extra=()
+  if ! timeout 60 "$cc" --target=m68k-linux-gnu -mcpu="$3" ${2/+/ } "${extra[@]}" $flags -c "$here/$1" -o "$out/$id.o" 2>"$out/$id.err"; then
     echo "FAIL compile $id: $(grep -m1 -E 'error|Assertion|LLVM ERROR|UNREACHABLE' "$out/$id.err")"; return; fi
   if ! m68k-linux-gnu-g++ -static "$out/$id.o" $rt -lm -o "$out/$id" 2>"$out/$id.err"; then
     echo "FAIL link $id: $(head -1 "$out/$id.err")"; return; fi
@@ -35,7 +37,7 @@ one() { # src opt cpu
   echo "PASS $id"
 }
 
-for src in $tests; do for opt in -O0 -O1 -O2 -Os; do for cpu in 68020 68040; do
+for src in $tests; do for opt in -O0 -O1 -O2 -Os -O2+-g; do for cpu in 68020 68040; do
   one "$src" "$opt" "$cpu" &
 done; done; wait; done | sort | tee "$out/results"
 ! grep -q ^FAIL "$out/results"

@@ -1,0 +1,3427 @@
+From 66ef6f2d127fe05f107173d657f788cfb45a5a84 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:48:20 +0100
+Subject: [PATCH] [M68k] Fix -g and unwind information, support C++ exceptions
+
+- The compiler stopped with an assertion at -g with optimization, because
+  liveness calculations did not skip debug instructions.
+- The implicit operands of a register copy that is moved up, past an
+  instruction that sets CCR, went to an unrelated instruction.
+- Debug and unwind information changed the code: conditional moves were not
+  joined and registers were not saved with -(%sp).
+- The unwind information was wrong: the offset of the frame address was
+  negative, the saved registers were missing, and the return address was in
+  %a0 instead of register 24. The numbers of the FP registers were wrong too.
+  The registers are saved relative to %a6 in functions with a realigned
+  stack. C++ exceptions work now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/test/CodeGen/M68k/debug-info.c          |  39 ++
+ llvm/lib/Target/M68k/M68kFrameLowering.cpp    |  56 +-
+ llvm/lib/Target/M68k/M68kFrameLowering.h      |   4 +
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  13 +-
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        |   6 +-
+ llvm/lib/Target/M68k/M68kPeephole.cpp         |  52 +-
+ llvm/lib/Target/M68k/M68kRegisterInfo.cpp     |   7 +-
+ llvm/lib/Target/M68k/M68kRegisterInfo.td      |  12 +-
+ .../M68k/MCTargetDesc/M68kMCTargetDesc.cpp    |   2 +-
+ .../CodeGen/M68k/Alloc/dyn_alloca_aligned.ll  |   7 +-
+ llvm/test/CodeGen/M68k/Arith/imul.ll          |  43 +-
+ llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll    |   4 +-
+ llvm/test/CodeGen/M68k/Atomics/rmw.ll         | 237 ++++----
+ llvm/test/CodeGen/M68k/CConv/fastcc-call.ll   |   4 +-
+ .../M68k/CodeModel/Large/Atomics/cmpxchg.ll   |   4 +-
+ .../M68k/CodeModel/Large/Atomics/rmw.ll       | 550 ++++++++++--------
+ .../Large/large-pie-global-access.ll          |   4 +-
+ .../CodeGen/M68k/CodeModel/Large/large-pie.ll |   2 +-
+ .../Medium/medium-pie-global-access.ll        |   4 +-
+ .../M68k/CodeModel/Medium/medium-pie.ll       |   2 +-
+ .../Small/small-pie-global-access.ll          |   4 +-
+ .../CodeGen/M68k/CodeModel/Small/small-pie.ll |   2 +-
+ llvm/test/CodeGen/M68k/Control/cmp.ll         |   9 +-
+ .../CodeGen/M68k/Control/non-cmov-switch.ll   |  54 +-
+ llvm/test/CodeGen/M68k/Data/link-unlnk.ll     |   8 +-
+ llvm/test/CodeGen/M68k/PR57660.ll             |   4 +-
+ llvm/test/CodeGen/M68k/Regression/175472.ll   |  16 +-
+ llvm/test/CodeGen/M68k/TLS/tls-arid.ll        |   2 +-
+ llvm/test/CodeGen/M68k/gcc_except_table.ll    |   2 +-
+ llvm/test/CodeGen/M68k/inline-asm.ll          |   4 +-
+ llvm/test/CodeGen/M68k/loops.ll               |  13 +-
+ llvm/test/CodeGen/M68k/multiple-return.ll     |   6 +-
+ .../M68k/naked-fn-with-frame-pointer.ll       |   2 +-
+ llvm/test/CodeGen/M68k/register-spills.ll     |  49 +-
+ llvm/test/CodeGen/M68k/unwind-info.ll         | 130 +++++
+ llvm/test/CodeGen/M68k/varargs.ll             |   2 +-
+ 36 files changed, 881 insertions(+), 478 deletions(-)
+ create mode 100644 clang/test/CodeGen/M68k/debug-info.c
+ create mode 100644 llvm/test/CodeGen/M68k/unwind-info.ll
+
+diff --git a/clang/test/CodeGen/M68k/debug-info.c b/clang/test/CodeGen/M68k/debug-info.c
+new file mode 100644
+index 000000000..bc646d1e5
+--- /dev/null
++++ b/clang/test/CodeGen/M68k/debug-info.c
+@@ -0,0 +1,39 @@
++// REQUIRES: m68k-registered-target
++// Debug information must not change the code.
++// RUN: %clang_cc1 -triple m68k-unknown-linux-gnu -target-cpu M68000 -O2 -S -o %t.plain %s
++// RUN: %clang_cc1 -triple m68k-unknown-linux-gnu -target-cpu M68000 -O2 -debug-info-kind=limited -S -o %t.debug %s
++// RUN: grep -E '^	[a-z]' %t.plain | sed 's/ *|.*//' > %t.plain.code
++// RUN: grep -E '^	[a-z]' %t.debug | sed 's/ *|.*//' > %t.debug.code
++// RUN: diff %t.plain.code %t.debug.code
++
++int g(int);
++extern int table[64];
++
++int select_twice(int *p, int n) {
++  int best = 0, at = 0;
++  for (int i = 0; i < n; i++) {
++    int value = p[i], is_better = value > best;
++    best = is_better ? value : best;
++    int position = is_better ? i : at;
++    at = position;
++  }
++  table[at] = 0;
++  return best;
++}
++
++int saved(int n) {
++  int sum = 0;
++  while (n--) {
++    int value = g(n);
++    sum += value;
++  }
++  return sum;
++}
++
++int flags(int a, int b, int c) {
++  int smaller = a < b, copy = c;
++  if (smaller)
++    copy += g(a);
++  int other = copy ? b : a;
++  return smaller ? copy : other + g(copy);
++}
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+index 69c11b058..3bd51cc3b 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -76,6 +76,17 @@ bool M68kFrameLowering::needsFrameIndexResolution(
+          MF.getInfo<M68kMachineFunctionInfo>()->getHasPushSequences();
+ }
+ 
++bool M68kFrameLowering::isAtFramePointer(const MachineFunction &MF,
++                                         int FI) const {
++  // The unwinder looks for the saved registers at a constant distance from the
++  // caller's frame, and does not know the padding of a realigned stack.
++  return FI < 0 || any_of(
++                       MF.getFrameInfo().getCalleeSavedInfo(),
++                       [FI](const CalleeSavedInfo &Info) {
++                         return Info.getFrameIdx() == FI;
++                       });
++}
++
+ // NOTE: this only has a subset of the full frame index logic. In
+ // particular, the FI < 0 and AfterFPPop logic is handled in
+ // M68kRegisterInfo::eliminateFrameIndex, but not here. Possibly
+@@ -107,7 +118,7 @@ M68kFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
+   // TODO: Support tail calls
+   if (TRI->hasBasePointer(MF)) {
+     assert(HasFP && "VLAs and dynamic stack realign, but no FP?!");
+-    if (FI < 0) {
++    if (isAtFramePointer(MF, FI)) {
+       // Skip the saved FP.
+       return StackOffset::getFixed(Offset + SlotSize);
+     }
+@@ -116,7 +127,7 @@ M68kFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
+     return StackOffset::getFixed(Offset + StackSize);
+   }
+   if (TRI->hasStackRealignment(MF)) {
+-    if (FI < 0) {
++    if (isAtFramePointer(MF, FI)) {
+       // Skip the saved FP.
+       return StackOffset::getFixed(Offset + SlotSize);
+     }
+@@ -460,19 +471,20 @@ void M68kFrameLowering::emitPrologueCalleeSavedFrameMoves(
+   MachineFrameInfo &MFI = MF.getFrameInfo();
+   const MCRegisterInfo *MRI = MF.getContext().getRegisterInfo();
+ 
+-  // Add callee saved registers to move list.
+-  const auto &CSI = MFI.getCalleeSavedInfo();
+-  if (CSI.empty())
+-    return;
+-
+-  // Calculate offsets.
+-  for (const auto &I : CSI) {
+-    int64_t Offset = MFI.getObjectOffset(I.getFrameIdx());
+-    MCRegister Reg = I.getReg();
+-
+-    unsigned DwarfReg = MRI->getDwarfRegNum(Reg, true);
++  // MOVEM puts the registers in its own order, the first one at the lowest
++  // address, whatever their frame indices are.
++  SmallVector<std::pair<unsigned, MCRegister>, 16> Regs;
++  int64_t Offset = 0;
++  for (const auto &I : MFI.getCalleeSavedInfo()) {
++    Regs.emplace_back(TRI->getSpillRegisterOrder(I.getReg()), I.getReg());
++    Offset = std::min(Offset, MFI.getObjectOffset(I.getFrameIdx()));
++  }
++  llvm::sort(Regs);
++  for (auto [Order, Reg] : Regs) {
+     BuildCFI(MBB, MBBI, DL,
+-             MCCFIInstruction::createOffset(nullptr, DwarfReg, Offset));
++             MCCFIInstruction::createOffset(
++                 nullptr, MRI->getDwarfRegNum(Reg, true), Offset));
++    Offset += SlotSize;
+   }
+ }
+ 
+@@ -566,7 +578,7 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+       // Define the current CFA rule to use the provided offset.
+       assert(StackSize);
+       BuildCFI(MBB, MBBI, DL,
+-               MCCFIInstruction::cfiDefCfaOffset(nullptr, 2 * stackGrowth));
++               MCCFIInstruction::cfiDefCfaOffset(nullptr, -2 * stackGrowth));
+ 
+       // Change the rule for the FramePtr to be an "offset" rule.
+       int DwarfFramePtr = TRI->getDwarfRegNum(MachineFramePtr, true);
+@@ -593,12 +605,10 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+   }
+ 
+   // Skip the callee-saved push instructions.
+-  bool PushedRegs = false;
+   int StackOffset = 2 * stackGrowth;
+ 
+   while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
+          MBBI->getOpcode() == M68k::PUSH32r) {
+-    PushedRegs = true;
+     ++MBBI;
+ 
+     if (!HasFP && NeedsDwarfCFI) {
+@@ -606,7 +616,7 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+       // Define the current CFA rule to use the provided offset.
+       assert(StackSize);
+       BuildCFI(MBB, MBBI, DL,
+-               MCCFIInstruction::cfiDefCfaOffset(nullptr, StackOffset));
++               MCCFIInstruction::cfiDefCfaOffset(nullptr, -StackOffset));
+       StackOffset += stackGrowth;
+     }
+   }
+@@ -651,19 +661,21 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+     }
+   }
+ 
+-  if (((!HasFP && NumBytes) || PushedRegs) && NeedsDwarfCFI) {
++  if (NeedsDwarfCFI) {
+     // Mark end of stack pointer adjustment.
+     if (!HasFP && NumBytes) {
+       // Define the current CFA rule to use the provided offset.
+       assert(StackSize);
+       BuildCFI(
+           MBB, MBBI, DL,
+-          MCCFIInstruction::cfiDefCfaOffset(nullptr, -StackSize + stackGrowth));
++          MCCFIInstruction::cfiDefCfaOffset(nullptr, StackSize - stackGrowth));
+     }
+ 
+     // Emit DWARF info specifying the offsets of the callee-saved registers.
+-    if (PushedRegs)
+-      emitPrologueCalleeSavedFrameMoves(MBB, MBBI, DL);
++    while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
++           MBBI->getOpcode() == M68k::MOVM32pm)
++      ++MBBI;
++    emitPrologueCalleeSavedFrameMoves(MBB, MBBI, DL);
+   }
+ 
+   // TODO Interrupt handlers
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.h b/llvm/lib/Target/M68k/M68kFrameLowering.h
+index 3d248d57f..5672e6587 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.h
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.h
+@@ -149,6 +149,10 @@ public:
+   /// This method should return the base register and offset used to reference
+   /// a frame index location. The offset is returned directly, and the base
+   /// register is returned via FrameReg.
++  /// Whether an object of a function with a realigned stack is found from the
++  /// frame pointer: arguments and saved registers.
++  bool isAtFramePointer(const MachineFunction &MF, int FI) const;
++
+   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
+                                      Register &FrameReg) const override;
+ 
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index b33b662e7..48c7de24e 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -3318,7 +3318,7 @@ M68kTargetLowering::EmitLoweredSelect(MachineInstr &MI,
+   M68k::CondCode CC = M68k::CondCode(MI.getOperand(3).getImm());
+   M68k::CondCode OppCC = M68k::GetOppositeBranchCondition(CC);
+   MachineBasicBlock::iterator NextMIIt =
+-      std::next(MachineBasicBlock::iterator(MI));
++      next_nodbg(MachineBasicBlock::iterator(MI), MBB->end());
+ 
+   // Check for case 1, where there are multiple CMOVs with the same condition
+   // first.  Of the two cases of multiple CMOV lowerings, case 1 reduces the
+@@ -3330,8 +3330,17 @@ M68kTargetLowering::EmitLoweredSelect(MachineInstr &MI,
+            (NextMIIt->getOperand(3).getImm() == CC ||
+             NextMIIt->getOperand(3).getImm() == OppCC)) {
+       LastCMOV = &*NextMIIt;
+-      ++NextMIIt;
++      NextMIIt = next_nodbg(NextMIIt, MBB->end());
+     }
++    // The debug instructions between them go after the last one.
++    SmallVector<MachineInstr *, 4> Between;
++    for (auto I = MachineBasicBlock::iterator(MI); &*I != LastCMOV; ++I)
++      if (I->isDebugInstr())
++        Between.push_back(&*I);
++    MachineBasicBlock::iterator After =
++        std::next(MachineBasicBlock::iterator(LastCMOV));
++    for (MachineInstr *Debug : Between)
++      MBB->splice(After, MBB, Debug);
+   }
+ 
+   // This checks for case 2, but only do this if we didn't already find
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index f0b9e560d..cf6846293 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -790,7 +790,7 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+   Live.addLiveOuts(MBB);
+   for (auto I = MBB.end(); I != MI;) {
+     --I;
+-    if (I != MI)
++    if (I != MI && !I->isDebugInstr())
+       Live.stepBackward(*I);
+   }
+ 
+@@ -813,6 +813,10 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+   if (Place != MBB.end()) {
+     // The register is still used after the new place.
+     BuildMI(MBB, Place, DL, TII.get(Opc), DstReg).addReg(SrcReg);
++    // lowerCopy adds the implicit operands of the copy to the instruction
++    // before it. That must not be one that has nothing to do with it.
++    if (MI->getNumOperands() > 2)
++      BuildMI(MBB, MI, DL, TII.get(TargetOpcode::KILL), DstReg).addReg(DstReg);
+     return;
+   }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index 300e04fac..5a0d149ff 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -33,6 +33,7 @@
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/MC/MCDwarf.h"
+ 
+ using namespace llvm;
+ 
+@@ -498,7 +499,8 @@ bool M68kPeephole::changeLongImmediate(MachineInstr &MI) const {
+   for (MachineInstr &I : reverse(MBB)) {
+     if (&I == &MI)
+       break;
+-    Live.stepBackward(I);
++    if (!I.isDebugInstr())
++      Live.stepBackward(I);
+   }
+   Live.stepBackward(MI);
+   // MOVEQ changes CCR
+@@ -618,8 +620,15 @@ static std::optional<int64_t> getSPChange(const MachineInstr &MI) {
+ /// rest of it is allocated, and popped after this was released.
+ bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
+   bool Changed = false;
++  MachineFunction &MF = *MBB.getParent();
+   for (auto I = MBB.begin(); I != MBB.end(); ++I) {
+     auto Next = std::next(I);
++    // The unwind information of the adjustment
++    MachineInstr *OldCFI = nullptr;
++    if (Next != MBB.end() && Next->isCFIInstruction() && getSPChange(*I)) {
++      OldCFI = &*Next;
++      ++Next;
++    }
+     if (Next == MBB.end())
+       break;
+     bool IsSave = Next->getOpcode() == M68k::MOVM32pm;
+@@ -639,6 +648,25 @@ bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
+     if (Rest < 0 || Rest + 4 * popcount(Mask) != std::abs(*Change) ||
+         (*Change < 0) != IsSave)
+       continue;
++    // The distance from %sp to the frame changes with every new instruction.
++    int64_t CFAOffset = 0;
++    if (OldCFI) {
++      const MCCFIInstruction &CFI =
++          MF.getFrameInstructions()[OldCFI->getOperand(0).getCFIIndex()];
++      if (!IsSave || CFI.getOperation() != MCCFIInstruction::OpDefCfaOffset)
++        continue;
++      CFAOffset = CFI.getOffset() + *Change;
++      OldCFI->eraseFromParent();
++    }
++    auto AddCFI = [&](MachineBasicBlock::iterator Place, int64_t Bytes) {
++      if (!CFAOffset)
++        return;
++      CFAOffset += Bytes;
++      BuildMI(MBB, Place, DebugLoc(), TII->get(TargetOpcode::CFI_INSTRUCTION))
++          .addCFIIndex(MF.addFrameInst(
++              MCCFIInstruction::cfiDefCfaOffset(nullptr, CFAOffset)))
++          .setMIFlag(MachineInstr::FrameSetup);
++    };
+ 
+     // One or two registers are moved in less space, and not slower, by MOVE.
+     if (popcount(Mask) <= 2) {
+@@ -656,6 +684,7 @@ bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
+               .addReg(M68k::SP)
+               .addReg(Reg)
+               .setMIFlags(Move.getFlags());
++          AddCFI(At, 4);
+         } else {
+           BuildMI(MBB, At, Move.getDebugLoc(),
+                   TII->get(IsData ? M68k::MOV32do : M68k::MOV32ao), Reg)
+@@ -663,12 +692,14 @@ bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
+               .setMIFlags(Move.getFlags());
+         }
+       }
+-      if (Rest)
++      if (Rest) {
+         BuildMI(MBB, IsSave ? At : I, Adjust.getDebugLoc(),
+                 TII->get(IsSave ? M68k::SUB32ai : M68k::ADD32ai), M68k::SP)
+             .addReg(M68k::SP)
+             .addImm(Rest)
+             .setMIFlags(Adjust.getFlags());
++        AddCFI(At, Rest);
++      }
+       auto Last = std::prev(At);
+       Move.eraseFromParent();
+       Adjust.eraseFromParent();
+@@ -688,12 +719,15 @@ bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
+     for (const MachineOperand &MO : Move.implicit_operands())
+       New.add(MO);
+     New.cloneMemRefs(Move).setMIFlags(Move.getFlags());
+-    if (Rest)
++    AddCFI(I, 4 * popcount(Mask));
++    if (Rest) {
+       BuildMI(MBB, Place, Adjust.getDebugLoc(),
+               TII->get(IsSave ? M68k::SUB32ai : M68k::ADD32ai), M68k::SP)
+           .addReg(M68k::SP)
+           .addImm(Rest)
+           .setMIFlags(Adjust.getFlags());
++      AddCFI(Place, Rest);
++    }
+     Move.eraseFromParent();
+     Adjust.eraseFromParent();
+     I = New.getInstr()->getIterator();
+@@ -750,7 +784,8 @@ bool M68kPeephole::mergeAddress(MachineInstr &MI) const {
+     LiveRegUnits Live(*TRI);
+     Live.addLiveOuts(MBB);
+     for (auto J = std::prev(MBB.end()); J != I; --J)
+-      Live.stepBackward(*J);
++      if (!J->isDebugInstr())
++        Live.stepBackward(*J);
+     if (!Live.available(Dst))
+       return false;
+   }
+@@ -780,7 +815,8 @@ bool M68kPeephole::changeLoopBranch(MachineInstr &MI) const {
+     return false;
+   Register Counter = Sub->getOperand(0).getReg();
+   for (auto I = std::next(Sub); I != MI.getIterator(); ++I)
+-    if (I->readsRegister(Counter, TRI) || I->modifiesRegister(Counter, TRI))
++    if (!I->isDebugInstr() &&
++        (I->readsRegister(Counter, TRI) || I->modifiesRegister(Counter, TRI)))
+       return false;
+   BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(M68k::DBRA), Counter)
+       .addReg(Counter)
+@@ -798,10 +834,8 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+   TRI = STI.getRegisterInfo();
+ 
+   bool Changed = false;
+-  // The CFI instructions describe the original order.
+-  if (MF.getFrameInstructions().empty())
+-    for (MachineBasicBlock &MBB : MF)
+-      Changed |= changeSavedRegisters(MBB);
++  for (MachineBasicBlock &MBB : MF)
++    Changed |= changeSavedRegisters(MBB);
+   for (MachineBasicBlock &MBB : MF)
+     for (MachineInstr &MI : make_early_inc_range(MBB))
+       Changed |= changeAddSub(MI) || changeCompareWithZero(MI) ||
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index 4f806c1a2..33ecd9fff 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -45,7 +45,7 @@ void M68kRegisterInfo::anchor() {}
+ M68kRegisterInfo::M68kRegisterInfo(const M68kSubtarget &ST)
+     // FIXME x26 not sure it this the correct value, it expects RA, but M68k
+     // passes IP anyway, how this works?
+-    : M68kGenRegisterInfo(M68k::A0, 0, 0, M68k::PC), Subtarget(ST) {
++    : M68kGenRegisterInfo(M68k::PC, 0, 0, M68k::PC), Subtarget(ST) {
+   StackPtr = M68k::SP;
+   FramePtr = M68k::A6;
+   GlobalBasePtr = M68k::A5;
+@@ -185,9 +185,10 @@ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+ 
+   unsigned BasePtr;
+   if (hasBasePointer(MF))
+-    BasePtr = (FIndex < 0 ? FramePtr : getBaseRegister());
++    BasePtr =
++        (TFI->isAtFramePointer(MF, FIndex) ? FramePtr : getBaseRegister());
+   else if (hasStackRealignment(MF))
+-    BasePtr = (FIndex < 0 ? FramePtr : StackPtr);
++    BasePtr = (TFI->isAtFramePointer(MF, FIndex) ? FramePtr : StackPtr);
+   else if (AfterFPPop)
+     BasePtr = StackPtr;
+   else
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.td b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+index 86493e331..aaa263707 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.td
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+@@ -68,10 +68,11 @@ defm A5 : MxAddressRegister<5, "a5", ["bp"]>;
+ defm A6 : MxAddressRegister<6, "a6", ["fp"]>;
+ defm SP : MxAddressRegister<7, "sp", ["usp", "ssp", "isp", "a7"]>;
+ 
+-// Floating Point Registers
++// Floating Point Registers. GCC numbers them from 16, and the return address
++// has the number 24 in its unwind information.
+ class MxFPRegister<int INDEX, string REG_NAME, list<string> ALTNAMES = []>
+     : MxReg<REG_NAME, INDEX, /*SUBREGS=*/[], /*SUBIDX=*/[],
+-            /*DWREGS=*/[!add(18,INDEX)], ALTNAMES>;
++            /*DWREGS=*/[!add(!if(!lt(INDEX,8),16,18),INDEX)], ALTNAMES>;
+ 
+ foreach i = {0-7} in
+   def FP#i : MxFPRegister<i, "fp"#i>;
+@@ -83,13 +84,14 @@ def FPS   : MxFPRegister<9,  "fpsr",  ["fps"]>;
+ def FPIAR : MxFPRegister<10, "fpiar", ["fpi"]>;
+ 
+ // Pseudo Registers
+-class MxPseudoReg<string N, list<Register> SUBREGS = [], list<SubRegIndex> SUBIDX = []>
+-    : MxReg<N, 0, SUBREGS, SUBIDX>;
++class MxPseudoReg<string N, list<Register> SUBREGS = [],
++                  list<SubRegIndex> SUBIDX = [], list<int> DWREGS = []>
++    : MxReg<N, 0, SUBREGS, SUBIDX, DWREGS>;
+ 
+ def CCR : MxPseudoReg<"ccr">;
+ def SR  : MxPseudoReg<"sr", [CCR], [MxSubRegIndex8Lo]>;
+ 
+-def PC  : MxPseudoReg<"pc">;
++def PC  : MxPseudoReg<"pc", [], [], [24]>;
+ 
+ //===----------------------------------------------------------------------===//
+ // Register Classes
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
+index 9d2904dec..697e1f08f 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCTargetDesc.cpp
+@@ -53,7 +53,7 @@ static MCInstrInfo *createM68kMCInstrInfo() {
+ 
+ static MCRegisterInfo *createM68kMCRegisterInfo(const Triple &TT) {
+   MCRegisterInfo *X = new MCRegisterInfo();
+-  InitM68kMCRegisterInfo(X, llvm::M68k::A0, 0, 0, llvm::M68k::PC);
++  InitM68kMCRegisterInfo(X, llvm::M68k::PC, 0, 0, llvm::M68k::PC);
+   return X;
+ }
+ 
+diff --git a/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll b/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll
+index f33eba15c..701cc052a 100644
+--- a/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll
++++ b/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll
+@@ -5,7 +5,7 @@ define i32 @A(i32 %Size) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    link.w %a6, #-128
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    .cfi_offset %a6, -8
+ ; CHECK-NEXT:    .cfi_def_cfa_register %a6
+ ; CHECK-NEXT:    move.l %sp, %d0
+@@ -13,7 +13,8 @@ define i32 @A(i32 %Size) {
+ ; CHECK-NEXT:    and.l %d1, %d0
+ ; CHECK-NEXT:    move.l %d0, %sp
+ ; CHECK-NEXT:    move.l %sp, %a4
+-; CHECK-NEXT:    move.l %a4, (116,%a4) | 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a4, (-4,%a6) | 8-byte Folded Spill
++; CHECK-NEXT:    .cfi_offset %a4, -12
+ ; CHECK-NEXT:    move.l (8,%a6), %d1
+ ; CHECK-NEXT:    addq.l #7, %d1
+ ; CHECK-NEXT:    moveq #-8, %d0
+@@ -23,7 +24,7 @@ define i32 @A(i32 %Size) {
+ ; CHECK-NEXT:    moveq #-128, %d1
+ ; CHECK-NEXT:    and.l %d1, %d0
+ ; CHECK-NEXT:    move.l %d0, %sp
+-; CHECK-NEXT:    move.l (116,%a4), %a4 | 8-byte Folded Reload
++; CHECK-NEXT:    move.l (-4,%a6), %a4 | 8-byte Folded Reload
+ ; CHECK-NEXT:    unlk %a6
+ ; CHECK-NEXT:    rts
+   %A = alloca i8, i32 %Size, align 128
+diff --git a/llvm/test/CodeGen/M68k/Arith/imul.ll b/llvm/test/CodeGen/M68k/Arith/imul.ll
+index 1d7f24d3d..763c9ca62 100644
+--- a/llvm/test/CodeGen/M68k/Arith/imul.ll
++++ b/llvm/test/CodeGen/M68k/Arith/imul.ll
+@@ -16,9 +16,9 @@ define i64 @mul4_64(i64 %A) {
+ ; CHECK-LABEL: mul4_64:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
+-; CHECK-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    .cfi_offset %d2, -8
+ ; CHECK-NEXT:    moveq #30, %d0
+ ; CHECK-NEXT:    move.l (12,%sp), %d1
+ ; CHECK-NEXT:    move.l %d1, %d2
+@@ -27,8 +27,7 @@ define i64 @mul4_64(i64 %A) {
+ ; CHECK-NEXT:    lsl.l #2, %d0
+ ; CHECK-NEXT:    or.l %d2, %d0
+ ; CHECK-NEXT:    lsl.l #2, %d1
+-; CHECK-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+     %mul = mul i64 %A, 4
+     ret i64 %mul
+@@ -50,9 +49,12 @@ define i64 @mul4096_64(i64 %A) {
+ ; CHECK-LABEL: mul4096_64:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+-; CHECK-NEXT:    subq.l #8, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -12
+-; CHECK-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 12
++; CHECK-NEXT:    .cfi_offset %d2, -12
++; CHECK-NEXT:    .cfi_offset %d3, -8
+ ; CHECK-NEXT:    moveq #20, %d0
+ ; CHECK-NEXT:    move.l (16,%sp), %d1
+ ; CHECK-NEXT:    move.l %d1, %d2
+@@ -62,8 +64,8 @@ define i64 @mul4096_64(i64 %A) {
+ ; CHECK-NEXT:    lsl.l %d3, %d0
+ ; CHECK-NEXT:    or.l %d2, %d0
+ ; CHECK-NEXT:    lsl.l %d3, %d1
+-; CHECK-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
+ ; CHECK-NEXT:    rts
+     %mul = mul i64 %A, 4096
+     ret i64 %mul
+@@ -86,9 +88,12 @@ define i64 @mulmin4096_64(i64 %A) {
+ ; CHECK-LABEL: mulmin4096_64:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+-; CHECK-NEXT:    subq.l #8, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -12
+-; CHECK-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 12
++; CHECK-NEXT:    .cfi_offset %d2, -12
++; CHECK-NEXT:    .cfi_offset %d3, -8
+ ; CHECK-NEXT:    moveq #20, %d0
+ ; CHECK-NEXT:    move.l (16,%sp), %d1
+ ; CHECK-NEXT:    move.l %d1, %d2
+@@ -100,8 +105,8 @@ define i64 @mulmin4096_64(i64 %A) {
+ ; CHECK-NEXT:    lsl.l %d3, %d1
+ ; CHECK-NEXT:    neg.l %d1
+ ; CHECK-NEXT:    negx.l %d0
+-; CHECK-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
+ ; CHECK-NEXT:    rts
+     %mul = mul i64 %A, -4096
+     ret i64 %mul
+@@ -113,7 +118,7 @@ define i32 @mul_32(i32 %a, i32 %b) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -16
++; CHECK-NEXT:    .cfi_def_cfa_offset 16
+ ; CHECK-NEXT:    move.l (20,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, (4,%sp)
+ ; CHECK-NEXT:    move.l (16,%sp), %d0
+@@ -159,7 +164,7 @@ define i64 @mul_64(i64 %a, i64 %b) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    lea (-20,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -24
++; CHECK-NEXT:    .cfi_def_cfa_offset 24
+ ; CHECK-NEXT:    move.l (36,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, (12,%sp)
+ ; CHECK-NEXT:    move.l (32,%sp), %d0
+@@ -180,7 +185,7 @@ define i64 @mul3_64(i64 %A) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    lea (-20,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -24
++; CHECK-NEXT:    .cfi_def_cfa_offset 24
+ ; CHECK-NEXT:    move.l (28,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, (4,%sp)
+ ; CHECK-NEXT:    move.l (24,%sp), %d0
+@@ -199,7 +204,7 @@ define i64 @mul40_64(i64 %A) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    lea (-20,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -24
++; CHECK-NEXT:    .cfi_def_cfa_offset 24
+ ; CHECK-NEXT:    move.l (28,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, (4,%sp)
+ ; CHECK-NEXT:    move.l (24,%sp), %d0
+diff --git a/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll b/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
+index 3110330c4..fe2f358ae 100644
+--- a/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
++++ b/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
+@@ -6,7 +6,7 @@ define i32 @test1(i32 %x) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -16
++; CHECK-NEXT:    .cfi_def_cfa_offset 16
+ ; CHECK-NEXT:    move.l (16,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, (%sp)
+ ; CHECK-NEXT:    move.l #-1030792151, (4,%sp)
+@@ -22,7 +22,7 @@ define i32 @test2(i32 %x) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -16
++; CHECK-NEXT:    .cfi_def_cfa_offset 16
+ ; CHECK-NEXT:    move.l (16,%sp), %d0
+ ; CHECK-NEXT:    asr.l #3, %d0
+ ; CHECK-NEXT:    move.l %d0, (%sp)
+diff --git a/llvm/test/CodeGen/M68k/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+index f146200d6..702f9e317 100644
+--- a/llvm/test/CodeGen/M68k/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+@@ -10,7 +10,7 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.b (19,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+@@ -23,9 +23,12 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_add_i8:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (%a0), %d2
+@@ -44,8 +47,8 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB0_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw add ptr %ptr, i8 %val monotonic
+   ret i8 %old
+@@ -56,7 +59,7 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.w (18,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+@@ -69,9 +72,12 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.w (14,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -90,8 +96,8 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB1_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw sub ptr %ptr, i16 %val acquire
+   ret i16 %old
+@@ -102,7 +108,7 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    move.l (16,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+ ; NO-ATOMIC-NEXT:    move.l (20,%sp), %d0
+@@ -114,9 +120,12 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_and_i32:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.l (12,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %d2
+@@ -135,8 +144,8 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB2_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw and ptr %ptr, i32 %val seq_cst
+   ret i32 %old
+@@ -147,7 +156,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-20,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -24
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 24
+ ; NO-ATOMIC-NEXT:    move.l (28,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (8,%sp)
+ ; NO-ATOMIC-NEXT:    move.l (24,%sp), %d0
+@@ -163,7 +172,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+ ; ATOMIC-NEXT:    lea (-20,%sp), %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -24
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 24
+ ; ATOMIC-NEXT:    move.l (28,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (8,%sp)
+ ; ATOMIC-NEXT:    move.l (24,%sp), %d0
+@@ -183,7 +192,7 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.b (19,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+@@ -196,9 +205,12 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_or_i8:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (%a0), %d2
+@@ -217,8 +229,8 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB4_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw or ptr %ptr, i8 %val monotonic
+   ret i8 %old
+@@ -228,9 +240,11 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; NO-ATOMIC-LABEL: atmoicrmw_nand_i16:
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+-; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
+-; NO-ATOMIC-NEXT:    move.l %d2, (8,%sp) | 8-byte Folded Spill
++; NO-ATOMIC-NEXT:    move.l %d2, -(%sp)
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; NO-ATOMIC-NEXT:    subq.l #8, %sp
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
++; NO-ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; NO-ATOMIC-NEXT:    move.l (20,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (%sp)
+ ; NO-ATOMIC-NEXT:    moveq #0, %d2
+@@ -238,16 +252,19 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; NO-ATOMIC-NEXT:    move.l %d2, (4,%sp)
+ ; NO-ATOMIC-NEXT:    jsr __sync_fetch_and_nand_2
+ ; NO-ATOMIC-NEXT:    move.w %d2, %d0
+-; NO-ATOMIC-NEXT:    move.l (8,%sp), %d2 | 8-byte Folded Reload
+-; NO-ATOMIC-NEXT:    lea (12,%sp), %sp
++; NO-ATOMIC-NEXT:    addq.l #8, %sp
++; NO-ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; NO-ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-LABEL: atmoicrmw_nand_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.w (14,%sp), %d0
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -267,8 +284,8 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB5_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw nand ptr %ptr, i16 %val seq_cst
+   ret i16 %val
+@@ -279,7 +296,7 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    move.l (16,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+ ; NO-ATOMIC-NEXT:    move.l (20,%sp), %d0
+@@ -291,9 +308,12 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_min_i32:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.l (12,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %d2
+@@ -320,8 +340,8 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.l %d1, %d3
+ ; ATOMIC-NEXT:    bra .LBB6_3
+ ; ATOMIC-NEXT:  .LBB6_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw min ptr %ptr, i32 %val acquire
+   ret i32 %old
+@@ -331,9 +351,15 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-LABEL: atomicrmw_max_i64:
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+-; M68000-NEXT:    lea (-52,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -56
+-; M68000-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; M68000-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; M68000-NEXT:    .cfi_def_cfa_offset 24
++; M68000-NEXT:    lea (-32,%sp), %sp
++; M68000-NEXT:    .cfi_def_cfa_offset 56
++; M68000-NEXT:    .cfi_offset %d2, -24
++; M68000-NEXT:    .cfi_offset %d3, -20
++; M68000-NEXT:    .cfi_offset %d4, -16
++; M68000-NEXT:    .cfi_offset %d5, -12
++; M68000-NEXT:    .cfi_offset %a2, -8
+ ; M68000-NEXT:    move.l (64,%sp), %d3
+ ; M68000-NEXT:    move.l %d3, (%sp)
+ ; M68000-NEXT:    clr.l (4,%sp)
+@@ -374,16 +400,22 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-NEXT:    move.l %d5, %d0
+ ; M68000-NEXT:    bra .LBB7_3
+ ; M68000-NEXT:  .LBB7_4: | %atomicrmw.end
+-; M68000-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; M68000-NEXT:    lea (52,%sp), %sp
++; M68000-NEXT:    lea (32,%sp), %sp
++; M68000-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; M68000-NEXT:    rts
+ ;
+ ; M68010-LABEL: atomicrmw_max_i64:
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+-; M68010-NEXT:    lea (-52,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -56
+-; M68010-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; M68010-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; M68010-NEXT:    .cfi_def_cfa_offset 24
++; M68010-NEXT:    lea (-32,%sp), %sp
++; M68010-NEXT:    .cfi_def_cfa_offset 56
++; M68010-NEXT:    .cfi_offset %d2, -24
++; M68010-NEXT:    .cfi_offset %d3, -20
++; M68010-NEXT:    .cfi_offset %d4, -16
++; M68010-NEXT:    .cfi_offset %d5, -12
++; M68010-NEXT:    .cfi_offset %a2, -8
+ ; M68010-NEXT:    move.l (64,%sp), %d3
+ ; M68010-NEXT:    move.l %d3, (%sp)
+ ; M68010-NEXT:    clr.l (4,%sp)
+@@ -425,16 +457,22 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68010-NEXT:    move.l %d5, %d0
+ ; M68010-NEXT:    bra .LBB7_3
+ ; M68010-NEXT:  .LBB7_4: | %atomicrmw.end
+-; M68010-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; M68010-NEXT:    lea (52,%sp), %sp
++; M68010-NEXT:    lea (32,%sp), %sp
++; M68010-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; M68010-NEXT:    rts
+ ;
+ ; ATOMIC-LABEL: atomicrmw_max_i64:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    lea (-52,%sp), %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -56
+-; ATOMIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; ATOMIC-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 24
++; ATOMIC-NEXT:    lea (-32,%sp), %sp
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 56
++; ATOMIC-NEXT:    .cfi_offset %d2, -24
++; ATOMIC-NEXT:    .cfi_offset %d3, -20
++; ATOMIC-NEXT:    .cfi_offset %d4, -16
++; ATOMIC-NEXT:    .cfi_offset %d5, -12
++; ATOMIC-NEXT:    .cfi_offset %a2, -8
+ ; ATOMIC-NEXT:    move.l (64,%sp), %d3
+ ; ATOMIC-NEXT:    move.l %d3, (%sp)
+ ; ATOMIC-NEXT:    clr.l (4,%sp)
+@@ -476,8 +514,8 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.l %d5, %d0
+ ; ATOMIC-NEXT:    bra .LBB7_3
+ ; ATOMIC-NEXT:  .LBB7_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; ATOMIC-NEXT:    lea (52,%sp), %sp
++; ATOMIC-NEXT:    lea (32,%sp), %sp
++; ATOMIC-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw max ptr %ptr, i64 %val seq_cst
+   ret i64 %old
+@@ -488,7 +526,7 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.b (19,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+@@ -501,9 +539,12 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_i8_umin:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (%a0), %d2
+@@ -530,8 +571,8 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.b %d1, %d3
+ ; ATOMIC-NEXT:    bra .LBB8_3
+ ; ATOMIC-NEXT:  .LBB8_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw umin ptr %ptr, i8 %val release
+   ret i8 %old
+@@ -542,7 +583,7 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0:
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.w (18,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+@@ -555,9 +596,12 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_umax_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.w (14,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -584,8 +628,8 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d1, %d3
+ ; ATOMIC-NEXT:    bra .LBB9_3
+ ; ATOMIC-NEXT:  .LBB9_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+   %old = atomicrmw umax ptr %ptr, i16 %val seq_cst
+   ret i16 %old
+@@ -596,7 +640,7 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0: | %entry
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.w (18,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+@@ -609,9 +653,9 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_xchg_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %entry
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.w (10,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (12,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -628,8 +672,7 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w (%sp)+, %ccr
+ ; ATOMIC-NEXT:    beq .LBB10_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ entry:
+   %old = atomicrmw xchg ptr %ptr, i16 %val monotonic
+@@ -641,7 +684,7 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0: | %entry
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    move.l (16,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (4,%sp)
+ ; NO-ATOMIC-NEXT:    move.l (20,%sp), %d0
+@@ -653,9 +696,9 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_xchg_i32:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %entry
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (12,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %d2
+@@ -672,8 +715,7 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w (%sp)+, %ccr
+ ; ATOMIC-NEXT:    beq .LBB11_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ entry:
+   %old = atomicrmw xchg ptr %ptr, i32 %val monotonic
+@@ -685,7 +727,7 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0: | %start
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; NO-ATOMIC-NEXT:    move.l (%a0), %d0
+ ; NO-ATOMIC-NEXT:    addq.l #4, %d0
+@@ -698,9 +740,9 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i8_arid:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-NEXT:    move.b (4,%a0), %d1
+@@ -719,8 +761,7 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-NEXT:    beq .LBB12_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ start:
+   %self1 = load ptr, ptr %self, align 2
+@@ -734,7 +775,7 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0: | %start
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; NO-ATOMIC-NEXT:    move.l (%a0), %d0
+ ; NO-ATOMIC-NEXT:    addq.l #4, %d0
+@@ -747,9 +788,9 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i16_arid:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-NEXT:    move.w (4,%a0), %d1
+@@ -768,8 +809,7 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-NEXT:    beq .LBB13_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ start:
+   %self1 = load ptr, ptr %self, align 2
+@@ -783,7 +823,7 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0: | %start
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; NO-ATOMIC-NEXT:    move.l (%a0), %d0
+ ; NO-ATOMIC-NEXT:    addq.l #4, %d0
+@@ -796,9 +836,9 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i32_arid:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-NEXT:    move.l (4,%a0), %d1
+@@ -817,8 +857,7 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-NEXT:    beq .LBB14_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ start:
+   %self1 = load ptr, ptr %self, align 2
+diff --git a/llvm/test/CodeGen/M68k/CConv/fastcc-call.ll b/llvm/test/CodeGen/M68k/CConv/fastcc-call.ll
+index 5a3010f14..1ab907b74 100644
+--- a/llvm/test/CodeGen/M68k/CConv/fastcc-call.ll
++++ b/llvm/test/CodeGen/M68k/CConv/fastcc-call.ll
+@@ -9,7 +9,7 @@ define i32 @foo1() nounwind uwtable {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    move.l #5, (%sp)
+ ; CHECK-NEXT:    moveq #1, %d0
+ ; CHECK-NEXT:    moveq #2, %d1
+@@ -32,7 +32,7 @@ define i32 @foo2() nounwind uwtable {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -16
++; CHECK-NEXT:    .cfi_def_cfa_offset 16
+ ; CHECK-NEXT:    lea (8,%sp), %a0
+ ; CHECK-NEXT:    moveq #2, %d0
+ ; CHECK-NEXT:    lea (4,%sp), %a1
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll
+index 4e8f3feb6..b9eeb7864 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll
+@@ -17,7 +17,7 @@ define { i32, i1 } @std_thread_new() {
+ ; NO-ATOMIC:         .cfi_startproc
+ ; NO-ATOMIC-NEXT:  | %bb.0: | %start
+ ; NO-ATOMIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-NEXT:    move.l #1, (8,%sp)
+ ; NO-ATOMIC-NEXT:    clr.l (4,%sp)
+ ; NO-ATOMIC-NEXT:    move.l #thread_id, (%sp)
+@@ -31,7 +31,7 @@ define { i32, i1 } @std_thread_new() {
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+ ; NO-ATOMIC-PIC-NEXT:  | %bb.0: | %start
+ ; NO-ATOMIC-PIC-NEXT:    lea (-12,%sp), %sp
+-; NO-ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -16
++; NO-ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; NO-ATOMIC-PIC-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+ ; NO-ATOMIC-PIC-NEXT:    adda.l #thread_id@GOTOFF, %a0
+ ; NO-ATOMIC-PIC-NEXT:    move.l %a0, (%sp)
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+index 4cac6e27a..b0227a6cf 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+@@ -15,7 +15,7 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    moveq #0, %d0
+ ; M68000-NEXT:    move.b (19,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+@@ -29,7 +29,7 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    moveq #0, %d0
+ ; M68010-NEXT:    move.b (19,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+@@ -43,7 +43,7 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    moveq #0, %d0
+ ; M68000-PIC-NEXT:    move.b (19,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -57,7 +57,7 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    moveq #0, %d0
+ ; M68010-PIC-NEXT:    move.b (19,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -70,9 +70,12 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_add_i8:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (%a0), %d2
+@@ -91,16 +94,19 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB0_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_add_i8:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.b (%a0), %d2
+@@ -119,8 +125,8 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB0_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_add_i8:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -144,7 +150,7 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    moveq #0, %d0
+ ; M68000-NEXT:    move.w (18,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+@@ -158,7 +164,7 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    moveq #0, %d0
+ ; M68010-NEXT:    move.w (18,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+@@ -172,7 +178,7 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    moveq #0, %d0
+ ; M68000-PIC-NEXT:    move.w (18,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -186,7 +192,7 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    moveq #0, %d0
+ ; M68010-PIC-NEXT:    move.w (18,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -199,9 +205,12 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.w (14,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -220,16 +229,19 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB1_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_sub_i16:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.w (14,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.w (%a0), %d2
+@@ -248,8 +260,8 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB1_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_sub_i16:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -273,7 +285,7 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    move.l (16,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+ ; M68000-NEXT:    move.l (20,%sp), %d0
+@@ -286,7 +298,7 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    move.l (16,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+ ; M68010-NEXT:    move.l (20,%sp), %d0
+@@ -299,7 +311,7 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    move.l (16,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; M68000-PIC-NEXT:    move.l (20,%sp), %d0
+@@ -312,7 +324,7 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    move.l (16,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; M68010-PIC-NEXT:    move.l (20,%sp), %d0
+@@ -324,9 +336,12 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_and_i32:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.l (12,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %d2
+@@ -345,16 +360,19 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB2_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_and_i32:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.l (12,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.l (%a0), %d2
+@@ -373,8 +391,8 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB2_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_and_i32:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -397,7 +415,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-20,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -24
++; M68000-NEXT:    .cfi_def_cfa_offset 24
+ ; M68000-NEXT:    move.l (28,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (8,%sp)
+ ; M68000-NEXT:    move.l (24,%sp), %d0
+@@ -413,7 +431,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-20,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -24
++; M68010-NEXT:    .cfi_def_cfa_offset 24
+ ; M68010-NEXT:    move.l (28,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (8,%sp)
+ ; M68010-NEXT:    move.l (24,%sp), %d0
+@@ -429,7 +447,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-20,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -24
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 24
+ ; M68000-PIC-NEXT:    move.l (28,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (8,%sp)
+ ; M68000-PIC-NEXT:    move.l (24,%sp), %d0
+@@ -445,7 +463,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-20,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -24
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 24
+ ; M68010-PIC-NEXT:    move.l (28,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (8,%sp)
+ ; M68010-PIC-NEXT:    move.l (24,%sp), %d0
+@@ -461,7 +479,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+ ; ATOMIC-NEXT:    lea (-20,%sp), %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -24
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 24
+ ; ATOMIC-NEXT:    move.l (28,%sp), %d0
+ ; ATOMIC-NEXT:    move.l %d0, (8,%sp)
+ ; ATOMIC-NEXT:    move.l (24,%sp), %d0
+@@ -477,7 +495,7 @@ define i64 @atomicrmw_xor_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+ ; ATOMIC-PIC-NEXT:    lea (-20,%sp), %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -24
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 24
+ ; ATOMIC-PIC-NEXT:    move.l (28,%sp), %d0
+ ; ATOMIC-PIC-NEXT:    move.l %d0, (8,%sp)
+ ; ATOMIC-PIC-NEXT:    move.l (24,%sp), %d0
+@@ -512,7 +530,7 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    moveq #0, %d0
+ ; M68000-NEXT:    move.b (19,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+@@ -526,7 +544,7 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    moveq #0, %d0
+ ; M68010-NEXT:    move.b (19,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+@@ -540,7 +558,7 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    moveq #0, %d0
+ ; M68000-PIC-NEXT:    move.b (19,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -554,7 +572,7 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    moveq #0, %d0
+ ; M68010-PIC-NEXT:    move.b (19,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -567,9 +585,12 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_or_i8:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (%a0), %d2
+@@ -588,16 +609,19 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB4_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_or_i8:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.b (%a0), %d2
+@@ -616,8 +640,8 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB4_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_or_i8:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -640,9 +664,11 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; M68000-LABEL: atmoicrmw_nand_i16:
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+-; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
+-; M68000-NEXT:    move.l %d2, (8,%sp) | 8-byte Folded Spill
++; M68000-NEXT:    move.l %d2, -(%sp)
++; M68000-NEXT:    .cfi_def_cfa_offset 8
++; M68000-NEXT:    subq.l #8, %sp
++; M68000-NEXT:    .cfi_def_cfa_offset 16
++; M68000-NEXT:    .cfi_offset %d2, -8
+ ; M68000-NEXT:    move.l (20,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (%sp)
+ ; M68000-NEXT:    moveq #0, %d2
+@@ -650,16 +676,18 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; M68000-NEXT:    move.l %d2, (4,%sp)
+ ; M68000-NEXT:    jsr __sync_fetch_and_nand_2
+ ; M68000-NEXT:    move.w %d2, %d0
+-; M68000-NEXT:    move.l (8,%sp), %d2 | 8-byte Folded Reload
+-; M68000-NEXT:    lea (12,%sp), %sp
++; M68000-NEXT:    addq.l #8, %sp
++; M68000-NEXT:    move.l (%sp)+, %d2
+ ; M68000-NEXT:    rts
+ ;
+ ; M68010-LABEL: atmoicrmw_nand_i16:
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+-; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
+-; M68010-NEXT:    move.l %d2, (8,%sp) | 8-byte Folded Spill
++; M68010-NEXT:    move.l %d2, -(%sp)
++; M68010-NEXT:    .cfi_def_cfa_offset 8
++; M68010-NEXT:    subq.l #8, %sp
++; M68010-NEXT:    .cfi_def_cfa_offset 16
++; M68010-NEXT:    .cfi_offset %d2, -8
+ ; M68010-NEXT:    move.l (20,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (%sp)
+ ; M68010-NEXT:    moveq #0, %d2
+@@ -667,16 +695,18 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; M68010-NEXT:    move.l %d2, (4,%sp)
+ ; M68010-NEXT:    jsr __sync_fetch_and_nand_2
+ ; M68010-NEXT:    move.w %d2, %d0
+-; M68010-NEXT:    move.l (8,%sp), %d2 | 8-byte Folded Reload
+-; M68010-NEXT:    lea (12,%sp), %sp
++; M68010-NEXT:    addq.l #8, %sp
++; M68010-NEXT:    move.l (%sp)+, %d2
+ ; M68010-NEXT:    rts
+ ;
+ ; M68000-PIC-LABEL: atmoicrmw_nand_i16:
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+-; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
+-; M68000-PIC-NEXT:    move.l %d2, (8,%sp) | 8-byte Folded Spill
++; M68000-PIC-NEXT:    move.l %d2, -(%sp)
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 8
++; M68000-PIC-NEXT:    subq.l #8, %sp
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
++; M68000-PIC-NEXT:    .cfi_offset %d2, -8
+ ; M68000-PIC-NEXT:    move.l (20,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (%sp)
+ ; M68000-PIC-NEXT:    moveq #0, %d2
+@@ -684,16 +714,18 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; M68000-PIC-NEXT:    move.l %d2, (4,%sp)
+ ; M68000-PIC-NEXT:    jsr (__sync_fetch_and_nand_2@PLT,%pc)
+ ; M68000-PIC-NEXT:    move.w %d2, %d0
+-; M68000-PIC-NEXT:    move.l (8,%sp), %d2 | 8-byte Folded Reload
+-; M68000-PIC-NEXT:    lea (12,%sp), %sp
++; M68000-PIC-NEXT:    addq.l #8, %sp
++; M68000-PIC-NEXT:    move.l (%sp)+, %d2
+ ; M68000-PIC-NEXT:    rts
+ ;
+ ; M68010-PIC-LABEL: atmoicrmw_nand_i16:
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+-; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
+-; M68010-PIC-NEXT:    move.l %d2, (8,%sp) | 8-byte Folded Spill
++; M68010-PIC-NEXT:    move.l %d2, -(%sp)
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 8
++; M68010-PIC-NEXT:    subq.l #8, %sp
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
++; M68010-PIC-NEXT:    .cfi_offset %d2, -8
+ ; M68010-PIC-NEXT:    move.l (20,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (%sp)
+ ; M68010-PIC-NEXT:    moveq #0, %d2
+@@ -701,16 +733,19 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; M68010-PIC-NEXT:    move.l %d2, (4,%sp)
+ ; M68010-PIC-NEXT:    jsr (__sync_fetch_and_nand_2@PLT,%pc)
+ ; M68010-PIC-NEXT:    move.w %d2, %d0
+-; M68010-PIC-NEXT:    move.l (8,%sp), %d2 | 8-byte Folded Reload
+-; M68010-PIC-NEXT:    lea (12,%sp), %sp
++; M68010-PIC-NEXT:    addq.l #8, %sp
++; M68010-PIC-NEXT:    move.l (%sp)+, %d2
+ ; M68010-PIC-NEXT:    rts
+ ;
+ ; ATOMIC-LABEL: atmoicrmw_nand_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.w (14,%sp), %d0
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -730,16 +765,19 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-NEXT:    beq .LBB5_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atmoicrmw_nand_i16:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.w (14,%sp), %d0
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.w (%a0), %d2
+@@ -759,8 +797,8 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB5_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atmoicrmw_nand_i16:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -788,7 +826,7 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    move.l (16,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+ ; M68000-NEXT:    move.l (20,%sp), %d0
+@@ -801,7 +839,7 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    move.l (16,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+ ; M68010-NEXT:    move.l (20,%sp), %d0
+@@ -814,7 +852,7 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    move.l (16,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; M68000-PIC-NEXT:    move.l (20,%sp), %d0
+@@ -827,7 +865,7 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    move.l (16,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; M68010-PIC-NEXT:    move.l (20,%sp), %d0
+@@ -839,9 +877,12 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_min_i32:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.l (12,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %d2
+@@ -868,16 +909,19 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.l %d1, %d3
+ ; ATOMIC-NEXT:    bra .LBB6_3
+ ; ATOMIC-NEXT:  .LBB6_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_min_i32:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.l (12,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.l (%a0), %d2
+@@ -904,8 +948,8 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.l %d1, %d3
+ ; ATOMIC-PIC-NEXT:    bra .LBB6_3
+ ; ATOMIC-PIC-NEXT:  .LBB6_4: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_min_i32:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -927,9 +971,15 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-LABEL: atomicrmw_max_i64:
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+-; M68000-NEXT:    lea (-52,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -56
+-; M68000-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; M68000-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; M68000-NEXT:    .cfi_def_cfa_offset 24
++; M68000-NEXT:    lea (-32,%sp), %sp
++; M68000-NEXT:    .cfi_def_cfa_offset 56
++; M68000-NEXT:    .cfi_offset %d2, -24
++; M68000-NEXT:    .cfi_offset %d3, -20
++; M68000-NEXT:    .cfi_offset %d4, -16
++; M68000-NEXT:    .cfi_offset %d5, -12
++; M68000-NEXT:    .cfi_offset %a2, -8
+ ; M68000-NEXT:    move.l (64,%sp), %d3
+ ; M68000-NEXT:    move.l %d3, (%sp)
+ ; M68000-NEXT:    clr.l (4,%sp)
+@@ -970,16 +1020,22 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-NEXT:    move.l %d5, %d0
+ ; M68000-NEXT:    bra .LBB7_3
+ ; M68000-NEXT:  .LBB7_4: | %atomicrmw.end
+-; M68000-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; M68000-NEXT:    lea (52,%sp), %sp
++; M68000-NEXT:    lea (32,%sp), %sp
++; M68000-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; M68000-NEXT:    rts
+ ;
+ ; M68010-LABEL: atomicrmw_max_i64:
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+-; M68010-NEXT:    lea (-52,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -56
+-; M68010-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; M68010-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; M68010-NEXT:    .cfi_def_cfa_offset 24
++; M68010-NEXT:    lea (-32,%sp), %sp
++; M68010-NEXT:    .cfi_def_cfa_offset 56
++; M68010-NEXT:    .cfi_offset %d2, -24
++; M68010-NEXT:    .cfi_offset %d3, -20
++; M68010-NEXT:    .cfi_offset %d4, -16
++; M68010-NEXT:    .cfi_offset %d5, -12
++; M68010-NEXT:    .cfi_offset %a2, -8
+ ; M68010-NEXT:    move.l (64,%sp), %d3
+ ; M68010-NEXT:    move.l %d3, (%sp)
+ ; M68010-NEXT:    clr.l (4,%sp)
+@@ -1021,16 +1077,22 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68010-NEXT:    move.l %d5, %d0
+ ; M68010-NEXT:    bra .LBB7_3
+ ; M68010-NEXT:  .LBB7_4: | %atomicrmw.end
+-; M68010-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; M68010-NEXT:    lea (52,%sp), %sp
++; M68010-NEXT:    lea (32,%sp), %sp
++; M68010-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; M68010-NEXT:    rts
+ ;
+ ; M68000-PIC-LABEL: atomicrmw_max_i64:
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+-; M68000-PIC-NEXT:    lea (-52,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -56
+-; M68000-PIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; M68000-PIC-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 24
++; M68000-PIC-NEXT:    lea (-32,%sp), %sp
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 56
++; M68000-PIC-NEXT:    .cfi_offset %d2, -24
++; M68000-PIC-NEXT:    .cfi_offset %d3, -20
++; M68000-PIC-NEXT:    .cfi_offset %d4, -16
++; M68000-PIC-NEXT:    .cfi_offset %d5, -12
++; M68000-PIC-NEXT:    .cfi_offset %a2, -8
+ ; M68000-PIC-NEXT:    move.l (64,%sp), %d3
+ ; M68000-PIC-NEXT:    move.l %d3, (%sp)
+ ; M68000-PIC-NEXT:    clr.l (4,%sp)
+@@ -1071,16 +1133,22 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-PIC-NEXT:    move.l %d5, %d0
+ ; M68000-PIC-NEXT:    bra .LBB7_3
+ ; M68000-PIC-NEXT:  .LBB7_4: | %atomicrmw.end
+-; M68000-PIC-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; M68000-PIC-NEXT:    lea (52,%sp), %sp
++; M68000-PIC-NEXT:    lea (32,%sp), %sp
++; M68000-PIC-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; M68000-PIC-NEXT:    rts
+ ;
+ ; M68010-PIC-LABEL: atomicrmw_max_i64:
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+-; M68010-PIC-NEXT:    lea (-52,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -56
+-; M68010-PIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; M68010-PIC-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 24
++; M68010-PIC-NEXT:    lea (-32,%sp), %sp
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 56
++; M68010-PIC-NEXT:    .cfi_offset %d2, -24
++; M68010-PIC-NEXT:    .cfi_offset %d3, -20
++; M68010-PIC-NEXT:    .cfi_offset %d4, -16
++; M68010-PIC-NEXT:    .cfi_offset %d5, -12
++; M68010-PIC-NEXT:    .cfi_offset %a2, -8
+ ; M68010-PIC-NEXT:    move.l (64,%sp), %d3
+ ; M68010-PIC-NEXT:    move.l %d3, (%sp)
+ ; M68010-PIC-NEXT:    clr.l (4,%sp)
+@@ -1122,16 +1190,22 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68010-PIC-NEXT:    move.l %d5, %d0
+ ; M68010-PIC-NEXT:    bra .LBB7_3
+ ; M68010-PIC-NEXT:  .LBB7_4: | %atomicrmw.end
+-; M68010-PIC-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; M68010-PIC-NEXT:    lea (52,%sp), %sp
++; M68010-PIC-NEXT:    lea (32,%sp), %sp
++; M68010-PIC-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; M68010-PIC-NEXT:    rts
+ ;
+ ; ATOMIC-LABEL: atomicrmw_max_i64:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    lea (-52,%sp), %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -56
+-; ATOMIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; ATOMIC-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 24
++; ATOMIC-NEXT:    lea (-32,%sp), %sp
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 56
++; ATOMIC-NEXT:    .cfi_offset %d2, -24
++; ATOMIC-NEXT:    .cfi_offset %d3, -20
++; ATOMIC-NEXT:    .cfi_offset %d4, -16
++; ATOMIC-NEXT:    .cfi_offset %d5, -12
++; ATOMIC-NEXT:    .cfi_offset %a2, -8
+ ; ATOMIC-NEXT:    move.l (64,%sp), %d3
+ ; ATOMIC-NEXT:    move.l %d3, (%sp)
+ ; ATOMIC-NEXT:    clr.l (4,%sp)
+@@ -1173,16 +1247,22 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.l %d5, %d0
+ ; ATOMIC-NEXT:    bra .LBB7_3
+ ; ATOMIC-NEXT:  .LBB7_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; ATOMIC-NEXT:    lea (52,%sp), %sp
++; ATOMIC-NEXT:    lea (32,%sp), %sp
++; ATOMIC-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_max_i64:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    lea (-52,%sp), %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -56
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d5/%a2, (32,%sp) | 24-byte Folded Spill
++; ATOMIC-PIC-NEXT:    movem.l %d2-%d5/%a2, -(%sp) | 24-byte Folded Spill
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 24
++; ATOMIC-PIC-NEXT:    lea (-32,%sp), %sp
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 56
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -24
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -20
++; ATOMIC-PIC-NEXT:    .cfi_offset %d4, -16
++; ATOMIC-PIC-NEXT:    .cfi_offset %d5, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %a2, -8
+ ; ATOMIC-PIC-NEXT:    move.l (64,%sp), %d3
+ ; ATOMIC-PIC-NEXT:    move.l %d3, (%sp)
+ ; ATOMIC-PIC-NEXT:    clr.l (4,%sp)
+@@ -1224,8 +1304,8 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.l %d5, %d0
+ ; ATOMIC-PIC-NEXT:    bra .LBB7_3
+ ; ATOMIC-PIC-NEXT:  .LBB7_4: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (32,%sp), %d2-%d5/%a2 | 24-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    lea (52,%sp), %sp
++; ATOMIC-PIC-NEXT:    lea (32,%sp), %sp
++; ATOMIC-PIC-NEXT:    movem.l (%sp)+, %d2-%d5/%a2 | 24-byte Folded Reload
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_max_i64:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -1284,7 +1364,7 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    moveq #0, %d0
+ ; M68000-NEXT:    move.b (19,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+@@ -1298,7 +1378,7 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    moveq #0, %d0
+ ; M68010-NEXT:    move.b (19,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+@@ -1312,7 +1392,7 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    moveq #0, %d0
+ ; M68000-PIC-NEXT:    move.b (19,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -1326,7 +1406,7 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    moveq #0, %d0
+ ; M68010-PIC-NEXT:    move.b (19,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -1339,9 +1419,12 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_i8_umin:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (%a0), %d2
+@@ -1368,16 +1451,19 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.b %d1, %d3
+ ; ATOMIC-NEXT:    bra .LBB8_3
+ ; ATOMIC-NEXT:  .LBB8_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_i8_umin:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.b (15,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.b (%a0), %d2
+@@ -1404,8 +1490,8 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.b %d1, %d3
+ ; ATOMIC-PIC-NEXT:    bra .LBB8_3
+ ; ATOMIC-PIC-NEXT:  .LBB8_4: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_i8_umin:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -1429,7 +1515,7 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0:
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    moveq #0, %d0
+ ; M68000-NEXT:    move.w (18,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+@@ -1443,7 +1529,7 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0:
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    moveq #0, %d0
+ ; M68010-NEXT:    move.w (18,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+@@ -1457,7 +1543,7 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0:
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    moveq #0, %d0
+ ; M68000-PIC-NEXT:    move.w (18,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -1471,7 +1557,7 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0:
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    moveq #0, %d0
+ ; M68010-PIC-NEXT:    move.w (18,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -1484,9 +1570,12 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_umax_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0:
+-; ATOMIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-NEXT:    move.w (14,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -1513,16 +1602,19 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w %d1, %d3
+ ; ATOMIC-NEXT:    bra .LBB9_3
+ ; ATOMIC-NEXT:  .LBB9_4: | %atomicrmw.end
+-; ATOMIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #8, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_umax_i16:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #8, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -12
+-; ATOMIC-PIC-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d3, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -12
++; ATOMIC-PIC-NEXT:    .cfi_offset %d3, -8
+ ; ATOMIC-PIC-NEXT:    move.w (14,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.w (%a0), %d2
+@@ -1549,8 +1641,8 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w %d1, %d3
+ ; ATOMIC-PIC-NEXT:    bra .LBB9_3
+ ; ATOMIC-PIC-NEXT:  .LBB9_4: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #8, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d3
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_umax_i16:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -1574,7 +1666,7 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %entry
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    moveq #0, %d0
+ ; M68000-NEXT:    move.w (18,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+@@ -1588,7 +1680,7 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0: | %entry
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    moveq #0, %d0
+ ; M68010-NEXT:    move.w (18,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+@@ -1602,7 +1694,7 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0: | %entry
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    moveq #0, %d0
+ ; M68000-PIC-NEXT:    move.w (18,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -1616,7 +1708,7 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0: | %entry
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    moveq #0, %d0
+ ; M68010-PIC-NEXT:    move.w (18,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+@@ -1629,9 +1721,9 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_xchg_i16:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %entry
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.w (10,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (12,%sp), %a0
+ ; ATOMIC-NEXT:    move.w (%a0), %d2
+@@ -1648,16 +1740,15 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w (%sp)+, %ccr
+ ; ATOMIC-NEXT:    beq .LBB10_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_xchg_i16:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0: | %entry
+-; ATOMIC-PIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-PIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-PIC-NEXT:    move.w (10,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (12,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.w (%a0), %d2
+@@ -1674,8 +1765,7 @@ define i16 @atomicrmw_xchg_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w (%sp)+, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB10_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #4, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_xchg_i16:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -1700,7 +1790,7 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %entry
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    move.l (16,%sp), %d0
+ ; M68000-NEXT:    move.l %d0, (4,%sp)
+ ; M68000-NEXT:    move.l (20,%sp), %d0
+@@ -1713,7 +1803,7 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0: | %entry
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    move.l (16,%sp), %d0
+ ; M68010-NEXT:    move.l %d0, (4,%sp)
+ ; M68010-NEXT:    move.l (20,%sp), %d0
+@@ -1726,7 +1816,7 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0: | %entry
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    move.l (16,%sp), %d0
+ ; M68000-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; M68000-PIC-NEXT:    move.l (20,%sp), %d0
+@@ -1739,7 +1829,7 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0: | %entry
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    move.l (16,%sp), %d0
+ ; M68010-PIC-NEXT:    move.l %d0, (4,%sp)
+ ; M68010-PIC-NEXT:    move.l (20,%sp), %d0
+@@ -1751,9 +1841,9 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-LABEL: atomicrmw_xchg_i32:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %entry
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %d1
+ ; ATOMIC-NEXT:    move.l (12,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %d2
+@@ -1770,16 +1860,15 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    move.w (%sp)+, %ccr
+ ; ATOMIC-NEXT:    beq .LBB11_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_xchg_i32:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0: | %entry
+-; ATOMIC-PIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-PIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-PIC-NEXT:    move.l (8,%sp), %d1
+ ; ATOMIC-PIC-NEXT:    move.l (12,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.l (%a0), %d2
+@@ -1796,8 +1885,7 @@ define i32 @atomicrmw_xchg_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    move.w (%sp)+, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB11_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #4, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_xchg_i32:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -1821,7 +1909,7 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %start
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    move.l (16,%sp), %a0
+ ; M68000-NEXT:    move.l (%a0), %d0
+ ; M68000-NEXT:    addq.l #4, %d0
+@@ -1835,7 +1923,7 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0: | %start
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    move.l (16,%sp), %a0
+ ; M68010-NEXT:    move.l (%a0), %d0
+ ; M68010-NEXT:    addq.l #4, %d0
+@@ -1849,7 +1937,7 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0: | %start
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    move.l (16,%sp), %a0
+ ; M68000-PIC-NEXT:    move.l (%a0), %d0
+ ; M68000-PIC-NEXT:    addq.l #4, %d0
+@@ -1863,7 +1951,7 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0: | %start
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    move.l (16,%sp), %a0
+ ; M68010-PIC-NEXT:    move.l (%a0), %d0
+ ; M68010-PIC-NEXT:    addq.l #4, %d0
+@@ -1876,9 +1964,9 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i8_arid:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-NEXT:    move.b (4,%a0), %d1
+@@ -1897,16 +1985,15 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-NEXT:    beq .LBB12_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_sub_i8_arid:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-PIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-PIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-PIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-PIC-NEXT:    move.b (4,%a0), %d1
+@@ -1925,8 +2012,7 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-PIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB12_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #4, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_sub_i8_arid:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -1953,7 +2039,7 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %start
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    move.l (16,%sp), %a0
+ ; M68000-NEXT:    move.l (%a0), %d0
+ ; M68000-NEXT:    addq.l #4, %d0
+@@ -1967,7 +2053,7 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0: | %start
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    move.l (16,%sp), %a0
+ ; M68010-NEXT:    move.l (%a0), %d0
+ ; M68010-NEXT:    addq.l #4, %d0
+@@ -1981,7 +2067,7 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0: | %start
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    move.l (16,%sp), %a0
+ ; M68000-PIC-NEXT:    move.l (%a0), %d0
+ ; M68000-PIC-NEXT:    addq.l #4, %d0
+@@ -1995,7 +2081,7 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0: | %start
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    move.l (16,%sp), %a0
+ ; M68010-PIC-NEXT:    move.l (%a0), %d0
+ ; M68010-PIC-NEXT:    addq.l #4, %d0
+@@ -2008,9 +2094,9 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i16_arid:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-NEXT:    move.w (4,%a0), %d1
+@@ -2029,16 +2115,15 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-NEXT:    beq .LBB13_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_sub_i16_arid:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-PIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-PIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-PIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-PIC-NEXT:    move.w (4,%a0), %d1
+@@ -2057,8 +2142,7 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-PIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB13_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #4, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_sub_i16_arid:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+@@ -2085,7 +2169,7 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %start
+ ; M68000-NEXT:    lea (-12,%sp), %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -16
++; M68000-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-NEXT:    move.l (16,%sp), %a0
+ ; M68000-NEXT:    move.l (%a0), %d0
+ ; M68000-NEXT:    addq.l #4, %d0
+@@ -2099,7 +2183,7 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; M68010:         .cfi_startproc
+ ; M68010-NEXT:  | %bb.0: | %start
+ ; M68010-NEXT:    lea (-12,%sp), %sp
+-; M68010-NEXT:    .cfi_def_cfa_offset -16
++; M68010-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-NEXT:    move.l (16,%sp), %a0
+ ; M68010-NEXT:    move.l (%a0), %d0
+ ; M68010-NEXT:    addq.l #4, %d0
+@@ -2113,7 +2197,7 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; M68000-PIC:         .cfi_startproc
+ ; M68000-PIC-NEXT:  | %bb.0: | %start
+ ; M68000-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68000-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68000-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68000-PIC-NEXT:    move.l (16,%sp), %a0
+ ; M68000-PIC-NEXT:    move.l (%a0), %d0
+ ; M68000-PIC-NEXT:    addq.l #4, %d0
+@@ -2127,7 +2211,7 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; M68010-PIC:         .cfi_startproc
+ ; M68010-PIC-NEXT:  | %bb.0: | %start
+ ; M68010-PIC-NEXT:    lea (-12,%sp), %sp
+-; M68010-PIC-NEXT:    .cfi_def_cfa_offset -16
++; M68010-PIC-NEXT:    .cfi_def_cfa_offset 16
+ ; M68010-PIC-NEXT:    move.l (16,%sp), %a0
+ ; M68010-PIC-NEXT:    move.l (%a0), %d0
+ ; M68010-PIC-NEXT:    addq.l #4, %d0
+@@ -2140,9 +2224,9 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-LABEL: atomicrmw_sub_i32_arid:
+ ; ATOMIC:         .cfi_startproc
+ ; ATOMIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-NEXT:    move.l (4,%a0), %d1
+@@ -2161,16 +2245,15 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-NEXT:    beq .LBB14_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: atomicrmw_sub_i32_arid:
+ ; ATOMIC-PIC:         .cfi_startproc
+ ; ATOMIC-PIC-NEXT:  | %bb.0: | %start
+-; ATOMIC-PIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset -8
+-; ATOMIC-PIC-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; ATOMIC-PIC-NEXT:    .cfi_def_cfa_offset 8
++; ATOMIC-PIC-NEXT:    .cfi_offset %d2, -8
+ ; ATOMIC-PIC-NEXT:    move.l (8,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.l (%a0), %a0
+ ; ATOMIC-PIC-NEXT:    move.l (4,%a0), %d1
+@@ -2189,8 +2272,7 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-PIC-NEXT:    move.w %d2, %ccr
+ ; ATOMIC-PIC-NEXT:    beq .LBB14_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+-; ATOMIC-PIC-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #4, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-PIC-NEXT:    rts
+ ; NO-ATOMIC-PIC-LABEL: atomicrmw_sub_i32_arid:
+ ; NO-ATOMIC-PIC:         .cfi_startproc
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie-global-access.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie-global-access.ll
+index e5dc74bf6..9e26a3cfa 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie-global-access.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie-global-access.ll
+@@ -91,7 +91,7 @@ define i32 @my_access_fp_foo() #0 {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+ ; CHECK-NEXT:    adda.l #foo@GOTOFF, %a0
+ ; CHECK-NEXT:    move.l %a0, (%sp)
+@@ -122,7 +122,7 @@ define i32 @my_access_fp_bar() #0 {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+ ; CHECK-NEXT:    adda.l #bar@GOTOFF, %a0
+ ; CHECK-NEXT:    move.l %a0, (%sp)
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie.ll
+index 30bcf111a..4a3d64fbd 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pie.ll
+@@ -42,7 +42,7 @@ define void @bar() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    suba.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    jsr (foo@PLT,%pc)
+ ; CHECK-NEXT:    jsr (weak_odr_foo@PLT,%pc)
+ ; CHECK-NEXT:    jsr (weak_foo@PLT,%pc)
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie-global-access.ll b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie-global-access.ll
+index 52b015b42..c7ab67724 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie-global-access.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie-global-access.ll
+@@ -87,7 +87,7 @@ define i32 @my_access_fp_foo() #0 {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    move.l (foo@GOTPCREL,%pc), %d0
+ ; CHECK-NEXT:    move.l %d0, (%sp)
+ ; CHECK-NEXT:    jsr (access_fp@PLT,%pc)
+@@ -117,7 +117,7 @@ define i32 @my_access_fp_bar() #0 {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    move.l (bar@GOTPCREL,%pc), %d0
+ ; CHECK-NEXT:    move.l %d0, (%sp)
+ ; CHECK-NEXT:    jsr (access_fp@PLT,%pc)
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie.ll b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie.ll
+index b8db84296..6a19bcd9b 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pie.ll
+@@ -42,7 +42,7 @@ define void @bar() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    suba.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    jsr (foo@PLT,%pc)
+ ; CHECK-NEXT:    jsr (weak_odr_foo@PLT,%pc)
+ ; CHECK-NEXT:    jsr (weak_foo@PLT,%pc)
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie-global-access.ll b/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie-global-access.ll
+index 13166edd2..875203939 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie-global-access.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie-global-access.ll
+@@ -85,7 +85,7 @@ define i32 @my_access_fp_foo() #0 {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    move.l (foo@GOTPCREL,%pc), %d0
+ ; CHECK-NEXT:    move.l %d0, (%sp)
+ ; CHECK-NEXT:    jsr (access_fp@PLT,%pc)
+@@ -115,7 +115,7 @@ define i32 @my_access_fp_bar() #0 {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    move.l (bar@GOTPCREL,%pc), %d0
+ ; CHECK-NEXT:    move.l %d0, (%sp)
+ ; CHECK-NEXT:    jsr (access_fp@PLT,%pc)
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie.ll b/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie.ll
+index 9870aaa7f..e381516d0 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Small/small-pie.ll
+@@ -43,7 +43,7 @@ define void @bar() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    suba.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    jsr (foo@PLT,%pc)
+ ; CHECK-NEXT:    jsr (weak_odr_foo@PLT,%pc)
+ ; CHECK-NEXT:    jsr (weak_foo@PLT,%pc)
+diff --git a/llvm/test/CodeGen/M68k/Control/cmp.ll b/llvm/test/CodeGen/M68k/Control/cmp.ll
+index 839bdf92c..d05347d45 100644
+--- a/llvm/test/CodeGen/M68k/Control/cmp.ll
++++ b/llvm/test/CodeGen/M68k/Control/cmp.ll
+@@ -282,9 +282,9 @@ define void @test20(i32 %bf.load, i8 %x1, ptr %b_addr) {
+ ; CHECK-LABEL: test20:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
+-; CHECK-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    .cfi_offset %d2, -8
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (15,%sp), %d0
+ ; CHECK-NEXT:    move.l #16777215, %d1
+@@ -301,8 +301,7 @@ define void @test20(i32 %bf.load, i8 %x1, ptr %b_addr) {
+ ; CHECK-NEXT:    neg.b %d0
+ ; CHECK-NEXT:    lea (d,%pc), %a0
+ ; CHECK-NEXT:    move.b %d0, (%a0)
+-; CHECK-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+   %bf.shl = shl i32 %bf.load, 8
+   %bf.ashr = ashr exact i32 %bf.shl, 8
+diff --git a/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll b/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll
+index b1140c0d1..24b6858df 100644
+--- a/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll
++++ b/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll
+@@ -6,9 +6,9 @@ define internal void @select_i32(i32 %self, ptr nonnull %value) {
+ ; M68000-LABEL: select_i32:
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %start
+-; M68000-NEXT:    subq.l #4, %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -8
+-; M68000-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; M68000-NEXT:    move.l %d2, -(%sp)
++; M68000-NEXT:    .cfi_def_cfa_offset 8
++; M68000-NEXT:    .cfi_offset %d2, -8
+ ; M68000-NEXT:    tst.l (8,%sp)
+ ; M68000-NEXT:    move.w %sr, %d2
+ ; M68000-NEXT:    sne %d1
+@@ -24,16 +24,15 @@ define internal void @select_i32(i32 %self, ptr nonnull %value) {
+ ; M68000-NEXT:    suba.l %a0, %a0
+ ; M68000-NEXT:    move.l %d0, (%a0)
+ ; M68000-NEXT:  .LBB0_3: | %exit
+-; M68000-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; M68000-NEXT:    addq.l #4, %sp
++; M68000-NEXT:    move.l (%sp)+, %d2
+ ; M68000-NEXT:    rts
+ ;
+ ; M68020-LABEL: select_i32:
+ ; M68020:         .cfi_startproc
+ ; M68020-NEXT:  | %bb.0: | %start
+-; M68020-NEXT:    subq.l #4, %sp
+-; M68020-NEXT:    .cfi_def_cfa_offset -8
+-; M68020-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; M68020-NEXT:    move.l %d2, -(%sp)
++; M68020-NEXT:    .cfi_def_cfa_offset 8
++; M68020-NEXT:    .cfi_offset %d2, -8
+ ; M68020-NEXT:    tst.l (8,%sp)
+ ; M68020-NEXT:    move.w %ccr, %d2
+ ; M68020-NEXT:    sne %d1
+@@ -49,8 +48,7 @@ define internal void @select_i32(i32 %self, ptr nonnull %value) {
+ ; M68020-NEXT:    suba.l %a0, %a0
+ ; M68020-NEXT:    move.l %d0, (%a0)
+ ; M68020-NEXT:  .LBB0_3: | %exit
+-; M68020-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; M68020-NEXT:    addq.l #4, %sp
++; M68020-NEXT:    move.l (%sp)+, %d2
+ ; M68020-NEXT:    rts
+ start:
+   %2 = icmp eq i32 %self, 0
+@@ -76,9 +74,9 @@ define internal void @select_i16(i16 %self, ptr nonnull %value) {
+ ; M68000-LABEL: select_i16:
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %start
+-; M68000-NEXT:    subq.l #4, %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -8
+-; M68000-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; M68000-NEXT:    move.l %d2, -(%sp)
++; M68000-NEXT:    .cfi_def_cfa_offset 8
++; M68000-NEXT:    .cfi_offset %d2, -8
+ ; M68000-NEXT:    tst.w (10,%sp)
+ ; M68000-NEXT:    move.w %sr, %d2
+ ; M68000-NEXT:    sne %d1
+@@ -93,16 +91,15 @@ define internal void @select_i16(i16 %self, ptr nonnull %value) {
+ ; M68000-NEXT:    suba.l %a0, %a0
+ ; M68000-NEXT:    move.l %d0, (%a0)
+ ; M68000-NEXT:  .LBB1_3: | %exit
+-; M68000-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; M68000-NEXT:    addq.l #4, %sp
++; M68000-NEXT:    move.l (%sp)+, %d2
+ ; M68000-NEXT:    rts
+ ;
+ ; M68020-LABEL: select_i16:
+ ; M68020:         .cfi_startproc
+ ; M68020-NEXT:  | %bb.0: | %start
+-; M68020-NEXT:    subq.l #4, %sp
+-; M68020-NEXT:    .cfi_def_cfa_offset -8
+-; M68020-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; M68020-NEXT:    move.l %d2, -(%sp)
++; M68020-NEXT:    .cfi_def_cfa_offset 8
++; M68020-NEXT:    .cfi_offset %d2, -8
+ ; M68020-NEXT:    tst.w (10,%sp)
+ ; M68020-NEXT:    move.w %ccr, %d2
+ ; M68020-NEXT:    sne %d1
+@@ -117,8 +114,7 @@ define internal void @select_i16(i16 %self, ptr nonnull %value) {
+ ; M68020-NEXT:    suba.l %a0, %a0
+ ; M68020-NEXT:    move.l %d0, (%a0)
+ ; M68020-NEXT:  .LBB1_3: | %exit
+-; M68020-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; M68020-NEXT:    addq.l #4, %sp
++; M68020-NEXT:    move.l (%sp)+, %d2
+ ; M68020-NEXT:    rts
+ start:
+   %2 = icmp eq i16 %self, 0
+@@ -144,9 +140,9 @@ define internal void @select_i8(i8 %self, ptr nonnull %value) {
+ ; M68000-LABEL: select_i8:
+ ; M68000:         .cfi_startproc
+ ; M68000-NEXT:  | %bb.0: | %start
+-; M68000-NEXT:    subq.l #4, %sp
+-; M68000-NEXT:    .cfi_def_cfa_offset -8
+-; M68000-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; M68000-NEXT:    move.l %d2, -(%sp)
++; M68000-NEXT:    .cfi_def_cfa_offset 8
++; M68000-NEXT:    .cfi_offset %d2, -8
+ ; M68000-NEXT:    tst.b (11,%sp)
+ ; M68000-NEXT:    move.w %sr, %d2
+ ; M68000-NEXT:    sne %d1
+@@ -160,16 +156,15 @@ define internal void @select_i8(i8 %self, ptr nonnull %value) {
+ ; M68000-NEXT:    suba.l %a0, %a0
+ ; M68000-NEXT:    move.l %d0, (%a0)
+ ; M68000-NEXT:  .LBB2_3: | %exit
+-; M68000-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; M68000-NEXT:    addq.l #4, %sp
++; M68000-NEXT:    move.l (%sp)+, %d2
+ ; M68000-NEXT:    rts
+ ;
+ ; M68020-LABEL: select_i8:
+ ; M68020:         .cfi_startproc
+ ; M68020-NEXT:  | %bb.0: | %start
+-; M68020-NEXT:    subq.l #4, %sp
+-; M68020-NEXT:    .cfi_def_cfa_offset -8
+-; M68020-NEXT:    move.l %d2, (0,%sp) | 8-byte Folded Spill
++; M68020-NEXT:    move.l %d2, -(%sp)
++; M68020-NEXT:    .cfi_def_cfa_offset 8
++; M68020-NEXT:    .cfi_offset %d2, -8
+ ; M68020-NEXT:    tst.b (11,%sp)
+ ; M68020-NEXT:    move.w %ccr, %d2
+ ; M68020-NEXT:    sne %d1
+@@ -183,8 +178,7 @@ define internal void @select_i8(i8 %self, ptr nonnull %value) {
+ ; M68020-NEXT:    suba.l %a0, %a0
+ ; M68020-NEXT:    move.l %d0, (%a0)
+ ; M68020-NEXT:  .LBB2_3: | %exit
+-; M68020-NEXT:    move.l (0,%sp), %d2 | 8-byte Folded Reload
+-; M68020-NEXT:    addq.l #4, %sp
++; M68020-NEXT:    move.l (%sp)+, %d2
+ ; M68020-NEXT:    rts
+ start:
+   %2 = icmp eq i8 %self, 0
+diff --git a/llvm/test/CodeGen/M68k/Data/link-unlnk.ll b/llvm/test/CodeGen/M68k/Data/link-unlnk.ll
+index 2c36764fe..b42d70ad2 100644
+--- a/llvm/test/CodeGen/M68k/Data/link-unlnk.ll
++++ b/llvm/test/CodeGen/M68k/Data/link-unlnk.ll
+@@ -10,7 +10,7 @@ define i32 @fib(i32 %a, i32 %b) {
+ ; FP:         .cfi_startproc
+ ; FP-NEXT:  | %bb.0: | %entry
+ ; FP-NEXT:    link.w %a6, #-32
+-; FP-NEXT:    .cfi_def_cfa_offset -8
++; FP-NEXT:    .cfi_def_cfa_offset 8
+ ; FP-NEXT:    .cfi_offset %a6, -8
+ ; FP-NEXT:    .cfi_def_cfa_register %a6
+ ; FP-NEXT:    move.l (8,%a6), %d0
+@@ -36,7 +36,7 @@ define i32 @fib(i32 %a, i32 %b) {
+ ; NO-FP:         .cfi_startproc
+ ; NO-FP-NEXT:  | %bb.0: | %entry
+ ; NO-FP-NEXT:    lea (-32,%sp), %sp
+-; NO-FP-NEXT:    .cfi_def_cfa_offset -36
++; NO-FP-NEXT:    .cfi_def_cfa_offset 36
+ ; NO-FP-NEXT:    move.l (36,%sp), %d0
+ ; NO-FP-NEXT:    move.l %d0, (0,%sp)
+ ; NO-FP-NEXT:    move.l (40,%sp), %d1
+@@ -100,7 +100,7 @@ define i32 @test_gep() {
+ ; FP:         .cfi_startproc
+ ; FP-NEXT:  | %bb.0: | %entry
+ ; FP-NEXT:    link.w %a6, #-256
+-; FP-NEXT:    .cfi_def_cfa_offset -8
++; FP-NEXT:    .cfi_def_cfa_offset 8
+ ; FP-NEXT:    .cfi_offset %a6, -8
+ ; FP-NEXT:    .cfi_def_cfa_register %a6
+ ; FP-NEXT:    move.l #21, (-4,%a6)
+@@ -113,7 +113,7 @@ define i32 @test_gep() {
+ ; NO-FP:         .cfi_startproc
+ ; NO-FP-NEXT:  | %bb.0: | %entry
+ ; NO-FP-NEXT:    lea (-256,%sp), %sp
+-; NO-FP-NEXT:    .cfi_def_cfa_offset -260
++; NO-FP-NEXT:    .cfi_def_cfa_offset 260
+ ; NO-FP-NEXT:    move.l #21, (252,%sp)
+ ; NO-FP-NEXT:    move.l #12, (0,%sp)
+ ; NO-FP-NEXT:    moveq #0, %d0
+diff --git a/llvm/test/CodeGen/M68k/PR57660.ll b/llvm/test/CodeGen/M68k/PR57660.ll
+index b36e315b3..c8f071d27 100644
+--- a/llvm/test/CodeGen/M68k/PR57660.ll
++++ b/llvm/test/CodeGen/M68k/PR57660.ll
+@@ -6,7 +6,7 @@ define dso_local void @foo1() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #2, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -6
++; CHECK-NEXT:    .cfi_def_cfa_offset 6
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.w %d0, (0,%sp)
+ ; CHECK-NEXT:  .LBB0_1: | %do.body
+@@ -37,7 +37,7 @@ define i32 @foo2(ptr noundef %0) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    move.l (8,%sp), %a0
+ ; CHECK-NEXT:    move.b (%a0), %d0
+ ; CHECK-NEXT:    move.w %d0, (0,%sp)
+diff --git a/llvm/test/CodeGen/M68k/Regression/175472.ll b/llvm/test/CodeGen/M68k/Regression/175472.ll
+index baf93ff17..039741597 100644
+--- a/llvm/test/CodeGen/M68k/Regression/175472.ll
++++ b/llvm/test/CodeGen/M68k/Regression/175472.ll
+@@ -5,9 +5,14 @@ define i32 @minimized() {
+ ; CHECK-LABEL: minimized:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+-; CHECK-NEXT:    lea (-20,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -24
+-; CHECK-NEXT:    movem.l %d2/%a2, (12,%sp) | 12-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 12
++; CHECK-NEXT:    lea (-12,%sp), %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset 24
++; CHECK-NEXT:    .cfi_offset %d2, -12
++; CHECK-NEXT:    .cfi_offset %a2, -8
+ ; CHECK-NEXT:    suba.l %a2, %a2
+ ; CHECK-NEXT:    move.l (%a2), %d0
+ ; CHECK-NEXT:    move.l %d0, (%sp)
+@@ -22,8 +27,9 @@ define i32 @minimized() {
+ ; CHECK-NEXT:    swap %d0
+ ; CHECK-NEXT:    clr.w %d0
+ ; CHECK-NEXT:    add.l %d2, %d0
+-; CHECK-NEXT:    movem.l (12,%sp), %d2/%a2 | 12-byte Folded Reload
+-; CHECK-NEXT:    lea (20,%sp), %sp
++; CHECK-NEXT:    lea (12,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ start:
+   %_137 = load i32, ptr null, align 2
+diff --git a/llvm/test/CodeGen/M68k/TLS/tls-arid.ll b/llvm/test/CodeGen/M68k/TLS/tls-arid.ll
+index 83c11ef56..8f6baeec6 100644
+--- a/llvm/test/CodeGen/M68k/TLS/tls-arid.ll
++++ b/llvm/test/CodeGen/M68k/TLS/tls-arid.ll
+@@ -8,7 +8,7 @@ define i8 @tls_arid(ptr noundef nonnull %0) unnamed_addr #2 {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    jsr __m68k_read_tp
+ ; CHECK-NEXT:    move.b (tls@TPOFF+4,%a0), %d0
+ ; CHECK-NEXT:    addq.l #4, %sp
+diff --git a/llvm/test/CodeGen/M68k/gcc_except_table.ll b/llvm/test/CodeGen/M68k/gcc_except_table.ll
+index 74fc87e4c..727f4956a 100644
+--- a/llvm/test/CodeGen/M68k/gcc_except_table.ll
++++ b/llvm/test/CodeGen/M68k/gcc_except_table.ll
+@@ -14,7 +14,7 @@ define i32 @foo() uwtable ssp personality ptr @__gxx_personality_v0 {
+ ; CHECK-NEXT:    .cfi_lsda 0, .Lexception0
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:  .Ltmp0: | EH_LABEL
+ ; CHECK-NEXT:    jsr _Z1fv
+ ; CHECK-NEXT:  .Ltmp1: | EH_LABEL
+diff --git a/llvm/test/CodeGen/M68k/inline-asm.ll b/llvm/test/CodeGen/M68k/inline-asm.ll
+index c3f339161..a0800f13e 100644
+--- a/llvm/test/CodeGen/M68k/inline-asm.ll
++++ b/llvm/test/CodeGen/M68k/inline-asm.ll
+@@ -96,7 +96,7 @@ define void @register_constraints() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    |APP
+ ; CHECK-NEXT:    move.l #94, %d0
+ ; CHECK-NEXT:    |NO_APP
+@@ -127,7 +127,7 @@ define void @memory_constraints() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    |APP
+ ; CHECK-NEXT:    move.l (0,%sp), %d1
+ ; CHECK-NEXT:    |NO_APP
+diff --git a/llvm/test/CodeGen/M68k/loops.ll b/llvm/test/CodeGen/M68k/loops.ll
+index 1767ed58d..8e08e0098 100644
+--- a/llvm/test/CodeGen/M68k/loops.ll
++++ b/llvm/test/CodeGen/M68k/loops.ll
+@@ -166,9 +166,12 @@ define dso_local range(i32 -1, 64) i32 @find(ptr nofree noundef readonly capture
+ ; CHECK-LABEL: find:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+-; CHECK-NEXT:    subq.l #8, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -12
+-; CHECK-NEXT:    movem.l %d2-%d3, (0,%sp) | 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 12
++; CHECK-NEXT:    .cfi_offset %d2, -12
++; CHECK-NEXT:    .cfi_offset %d3, -8
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    moveq #63, %d1
+ ; CHECK-NEXT:    move.b (19,%sp), %d2
+@@ -187,8 +190,8 @@ define dso_local range(i32 -1, 64) i32 @find(ptr nofree noundef readonly capture
+ ; CHECK-NEXT:  | %bb.3:
+ ; CHECK-NEXT:    move.l %a0, %d0
+ ; CHECK-NEXT:  .LBB5_4: | %return
+-; CHECK-NEXT:    movem.l (0,%sp), %d2-%d3 | 12-byte Folded Reload
+-; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
+ ; CHECK-NEXT:    rts
+ entry:
+   br label %for.body
+diff --git a/llvm/test/CodeGen/M68k/multiple-return.ll b/llvm/test/CodeGen/M68k/multiple-return.ll
+index f5203dc0f..44a86c8a4 100644
+--- a/llvm/test/CodeGen/M68k/multiple-return.ll
++++ b/llvm/test/CodeGen/M68k/multiple-return.ll
+@@ -20,7 +20,7 @@ define void @call_test0() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    lea (-20,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -24
++; CHECK-NEXT:    .cfi_def_cfa_offset 24
+ ; CHECK-NEXT:    lea (4,%sp), %a1
+ ; CHECK-NEXT:    jsr test0
+ ; CHECK-NEXT:    lea (20,%sp), %sp
+@@ -45,7 +45,7 @@ define void @call_test1() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    lea (-20,%sp), %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -24
++; CHECK-NEXT:    .cfi_def_cfa_offset 24
+ ; CHECK-NEXT:    lea (4,%sp), %a1
+ ; CHECK-NEXT:    jsr test1
+ ; CHECK-NEXT:    lea (20,%sp), %sp
+@@ -71,7 +71,7 @@ define void @call_test2() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    jsr test2
+ ; CHECK-NEXT:    addq.l #4, %sp
+ ; CHECK-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/naked-fn-with-frame-pointer.ll b/llvm/test/CodeGen/M68k/naked-fn-with-frame-pointer.ll
+index fa2f73e80..4f05a1072 100644
+--- a/llvm/test/CodeGen/M68k/naked-fn-with-frame-pointer.ll
++++ b/llvm/test/CodeGen/M68k/naked-fn-with-frame-pointer.ll
+@@ -17,7 +17,7 @@ define dso_local void @normal() "frame-pointer"="all" {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    link.w %a6, #0
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    .cfi_offset %a6, -8
+ ; CHECK-NEXT:    .cfi_def_cfa_register %a6
+ ; CHECK-NEXT:    jsr main
+diff --git a/llvm/test/CodeGen/M68k/register-spills.ll b/llvm/test/CodeGen/M68k/register-spills.ll
+index f26bef56b..99002bacd 100644
+--- a/llvm/test/CodeGen/M68k/register-spills.ll
++++ b/llvm/test/CodeGen/M68k/register-spills.ll
+@@ -11,7 +11,7 @@ define void @test_edge_detection_conditional_branch() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    suba.l #4, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    bra .LBB0_1
+ ; CHECK-NEXT:  .LBB0_1: | %condition_check
+ ; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -49,8 +49,14 @@ define void @test_force_spill_8() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    suba.l #108, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -112
++; CHECK-NEXT:    .cfi_def_cfa_offset 112
+ ; CHECK-NEXT:    movem.l %d2-%d7, (84,%sp) | 28-byte Folded Spill
++; CHECK-NEXT:    .cfi_offset %d2, -28
++; CHECK-NEXT:    .cfi_offset %d3, -24
++; CHECK-NEXT:    .cfi_offset %d4, -20
++; CHECK-NEXT:    .cfi_offset %d5, -16
++; CHECK-NEXT:    .cfi_offset %d6, -12
++; CHECK-NEXT:    .cfi_offset %d7, -8
+ ; CHECK-NEXT:    jsr get8
+ ; CHECK-NEXT:    movem.w %d0, (82,%sp)
+ ; CHECK-NEXT:    jsr get8
+@@ -140,8 +146,19 @@ define void @test_force_spill_16() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    suba.l #116, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -120
++; CHECK-NEXT:    .cfi_def_cfa_offset 120
+ ; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (72,%sp) | 48-byte Folded Spill
++; CHECK-NEXT:    .cfi_offset %d2, -48
++; CHECK-NEXT:    .cfi_offset %d3, -44
++; CHECK-NEXT:    .cfi_offset %d4, -40
++; CHECK-NEXT:    .cfi_offset %d5, -36
++; CHECK-NEXT:    .cfi_offset %d6, -32
++; CHECK-NEXT:    .cfi_offset %d7, -28
++; CHECK-NEXT:    .cfi_offset %a2, -24
++; CHECK-NEXT:    .cfi_offset %a3, -20
++; CHECK-NEXT:    .cfi_offset %a4, -16
++; CHECK-NEXT:    .cfi_offset %a5, -12
++; CHECK-NEXT:    .cfi_offset %a6, -8
+ ; CHECK-NEXT:    jsr get16
+ ; CHECK-NEXT:    movem.w %d0, (70,%sp)
+ ; CHECK-NEXT:    jsr get16
+@@ -226,8 +243,19 @@ define void @test_force_spill_32() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    suba.l #124, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -128
++; CHECK-NEXT:    .cfi_def_cfa_offset 128
+ ; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (80,%sp) | 48-byte Folded Spill
++; CHECK-NEXT:    .cfi_offset %d2, -48
++; CHECK-NEXT:    .cfi_offset %d3, -44
++; CHECK-NEXT:    .cfi_offset %d4, -40
++; CHECK-NEXT:    .cfi_offset %d5, -36
++; CHECK-NEXT:    .cfi_offset %d6, -32
++; CHECK-NEXT:    .cfi_offset %d7, -28
++; CHECK-NEXT:    .cfi_offset %a2, -24
++; CHECK-NEXT:    .cfi_offset %a3, -20
++; CHECK-NEXT:    .cfi_offset %a4, -16
++; CHECK-NEXT:    .cfi_offset %a5, -12
++; CHECK-NEXT:    .cfi_offset %a6, -8
+ ; CHECK-NEXT:    jsr get32
+ ; CHECK-NEXT:    movem.l %d0, (76,%sp)
+ ; CHECK-NEXT:    jsr get32
+@@ -312,8 +340,19 @@ define void @test_force_spill_mixed() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    suba.l #148, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -152
++; CHECK-NEXT:    .cfi_def_cfa_offset 152
+ ; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (104,%sp) | 48-byte Folded Spill
++; CHECK-NEXT:    .cfi_offset %d2, -48
++; CHECK-NEXT:    .cfi_offset %d3, -44
++; CHECK-NEXT:    .cfi_offset %d4, -40
++; CHECK-NEXT:    .cfi_offset %d5, -36
++; CHECK-NEXT:    .cfi_offset %d6, -32
++; CHECK-NEXT:    .cfi_offset %d7, -28
++; CHECK-NEXT:    .cfi_offset %a2, -24
++; CHECK-NEXT:    .cfi_offset %a3, -20
++; CHECK-NEXT:    .cfi_offset %a4, -16
++; CHECK-NEXT:    .cfi_offset %a5, -12
++; CHECK-NEXT:    .cfi_offset %a6, -8
+ ; CHECK-NEXT:    jsr get8
+ ; CHECK-NEXT:    movem.w %d0, (102,%sp)
+ ; CHECK-NEXT:    jsr get16
+diff --git a/llvm/test/CodeGen/M68k/unwind-info.ll b/llvm/test/CodeGen/M68k/unwind-info.ll
+new file mode 100644
+index 000000000..55622f448
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/unwind-info.ll
+@@ -0,0 +1,130 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; The distance to the caller's frame after every change of %sp, and the places of
++; the saved registers. The return address is register 24, like with GCC.
++
++declare i32 @g(i32)
++declare void @use(ptr)
++
++define i32 @one_register(i32 %x) uwtable {
++; CHECK-LABEL: one_register:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  | %bb.0:
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    subq.l #8, %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset 16
++; CHECK-NEXT:    .cfi_offset %d2, -8
++; CHECK-NEXT:    move.l (16,%sp), %d2
++; CHECK-NEXT:    move.l %d2, (%sp)
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++  %a = call i32 @g(i32 %x)
++  %r = add i32 %a, %x
++  ret i32 %r
++}
++
++define i32 @movem(i32 %x, i32 %y, i32 %z) uwtable {
++; CHECK-LABEL: movem:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  | %bb.0:
++; CHECK-NEXT:    movem.l %d2-%d6, -(%sp) | 24-byte Folded Spill
++; CHECK-NEXT:    .cfi_def_cfa_offset 24
++; CHECK-NEXT:    subq.l #8, %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset 32
++; CHECK-NEXT:    .cfi_offset %d2, -24
++; CHECK-NEXT:    .cfi_offset %d3, -20
++; CHECK-NEXT:    .cfi_offset %d4, -16
++; CHECK-NEXT:    .cfi_offset %d5, -12
++; CHECK-NEXT:    .cfi_offset %d6, -8
++; CHECK-NEXT:    move.l (32,%sp), %d5
++; CHECK-NEXT:    move.l %d5, (%sp)
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    move.l (36,%sp), %d6
++; CHECK-NEXT:    move.l %d6, (%sp)
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    move.l %d0, %d3
++; CHECK-NEXT:    move.l (40,%sp), %d4
++; CHECK-NEXT:    move.l %d4, (%sp)
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    move.l %d5, (4,%sp)
++; CHECK-NEXT:    add.l %d2, %d3
++; CHECK-NEXT:    eor.l %d0, %d3
++; CHECK-NEXT:    move.l %d3, (%sp)
++; CHECK-NEXT:    jsr __mulsi3
++; CHECK-NEXT:    add.l %d6, %d0
++; CHECK-NEXT:    eor.l %d4, %d0
++; CHECK-NEXT:    eor.l %d2, %d0
++; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    movem.l (%sp)+, %d2-%d6 | 24-byte Folded Reload
++; CHECK-NEXT:    rts
++  %a = call i32 @g(i32 %x)
++  %b = call i32 @g(i32 %y)
++  %c = call i32 @g(i32 %z)
++  %d = add i32 %a, %b
++  %e = xor i32 %d, %c
++  %f = mul i32 %e, %x
++  %h = add i32 %f, %y
++  %i = xor i32 %h, %z
++  %j = xor i32 %i, %a
++  ret i32 %j
++}
++
++define i32 @frame_pointer(i32 %x) uwtable "frame-pointer"="all" {
++; CHECK-LABEL: frame_pointer:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  | %bb.0:
++; CHECK-NEXT:    link.w %a6, #-8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    .cfi_offset %a6, -8
++; CHECK-NEXT:    .cfi_def_cfa_register %a6
++; CHECK-NEXT:    move.l %d2, (-4,%a6) | 8-byte Folded Spill
++; CHECK-NEXT:    .cfi_offset %d2, -12
++; CHECK-NEXT:    move.l (8,%a6), %d2
++; CHECK-NEXT:    move.l %d2, (%sp)
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    move.l (-4,%a6), %d2 | 8-byte Folded Reload
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %a = call i32 @g(i32 %x)
++  %r = add i32 %a, %x
++  ret i32 %r
++}
++
++; The registers are found from %a6, not from the aligned %sp.
++define i32 @realigned(i32 %x) uwtable {
++; CHECK-LABEL: realigned:
++; CHECK:         .cfi_startproc
++; CHECK-NEXT:  | %bb.0:
++; CHECK-NEXT:    link.w %a6, #-128
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    .cfi_offset %a6, -8
++; CHECK-NEXT:    .cfi_def_cfa_register %a6
++; CHECK-NEXT:    move.l %sp, %d0
++; CHECK-NEXT:    moveq #-64, %d1
++; CHECK-NEXT:    and.l %d1, %d0
++; CHECK-NEXT:    move.l %d0, %sp
++; CHECK-NEXT:    move.l %d2, (-4,%a6) | 8-byte Folded Spill
++; CHECK-NEXT:    .cfi_offset %d2, -12
++; CHECK-NEXT:    lea (64,%sp), %a0
++; CHECK-NEXT:    move.l %a0, (%sp)
++; CHECK-NEXT:    jsr use
++; CHECK-NEXT:    move.l (8,%a6), %d2
++; CHECK-NEXT:    move.l %d2, (%sp)
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    move.l (-4,%a6), %d2 | 8-byte Folded Reload
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %v = alloca i32, align 64
++  call void @use(ptr %v)
++  %a = call i32 @g(i32 %x)
++  %r = add i32 %a, %x
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/varargs.ll b/llvm/test/CodeGen/M68k/varargs.ll
+index d44e36a17..f255cb5b1 100644
+--- a/llvm/test/CodeGen/M68k/varargs.ll
++++ b/llvm/test/CodeGen/M68k/varargs.ll
+@@ -9,7 +9,7 @@ define i32 @test(i32 %X, ...) {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+ ; CHECK-NEXT:    subq.l #8, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -12
++; CHECK-NEXT:    .cfi_def_cfa_offset 12
+ ; CHECK-NEXT:    lea (16,%sp), %a0
+ ; CHECK-NEXT:    addq.l #4, %a0
+ ; CHECK-NEXT:    move.l %a0, (4,%sp)
+-- 
+2.53.0
+

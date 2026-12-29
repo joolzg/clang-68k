@@ -105,17 +105,20 @@ pushes them, and does this even on a path without a call.
 | 0013 | Inline assembly and `.s` files: only some instructions were known, and some gave wrong code without a message (everything after a `;` was dropped, `move.w #x,%sr` changed `%d0`, 16-bit index registers were used as 32-bit ones); `cmpi` with an operand relative to PC on the 68000 in the small code model; 32-bit displacements relative to PC in assembly for the 68020 |
 | 0014 | `__builtin_setjmp` and `__builtin_longjmp` were missing; the compiler stopped with "Cannot select" at a store like `array[2] = x` to a global array in the small code model, which is the default, and sometimes with `-fPIC` |
 | 0015 | Slow and large copies: `memcpy` and `memset` of a constant size use `move.l (a0)+,(a1)+` or a `dbra` loop up to 256 bytes (32 at an unknown address on the 68000); shorter code for words and longs at odd addresses, for a long put together from four bytes, and for `__builtin_bswap32`; the 68020 accesses unaligned data directly |
+| 0016 | `-g` with optimization stopped the compiler; debug and unwind information changed the code; C++ exceptions crashed the program and debuggers saw wrong call stacks, because the unwind information had negative offsets, no saved registers and the wrong return address |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0015 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0016 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 199 of 199 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 200 of 200 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
-- `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2 and -Os for 68020
-  and 68040: 88 of 88 pass.
+- `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
+  68020 and 68040: 120 of 120 pass. One of them tests C++ exceptions.
+- `-g` does not change the code: checked with both games and the GCC programs below,
+  except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
   addressing modes. All but two are accepted, `sub.b` and `subq.b` with an address
   register, which do not exist. The bytes are the same, or a longer form of the same
