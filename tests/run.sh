@@ -11,8 +11,8 @@ gcc=m68k-linux-gnu-gcc
 flags="-fno-pic -Xclang -mcmodel=large"
 # Soft-float helpers built by clang; libgcc returns doubles in %fp0 instead.
 rt="${RT-$here/../install/lib/m68k/libclang_softfp.a}"
-# The last four check themselves and call abort().
-tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c"
+# The last five check themselves.
+tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 

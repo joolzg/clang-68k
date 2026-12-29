@@ -7,7 +7,7 @@ including fixes for several bugs that made the stock release generate wrong code
 Amiga) and on 68020/68040 Linux. Two complete Atari ST games run when built with
 it. Read [Known problems](#known-problems) before relying on it.
 
-**If you built a version without patch 0012, rebuild.** It contains bugs that
+**If you built a version without patch 0013, rebuild.** It contains bugs that
 silently generate wrong code. `./build.sh` adds all new patches to an existing
 checkout. Recompile everything: 0009 and 0012 also changed how arguments are passed.
 
@@ -87,16 +87,23 @@ this repository.
 | 0010 | Larger code than gcc; the disassembler could read behind the end of a section |
 | 0011 | Loops without `dbra` and auto-increment addressing; slow shifts by 9 to 15 bits on the 68000 |
 | 0012 | Values in the wrong stack slots when several registers are saved with one `movem`; wrong results of some comparisons (`cmp` followed by `subx` or `addx`); `__builtin_mul_overflow` missed overflows and used `mulu.l` on a 68000; arguments without a size or with an alignment above 4; crashes with stack frames over 32 KB, vector comparisons, `__builtin_return_address` and `__builtin_frame_address` |
+| 0013 | Inline assembly and `.s` files: only some instructions were known, and some gave wrong code without a message (everything after a `;` was dropped, `move.w #x,%sr` changed `%d0`, 16-bit index registers were used as 32-bit ones); `cmpi` with an operand relative to PC on the 68000 in the small code model; 32-bit displacements relative to PC in assembly for the 68020 |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0012 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0013 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 190 of 190 pass. The expected
-  output of about 70 of them was regenerated, because the code is different now.
+- LLVM's M68k code generation, assembler and disassembler tests: 195 of 195 pass. The expected
+  output of most of them was regenerated, because the code and the comment character
+  are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2 and -Os for 68020
-  and 68040: 64 of 64 pass.
+  and 68040: 72 of 72 pass.
+- Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
+  addressing modes. All but two are accepted, `sub.b` and `subq.b` with an address
+  register, which do not exist. The bytes are the same, or a longer form of the same
+  instruction. GNU as accepts the `-S` output of the GCC programs below for the 68000
+  in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang: 8 of 8 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
@@ -130,8 +137,9 @@ see the comments at the top of the scripts.
 - A struct with a bit-field that is exactly as wide as a machine type and already
   aligned can have alignment 1 instead of gcc's 2. Its size and contents match.
 - `__builtin_setjmp` is not supported.
-- Inline assembly does not know `addq`, `subq`, `tst`, `clr` and `swap`; use
-  `add`, `sub`, `cmpi` and `move`, or a separate file for the GNU assembler.
+- The assembler covers the 68000. Of the additions in later CPUs and the FPU it
+  only knows what the compiler uses. For other instructions use a separate file for
+  GNU as, or `-fno-integrated-as`.
 - Nothing was run on real hardware.
 
 ## Licence
