@@ -7,9 +7,9 @@ including fixes for several bugs that made the stock release generate wrong code
 Amiga) and on 68020/68040 Linux. Two complete Atari ST games run when built with
 it. Read [Known problems](#known-problems) before relying on it.
 
-**If you built a version with only patches 0001 to 0007, rebuild.** It contains
-bugs that silently generate wrong code, fixed in 0008 and 0009. `./build.sh` adds
-all new patches to an existing checkout. Recompile everything: the ABI changed too.
+**If you built a version without patch 0012, rebuild.** It contains bugs that
+silently generate wrong code. `./build.sh` adds all new patches to an existing
+checkout. Recompile everything: 0009 and 0012 also changed how arguments are passed.
 
 ## Build
 
@@ -86,32 +86,36 @@ this repository.
 | 0009 | Calls and structure layout did not match gcc, and returning a struct could overwrite the caller's variables; size and speed of the code |
 | 0010 | Larger code than gcc; the disassembler could read behind the end of a section |
 | 0011 | Loops without `dbra` and auto-increment addressing; slow shifts by 9 to 15 bits on the 68000 |
+| 0012 | Values in the wrong stack slots when several registers are saved with one `movem`; wrong results of some comparisons (`cmp` followed by `subx` or `addx`); `__builtin_mul_overflow` missed overflows and used `mulu.l` on a 68000; arguments without a size or with an alignment above 4; crashes with stack frames over 32 KB, vector comparisons, `__builtin_return_address` and `__builtin_frame_address` |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0011 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0012 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 185 of 185 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 190 of 190 pass. The expected
   output of about 70 of them was regenerated, because the code is different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2 and -Os for 68020
-  and 68040: 32 of 32 pass.
+  and 68040: 64 of 64 pass.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang: 8 of 8 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 
 | | 68000 -O0 | 68000 -O2 | 68020 -O0 | 68020 -O2 |
 |---|---|---|---|---|
-| Pass | 1526 | 1530 | 1592 | 1579 |
-| Rejected by clang, mostly GCC-only extensions | 54 | 58 | 58 | 62 |
+| Pass | 1546 | 1545 | 1613 | 1593 |
+| Rejected by clang, mostly GCC-only extensions | 51 | 57 | 56 | 61 |
 | Skipped, also fails with gcc here | 88 | 89 | 23 | 34 |
-| Compiler error or crash | 14 | 11 | 16 | 11 |
-| Runs but gives a wrong result | 16 | 13 | 12 | 16 |
+| Compiler error or crash | 0 | 0 | 0 | 0 |
+| Runs but gives a wrong result, or takes too long | 13 | 10 | 9 | 14 |
 | Does not link | 4 | 1 | 1 | 0 |
 
-Not every wrong result is a compiler bug: some programs need flags such as
-`-fwrapv` that the scripts do not pass, or rely on GCC-specific behaviour. The
-rest have not all been investigated. The rejections include some of `memclr` and
+None of the remaining wrong results is a known M68k bug. Most of these programs also
+fail with clang on x86-64, because they need flags such as `-fwrapv` that the scripts
+do not pass, or rely on GCC-specific behaviour. `20010122-1` needs a frame pointer in
+the caller. `920501-6`, `memcpy-2`, `strcpy-1` and `pr23135` pass on the 68000 with a
+higher cycle limit. `printf-chk-1`, `vprintf-chk-1` and the programs that do not link
+were not investigated. The rejections include some of `memclr` and
 `memcpy-a1` to `-a8`, which took longer than the 20-second limit on a busy machine.
 With a limit of 200 seconds they pass on both CPUs at -O0 and -O2.
 
@@ -125,9 +129,7 @@ see the comments at the top of the scripts.
   in calls between the two.
 - A struct with a bit-field that is exactly as wide as a machine type and already
   aligned can have alignment 1 instead of gcc's 2. Its size and contents match.
-- Functions with more than about 32 KB of local variables do not compile.
-- `__builtin_return_address`, `__builtin_frame_address` of a caller and some vector
-  code crash the compiler. `__builtin_setjmp` is not supported.
+- `__builtin_setjmp` is not supported.
 - Inline assembly does not know `addq`, `subq`, `tst`, `clr` and `swap`; use
   `add`, `sub`, `cmpi` and `move`, or a separate file for the GNU assembler.
 - Nothing was run on real hardware.

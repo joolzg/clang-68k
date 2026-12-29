@@ -11,10 +11,12 @@ gcc=m68k-linux-gnu-gcc
 flags="-fno-pic -Xclang -mcmodel=large"
 # Soft-float helpers built by clang; libgcc returns doubles in %fp0 instead.
 rt="${RT-$here/../install/lib/m68k/libclang_softfp.a}"
+# The last four check themselves and call abort().
+tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 
-for src in smoke.c cxx.cpp fp.c libm.c; do
+for src in $tests; do
   "$gcc" -O1 -static -fno-exceptions -fno-rtti "$here/$src" -lm -o "$out/$src.ref" 2>"$out/$src.referr" \
     && timeout 20 "$qemu" "$out/$src.ref" >"$out/$src.want" \
     || { echo "REFERENCE FAILED $src"; cat "$out/$src.referr"; exit 2; }
@@ -33,7 +35,7 @@ one() { # src opt cpu
   echo "PASS $id"
 }
 
-for src in smoke.c cxx.cpp fp.c libm.c; do for opt in -O0 -O1 -O2 -Os; do for cpu in 68020 68040; do
+for src in $tests; do for opt in -O0 -O1 -O2 -Os; do for cpu in 68020 68040; do
   one "$src" "$opt" "$cpu" &
 done; done; wait; done | sort | tee "$out/results"
 ! grep -q ^FAIL "$out/results"

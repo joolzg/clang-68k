@@ -1,0 +1,1348 @@
+From 444ef404de4411d01d6b133848d1ef1f206b2e36 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:30:32 +0100
+Subject: [PATCH] [M68k] Fix wrong code and crashes found with GCC's torture
+ tests
+
+Wrong code:
+- The MOVEM collapser merged registers in the wrong order, so that values
+  went to the wrong stack slots.
+- SUBX and ADDX used the X flag after CMP, which does not set it.
+- Multiplications with overflow check of 8 and 16 bits never reported an
+  overflow, and the 32-bit ones used MULU.L on the 68000.
+- GCC passes nothing for a struct without a size, and does not align
+  arguments to more than 4 bytes.
+
+Crashes:
+- Stack frames with more than 32 KB.
+- llvm.returnaddress and llvm.frameaddress.
+- Comparisons of vectors.
+
+Big arguments are copied with a loop instead of a pair of moves for every
+word, which took very long to compile.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/lib/CodeGen/Targets/M68k.cpp            |  17 ++
+ clang/test/CodeGen/M68k/args.c                |  11 +
+ .../lib/Target/M68k/M68kCollapseMOVEMPass.cpp |  21 +-
+ llvm/lib/Target/M68k/M68kFrameLowering.cpp    |  39 ++-
+ llvm/lib/Target/M68k/M68kFrameLowering.h      |   3 +
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     | 235 +++++++++++++-----
+ llvm/lib/Target/M68k/M68kISelLowering.h       |   6 +
+ llvm/lib/Target/M68k/M68kInstrCompiler.td     |   7 +
+ llvm/lib/Target/M68k/M68kInstrInfo.td         |   6 +
+ llvm/lib/Target/M68k/M68kRegisterInfo.cpp     |  35 ++-
+ llvm/lib/Target/M68k/M68kRegisterInfo.h       |   1 +
+ llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp |  36 +++
+ llvm/lib/Target/M68k/M68kSelectionDAGInfo.h   |   7 +
+ .../CodeGen/M68k/Arith/smul-with-overflow.ll  |  84 +++++--
+ .../CodeGen/M68k/Arith/umul-with-overflow.ll  |  42 +++-
+ llvm/test/CodeGen/M68k/CollapseMOVEM.mir      |  25 ++
+ llvm/test/CodeGen/M68k/byval-copy.ll          |  31 +++
+ llvm/test/CodeGen/M68k/carry-x-flag.ll        |  53 ++++
+ .../test/CodeGen/M68k/frame-return-address.ll |  49 ++++
+ llvm/test/CodeGen/M68k/large-frame.ll         |  97 ++++++++
+ llvm/test/CodeGen/M68k/vector-compare.ll      |  21 ++
+ 21 files changed, 726 insertions(+), 100 deletions(-)
+ create mode 100644 clang/test/CodeGen/M68k/args.c
+ create mode 100644 llvm/test/CodeGen/M68k/byval-copy.ll
+ create mode 100644 llvm/test/CodeGen/M68k/carry-x-flag.ll
+ create mode 100644 llvm/test/CodeGen/M68k/frame-return-address.ll
+ create mode 100644 llvm/test/CodeGen/M68k/large-frame.ll
+ create mode 100644 llvm/test/CodeGen/M68k/vector-compare.ll
+
+diff --git a/clang/lib/CodeGen/Targets/M68k.cpp b/clang/lib/CodeGen/Targets/M68k.cpp
+index e703b4fe2..04787f0e2 100644
+--- a/clang/lib/CodeGen/Targets/M68k.cpp
++++ b/clang/lib/CodeGen/Targets/M68k.cpp
+@@ -23,6 +23,7 @@ public:
+   M68kABIInfo(CodeGenTypes &CGT) : DefaultABIInfo(CGT) {}
+ 
+   ABIArgInfo classifyReturnType(QualType RetTy) const;
++  ABIArgInfo classifyArgumentType(QualType Ty) const;
+   void computeInfo(CGFunctionInfo &FI) const override {
+     if (!getCXXABI().classifyReturnType(FI))
+       FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
+@@ -72,6 +73,22 @@ ABIArgInfo M68kABIInfo::classifyReturnType(QualType RetTy) const {
+   return ABIArgInfo::getDirect(llvm::IntegerType::get(getVMContext(), Size));
+ }
+ 
++/// Aggregates are copied to the stack. GCC aligns them to 4 bytes there, also if
++/// the type prefers more, and leaves out the ones without a size.
++ABIArgInfo M68kABIInfo::classifyArgumentType(QualType Ty) const {
++  Ty = useFirstFieldIfTransparentUnion(Ty);
++  if (!isAggregateTypeForABI(Ty) || getRecordArgABI(Ty, getCXXABI()))
++    return DefaultABIInfo::classifyArgumentType(Ty);
++
++  if (getContext().getTypeSize(Ty) == 0)
++    return ABIArgInfo::getIgnore();
++  if (getContext().getTypeAlign(Ty) <= 32)
++    return DefaultABIInfo::classifyArgumentType(Ty);
++  return ABIArgInfo::getIndirect(
++      CharUnits::fromQuantity(4), getDataLayout().getAllocaAddrSpace(),
++      /*ByVal=*/true, /*Realign=*/true);
++}
++
+ RValue M68kABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
+                               QualType Ty, AggValueSlot Slot) const {
+   // Every argument is in 4 byte slots that are only aligned to 4 bytes, also if
+diff --git a/clang/test/CodeGen/M68k/args.c b/clang/test/CodeGen/M68k/args.c
+new file mode 100644
+index 000000000..834ca102b
+--- /dev/null
++++ b/clang/test/CodeGen/M68k/args.c
+@@ -0,0 +1,11 @@
++// RUN: %clang_cc1 -triple m68k-linux-gnu -emit-llvm %s -o - | FileCheck %s
++
++// GCC passes nothing for a struct without a size, and aligns the others to 4
++// bytes, also if the type prefers more.
++struct Empty {};
++struct Aligned { long a, b; } __attribute__((aligned(16)));
++struct Small { short a, b, c; };
++
++// CHECK-LABEL: define{{.*}} void @f(i32 noundef %x, ptr{{.*}} byval(%struct.Aligned) align 4 %{{[^,]*}}, ptr{{.*}} byval(%struct.Small) align 2 %s)
++// CHECK: alloca %struct.Aligned, align 16
++void f(int x, struct Empty e, struct Aligned a, struct Small s) {}
+diff --git a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+index 286ea0aa7..f222c1df9 100644
+--- a/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
++++ b/llvm/lib/Target/M68k/M68kCollapseMOVEMPass.cpp
+@@ -44,7 +44,7 @@ class MOVEMState {
+   unsigned Base;
+ 
+   int Start;
+-  int Stop;
++  int Stop; // Behind the last register
+ 
+   unsigned Mask;
+ 
+@@ -94,11 +94,12 @@ public:
+   UpdateType classifyUpdateByMask(unsigned NewMask) const {
+     assert(NewMask && "Mask needs to select at least one register");
+ 
+-    if (NewMask > Mask) {
++    // MOVEM always accesses the registers in the order of the mask, so all the
++    // new ones must be on the same side of the ones that we have.
++    if (NewMask > Mask && llvm::countr_zero(NewMask) >= llvm::bit_width(Mask))
+       return Ascending;
+-    } else if (NewMask < Mask) {
++    if (NewMask < Mask && llvm::countr_zero(Mask) >= llvm::bit_width(NewMask))
+       return Descending;
+-    }
+ 
+     return Intermixed;
+   }
+@@ -112,16 +113,18 @@ public:
+     UpdateType Type = classifyUpdateByMask(M);
+     if (Type == Intermixed)
+       return false;
++    int Size = 4 * llvm::popcount(unsigned(M));
+     if (Start == INT_MIN) {
+-      Start = Stop = O;
++      Start = O;
++      Stop = O + Size;
+       updateMask(M);
+       return true;
+-    } else if (Type == Descending && O == Start - 4) {
+-      Start -= 4;
++    } else if (Type == Descending && O == Start - Size) {
++      Start = O;
+       updateMask(M);
+       return true;
+-    } else if (Type == Ascending && O == Stop + 4) {
+-      Stop += 4;
++    } else if (Type == Ascending && O == Stop) {
++      Stop += Size;
+       updateMask(M);
+       return true;
+     }
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+index ae2bb975b..69c11b058 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -24,6 +24,7 @@
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
+ #include "llvm/CodeGen/MachineModuleInfo.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
++#include "llvm/CodeGen/RegisterScavenging.h"
+ #include "llvm/IR/DataLayout.h"
+ #include "llvm/IR/Function.h"
+ #include "llvm/Support/Alignment.h"
+@@ -46,6 +47,11 @@ bool M68kFrameLowering::hasFPImpl(const MachineFunction &MF) const {
+   const MachineFrameInfo &MFI = MF.getFrameInfo();
+   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+ 
++  // The slots behind very big arguments of calls are too far away from %sp to
++  // save a register there for the calculation of an address.
++  if (MFI.isMaxCallFrameSizeComputed() && MFI.getMaxCallFrameSize() > 30000)
++    return true;
++
+   return MF.getTarget().Options.DisableFramePointerElim(MF) ||
+          MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
+          TRI->hasStackRealignment(MF);
+@@ -543,10 +549,17 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+     // Update the frame offset adjustment.
+     MFI.setOffsetAdjustment(-NumBytes);
+ 
+-    BuildMI(MBB, MBBI, DL, TII.get(M68k::LINK16))
++    // LINK.L needs a 68020.
++    bool IsSmall = isInt<16>(-(int64_t)NumBytes);
++    bool UseLink32 = !IsSmall && STI.atLeastM68020();
++    BuildMI(MBB, MBBI, DL, TII.get(UseLink32 ? M68k::LINK32 : M68k::LINK16))
+         .addReg(M68k::WA6, RegState::Kill)
+-        .addImm(-NumBytes)
++        .addImm(IsSmall || UseLink32 ? -(int64_t)NumBytes : 0)
+         .setMIFlag(MachineInstr::FrameSetup);
++    if (!IsSmall && !UseLink32)
++      BuildStackAdjustment(MBB, MBBI, DL, -(int64_t)NumBytes,
++                           /*InEpilogue=*/false)
++          .setMIFlag(MachineInstr::FrameSetup);
+ 
+     if (NeedsDwarfCFI) {
+       // Mark the place where FP was saved.
+@@ -608,7 +621,8 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+   // If there is an SUB32ri of SP immediately before this instruction, merge
+   // the two. This can be the case when tail call elimination is enabled and
+   // the callee has more arguments then the caller.
+-  NumBytes -= mergeSPUpdates(MBB, MBBI, true);
++  if (!HasFP)
++    NumBytes -= mergeSPUpdates(MBB, MBBI, true);
+ 
+   // Adjust stack pointer: ESP -= numbytes.
+   if (!HasFP)
+@@ -768,6 +782,25 @@ void M68kFrameLowering::emitEpilogue(MachineFunction &MF,
+   }
+ }
+ 
++void M68kFrameLowering::processFunctionBeforeFrameFinalized(
++    MachineFunction &MF, RegScavenger *RS) const {
++  // An address register is necessary for offsets beyond 16 bits. Reserve a slot
++  // to save one, in case that all of them are in use. The final offsets are
++  // unknown here, so leave some space.
++  MachineFrameInfo &MFI = MF.getFrameInfo();
++  uint64_t Size = MFI.estimateStackSize(MF);
++  int64_t Arguments = 0;
++  for (int FI = MFI.getObjectIndexBegin(); FI < 0; ++FI)
++    Arguments = std::max(Arguments,
++                         MFI.getObjectOffset(FI) + MFI.getObjectSize(FI));
++  if (!RS || Size + Arguments < 32000)
++    return;
++  // The address is calculated in two registers.
++  for (int I = 0; I != 2; ++I)
++    RS->addScavengingFrameIndex(
++        MFI.CreateSpillStackObject(SlotSize, Align(SlotSize)));
++}
++
+ void M68kFrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                              BitVector &SavedRegs,
+                                              RegScavenger *RS) const {
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.h b/llvm/lib/Target/M68k/M68kFrameLowering.h
+index ed2bfb605..3d248d57f 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.h
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.h
+@@ -91,6 +91,9 @@ public:
+   /// this function to save additional registers.
+   /// This method also sets up the register scavenger ensuring there is a free
+   /// register or a frameindex available.
++  void processFunctionBeforeFrameFinalized(MachineFunction &MF,
++                                           RegScavenger *RS) const override;
++
+   void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
+                             RegScavenger *RS = nullptr) const override;
+ 
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index f69f0f675..7d5c8ef79 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -54,6 +54,7 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+   // This is based on M68k SetCC (scc) setting the destination byte to all 1s.
+   // See also getSetCCResultType().
+   setBooleanContents(ZeroOrNegativeOneBooleanContent);
++  setBooleanVectorContents(ZeroOrNegativeOneBooleanContent);
+ 
+   auto *RegInfo = Subtarget.getRegisterInfo();
+   setStackPointerRegisterToSaveRestore(RegInfo->getStackRegister());
+@@ -100,8 +101,9 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+   }
+ 
+   for (auto OP : {ISD::SMULO, ISD::UMULO}) {
+-    setOperationAction(OP, MVT::i8,  Custom);
+-    setOperationAction(OP, MVT::i16, Custom);
++    // The product of the next bigger type shows the overflow.
++    setOperationAction(OP, MVT::i8, Expand);
++    setOperationAction(OP, MVT::i16, Expand);
+     // The 68000 has no MULx.L to get the overflow from.
+     setOperationAction(OP, MVT::i32,
+                        Subtarget.atLeastM68020() ? Custom : Expand);
+@@ -151,6 +153,8 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+   setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
+   setOperationAction(ISD::BlockAddress, MVT::i32, Custom);
+ 
++  setOperationAction({ISD::FRAMEADDR, ISD::RETURNADDR}, MVT::i32, Custom);
++
+   setOperationAction(ISD::VASTART, MVT::Other, Custom);
+   setOperationAction(ISD::VAEND, MVT::Other, Expand);
+   setOperationAction(ISD::VAARG, MVT::Other, Expand);
+@@ -221,10 +225,18 @@ M68kTargetLowering::getInlineAsmMemConstraint(StringRef ConstraintCode) const {
+ 
+ EVT M68kTargetLowering::getSetCCResultType(const DataLayout &DL,
+                                            LLVMContext &Context, EVT VT) const {
++  if (VT.isVector())
++    return VT.changeVectorElementTypeToInteger();
+   // M68k SETcc producess either 0x00 or 0xFF
+   return MVT::i8;
+ }
+ 
++void M68kTargetLowering::finalizeLowering(MachineFunction &MF) const {
++  // The frame pointer is reserved here, and hasFP needs this size.
++  MF.getFrameInfo().computeMaxCallFrameSize(MF);
++  TargetLowering::finalizeLowering(MF);
++}
++
+ MVT M68kTargetLowering::getScalarShiftAmountTy(const DataLayout &DL,
+                                                EVT Ty) const {
+   if (Ty.isSimple()) {
+@@ -382,6 +394,36 @@ M68kTargetLowering::getReturnAddressFrameIndex(SelectionDAG &DAG) const {
+   return DAG.getFrameIndex(ReturnAddrIndex, getPointerTy(DAG.getDataLayout()));
+ }
+ 
++SDValue M68kTargetLowering::LowerFRAMEADDR(SDValue Op,
++                                           SelectionDAG &DAG) const {
++  MachineFunction &MF = DAG.getMachineFunction();
++  MF.getFrameInfo().setFrameAddressIsTaken(true);
++  SDLoc DL(Op);
++  EVT VT = Op.getValueType();
++  SDValue Addr =
++      DAG.getCopyFromReg(DAG.getEntryNode(), DL, M68k::A6, VT).getValue(0);
++  // The frame pointer points to the one of the caller.
++  for (uint64_t Depth = Op.getConstantOperandVal(0); Depth; --Depth)
++    Addr = DAG.getLoad(VT, DL, DAG.getEntryNode(), Addr, MachinePointerInfo());
++  return Addr;
++}
++
++SDValue M68kTargetLowering::LowerRETURNADDR(SDValue Op,
++                                            SelectionDAG &DAG) const {
++  DAG.getMachineFunction().getFrameInfo().setReturnAddressIsTaken(true);
++  SDLoc DL(Op);
++  EVT VT = Op.getValueType();
++  SDValue Addr;
++  if (Op.getConstantOperandVal(0)) {
++    // It is above the saved frame pointer.
++    Addr = DAG.getNode(ISD::ADD, DL, VT, LowerFRAMEADDR(Op, DAG),
++                       DAG.getConstant(Subtarget.getSlotSize(), DL, VT));
++  } else {
++    Addr = getReturnAddressFrameIndex(DAG);
++  }
++  return DAG.getLoad(VT, DL, DAG.getEntryNode(), Addr, MachinePointerInfo());
++}
++
+ SDValue M68kTargetLowering::EmitTailCallLoadRetAddr(SelectionDAG &DAG,
+                                                     SDValue &OutRetAddr,
+                                                     SDValue Chain,
+@@ -1444,6 +1486,10 @@ SDValue M68kTargetLowering::LowerOperation(SDValue Op,
+   switch (Op.getOpcode()) {
+   default:
+     llvm_unreachable("Should not custom lower this!");
++  case ISD::FRAMEADDR:
++    return LowerFRAMEADDR(Op, DAG);
++  case ISD::RETURNADDR:
++    return LowerRETURNADDR(Op, DAG);
+   case ISD::SADDO:
+   case ISD::UADDO:
+   case ISD::SSUBO:
+@@ -1635,15 +1681,17 @@ bool M68kTargetLowering::decomposeMulByConstant(LLVMContext &Context, EVT VT,
+   return VT.bitsLE(MVT::i32) || Subtarget.atLeastM68020();
+ }
+ 
+-static bool isOverflowArithmetic(unsigned Opcode) {
+-  switch (Opcode) {
++/// Return true for the operations that lowerOverflowArithmetic can handle.
++static bool isOverflowArithmetic(SDValue Op, const M68kSubtarget &Subtarget) {
++  switch (Op.getOpcode()) {
+   case ISD::UADDO:
+   case ISD::SADDO:
+   case ISD::USUBO:
+   case ISD::SSUBO:
++    return true;
+   case ISD::UMULO:
+   case ISD::SMULO:
+-    return true;
++    return Op.getValueType() == MVT::i32 && Subtarget.atLeastM68020();
+   default:
+     return false;
+   }
+@@ -1658,21 +1706,6 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
+   SDValue RHS = N->getOperand(1);
+   SDLoc DL(Op);
+ 
+-  unsigned TruncOp = 0;
+-  auto PromoteMULO = [&](unsigned ExtOp) {
+-    // We don't have 8-bit multiplications, so promote i8 version of U/SMULO
+-    // to i16.
+-    // Ideally this should be done by legalizer but sadly there is no promotion
+-    // rule for U/SMULO at this moment.
+-    if (VT == MVT::i8) {
+-      LHS = DAG.getNode(ExtOp, DL, MVT::i16, LHS);
+-      RHS = DAG.getNode(ExtOp, DL, MVT::i16, RHS);
+-      VT = MVT::i16;
+-      TruncOp = ISD::TRUNCATE;
+-    }
+-  };
+-
+-  bool NoOverflow = false;
+   unsigned BaseOp = 0;
+   switch (Op.getOpcode()) {
+   default:
+@@ -1694,36 +1727,21 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
+     CC = M68k::COND_CS;
+     break;
+   case ISD::UMULO:
+-    PromoteMULO(ISD::ZERO_EXTEND);
+-    NoOverflow = VT != MVT::i32;
+-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::UMUL;
++    assert(VT == MVT::i32 && "Expected MULU.L");
++    BaseOp = M68kISD::UMUL;
+     CC = M68k::COND_VS;
+     break;
+   case ISD::SMULO:
+-    PromoteMULO(ISD::SIGN_EXTEND);
+-    NoOverflow = VT != MVT::i32;
+-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::SMUL;
++    assert(VT == MVT::i32 && "Expected MULS.L");
++    BaseOp = M68kISD::SMUL;
+     CC = M68k::COND_VS;
+     break;
+   }
+ 
+-  SDVTList VTs;
+-  if (NoOverflow)
+-    VTs = DAG.getVTList(VT);
+-  else
+-    // Also sets CCR.
+-    VTs = DAG.getVTList(VT, MVT::i8);
+-
+-  SDValue Arith = DAG.getNode(BaseOp, DL, VTs, LHS, RHS);
++  // Also sets CCR.
++  SDValue Arith = DAG.getNode(BaseOp, DL, DAG.getVTList(VT, MVT::i8), LHS, RHS);
+   Result = Arith.getValue(0);
+-  if (TruncOp)
+-    // Right now the only place to truncate is from i16 to i8.
+-    Result = DAG.getNode(TruncOp, DL, MVT::i8, Arith);
+-
+-  if (NoOverflow)
+-    CCR = DAG.getConstant(0, DL, N->getValueType(1));
+-  else
+-    CCR = Arith.getValue(1);
++  CCR = Arith.getValue(1);
+ }
+ 
+ SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
+@@ -1736,16 +1754,8 @@ SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
+   unsigned CC;
+   lowerOverflowArithmetic(Op, DAG, Result, CCR, CC);
+ 
+-  SDValue Overflow;
+-  if (isa<ConstantSDNode>(CCR)) {
+-    // It's likely a result of operations that will not overflow
+-    // hence no setcc is needed.
+-    Overflow = CCR;
+-  } else {
+-    // Generate a M68kISD::SETCC.
+-    Overflow = DAG.getNode(M68kISD::SETCC, DL, N->getValueType(1),
+-                           DAG.getConstant(CC, DL, MVT::i8), CCR);
+-  }
++  SDValue Overflow = DAG.getNode(M68kISD::SETCC, DL, N->getValueType(1),
++                                 DAG.getConstant(CC, DL, MVT::i8), CCR);
+ 
+   return DAG.getNode(ISD::MERGE_VALUES, DL, N->getVTList(), Result, Overflow);
+ }
+@@ -2328,6 +2338,30 @@ SDValue M68kTargetLowering::LowerSETCCCARRY(SDValue Op,
+                      DAG.getConstant(CC, DL, MVT::i8), Cmp.getValue(1));
+ }
+ 
++/// ADDX and SUBX read the X flag, which CMP does not set. Return flags where X is
++/// the carry of \p Flags, or an empty value if that is not possible.
++static SDValue getFlagsWithX(SDValue Flags, SelectionDAG &DAG) {
++  switch (Flags.getOpcode()) {
++  case M68kISD::ADD:
++  case M68kISD::SUB:
++  case M68kISD::ADDX:
++  case M68kISD::SUBX:
++    return Flags.getResNo() == 1 ? Flags : SDValue();
++  case M68kISD::CMP: {
++    // CMP has the operands in the order of the instruction.
++    SDValue LHS = Flags.getOperand(1), RHS = Flags.getOperand(0);
++    if (!LHS.getValueType().isScalarInteger())
++      return SDValue();
++    return DAG
++        .getNode(M68kISD::SUB, SDLoc(Flags),
++                 DAG.getVTList(LHS.getValueType(), MVT::i8), LHS, RHS)
++        .getValue(1);
++  }
++  default:
++    return SDValue();
++  }
++}
++
+ /// Return true if opcode is a M68k logical comparison.
+ static bool isM68kLogicalCmp(SDValue Op) {
+   unsigned Opc = Op.getNode()->getOpcode();
+@@ -2405,6 +2439,7 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
+ 
+       Cmp = DAG.getNode(M68kISD::CMP, DL, MVT::i8,
+                         DAG.getConstant(1, DL, CmpOp0.getValueType()), CmpOp0);
++      Cmp = getFlagsWithX(Cmp, DAG);
+ 
+       SDValue Res = // Res = 0 or -1.
+           DAG.getNode(M68kISD::SETCC_CARRY, DL, Op.getValueType(),
+@@ -2440,7 +2475,7 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
+       Cond = Cmp;
+       addTest = false;
+     }
+-  } else if (isOverflowArithmetic(CondOpcode)) {
++  } else if (isOverflowArithmetic(Cond, Subtarget)) {
+     // Result is unused here.
+     SDValue Result;
+     unsigned CCode;
+@@ -2479,10 +2514,11 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
+ 
+     if ((CondCode == M68k::COND_CC || CondCode == M68k::COND_CS) &&
+         (isAllOnesConstant(Op1) || isAllOnesConstant(Op2)) &&
+-        (isNullConstant(Op1) || isNullConstant(Op2))) {
+-      SDValue Res =
+-          DAG.getNode(M68kISD::SETCC_CARRY, DL, Op.getValueType(),
+-                      DAG.getConstant(M68k::COND_CS, DL, MVT::i8), Cond);
++        (isNullConstant(Op1) || isNullConstant(Op2)) &&
++        getFlagsWithX(Cond, DAG)) {
++      SDValue Res = DAG.getNode(M68kISD::SETCC_CARRY, DL, Op.getValueType(),
++                                DAG.getConstant(M68k::COND_CS, DL, MVT::i8),
++                                getFlagsWithX(Cond, DAG));
+       if (isAllOnesConstant(Op1) != (CondCode == M68k::COND_CS))
+         return DAG.getNOT(DL, Res, Res.getValueType());
+       return Res;
+@@ -2608,8 +2644,7 @@ SDValue M68kTargetLowering::LowerBRCOND(SDValue Op, SelectionDAG &DAG) const {
+       }
+     }
+   }
+-  CondOpcode = Cond.getOpcode();
+-  if (isOverflowArithmetic(CondOpcode)) {
++  if (isOverflowArithmetic(Cond, Subtarget)) {
+     SDValue Result;
+     unsigned CCode;
+     lowerOverflowArithmetic(Cond, DAG, Result, Cond, CCode);
+@@ -3434,9 +3469,85 @@ M68kTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
+     return EmitLoweredSelect(MI, BB);
+   case M68k::SALLOCA:
+     return EmitLoweredSegAlloca(MI, BB);
++  case M68k::COPY_LOOP:
++    return EmitCopyLoop(MI, BB);
+   }
+ }
+ 
++/// The later passes change the loop to MOVE (An)+,(Am)+ and DBRA.
++MachineBasicBlock *
++M68kTargetLowering::EmitCopyLoop(MachineInstr &MI,
++                                 MachineBasicBlock *BB) const {
++  const TargetInstrInfo *TII = Subtarget.getInstrInfo();
++  const DebugLoc &DL = MI.getDebugLoc();
++  MachineFunction &MF = *BB->getParent();
++  MachineRegisterInfo &MRI = MF.getRegInfo();
++  int64_t Count = MI.getOperand(2).getImm(), Size = MI.getOperand(3).getImm();
++  // DBRA has a 16-bit counter, and ends after 0.
++  bool IsShort = Count <= 0x10000;
++
++  MachineBasicBlock *Loop = MF.CreateMachineBasicBlock(BB->getBasicBlock());
++  MachineBasicBlock *End = MF.CreateMachineBasicBlock(BB->getBasicBlock());
++  MachineFunction::iterator Next = std::next(BB->getIterator());
++  MF.insert(Next, Loop);
++  MF.insert(Next, End);
++  // This can be between the start and the end of a call sequence.
++  unsigned CallFrameSize = TII->getCallFrameSizeAt(MI);
++  Loop->setCallFrameSize(CallFrameSize);
++  End->setCallFrameSize(CallFrameSize);
++  End->splice(End->begin(), BB, std::next(MI.getIterator()), BB->end());
++  End->transferSuccessorsAndUpdatePHIs(BB);
++  BB->addSuccessor(Loop);
++  Loop->addSuccessor(Loop);
++  Loop->addSuccessor(End);
++
++  const TargetRegisterClass *AR = &M68k::AR32_NOSPRegClass;
++  const TargetRegisterClass *DR =
++      IsShort ? &M68k::DR16RegClass : &M68k::DR32RegClass;
++  Register StartDst = MRI.createVirtualRegister(AR);
++  Register StartSrc = MRI.createVirtualRegister(AR);
++  Register StartCount = MRI.createVirtualRegister(DR);
++  BuildMI(*BB, MI, DL, TII->get(TargetOpcode::COPY), StartDst)
++      .add(MI.getOperand(0));
++  BuildMI(*BB, MI, DL, TII->get(TargetOpcode::COPY), StartSrc)
++      .add(MI.getOperand(1));
++  BuildMI(*BB, MI, DL, TII->get(IsShort ? M68k::MOV16di : M68k::MOV32di),
++          StartCount)
++      .addImm(IsShort ? SignExtend64<16>(Count - 1) : Count);
++
++  Register Dst = MRI.createVirtualRegister(AR);
++  Register Src = MRI.createVirtualRegister(AR);
++  Register Counter = MRI.createVirtualRegister(DR);
++  Register NextDst = MRI.createVirtualRegister(AR);
++  Register NextSrc = MRI.createVirtualRegister(AR);
++  Register NextCounter = MRI.createVirtualRegister(DR);
++  auto Phi = [&](Register Reg, Register Start, Register Step) {
++    BuildMI(Loop, DL, TII->get(TargetOpcode::PHI), Reg)
++        .addReg(Start)
++        .addMBB(BB)
++        .addReg(Step)
++        .addMBB(Loop);
++  };
++  Phi(Dst, StartDst, NextDst);
++  Phi(Src, StartSrc, NextSrc);
++  Phi(Counter, StartCount, NextCounter);
++  BuildMI(Loop, DL,
++          TII->get(Size == 4   ? M68k::MOV32jj
++                   : Size == 2 ? M68k::MOV16jj
++                               : M68k::MOV8jj))
++      .addReg(Dst)
++      .addReg(Src);
++  BuildMI(Loop, DL, TII->get(M68k::ADD32ai), NextSrc).addReg(Src).addImm(Size);
++  BuildMI(Loop, DL, TII->get(M68k::ADD32ai), NextDst).addReg(Dst).addImm(Size);
++  BuildMI(Loop, DL, TII->get(IsShort ? M68k::SUB16di : M68k::SUB32di),
++          NextCounter)
++      .addReg(Counter)
++      .addImm(1);
++  BuildMI(Loop, DL, TII->get(IsShort ? M68k::Bcc8 : M68k::Bne8)).addMBB(Loop);
++  MI.eraseFromParent();
++  return End;
++}
++
+ SDValue M68kTargetLowering::LowerVASTART(SDValue Op, SelectionDAG &DAG) const {
+   MachineFunction &MF = DAG.getMachineFunction();
+   auto PtrVT = getPointerTy(MF.getDataLayout());
+@@ -3704,7 +3815,8 @@ static SDValue combineM68kBrCond(SDNode *N, SelectionDAG &DAG,
+ }
+ 
+ static SDValue combineSUBX(SDNode *N, SelectionDAG &DAG) {
+-  if (SDValue Flags = combineCarryThroughADD(N->getOperand(2))) {
++  SDValue Flags = combineCarryThroughADD(N->getOperand(2));
++  if (Flags && (Flags = getFlagsWithX(Flags, DAG))) {
+     MVT VT = N->getSimpleValueType(0);
+     SDVTList VTs = DAG.getVTList(VT, MVT::i32);
+     return DAG.getNode(M68kISD::SUBX, SDLoc(N), VTs, N->getOperand(0),
+@@ -3717,7 +3829,8 @@ static SDValue combineSUBX(SDNode *N, SelectionDAG &DAG) {
+ // Optimize RES, CCR = M68kISD::ADDX LHS, RHS, CCR
+ static SDValue combineADDX(SDNode *N, SelectionDAG &DAG,
+                            TargetLowering::DAGCombinerInfo &DCI) {
+-  if (SDValue Flags = combineCarryThroughADD(N->getOperand(2))) {
++  SDValue Flags = combineCarryThroughADD(N->getOperand(2));
++  if (Flags && (Flags = getFlagsWithX(Flags, DAG))) {
+     MVT VT = N->getSimpleValueType(0);
+     SDVTList VTs = DAG.getVTList(VT, MVT::i32);
+     return DAG.getNode(M68kISD::ADDX, SDLoc(N), VTs, N->getOperand(0),
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index 8266db66b..93a9a6bb2 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -60,6 +60,8 @@ public:
+   /// EVT is not used in-tree, but is used by out-of-tree target.
+   virtual MVT getScalarShiftAmountTy(const DataLayout &, EVT) const override;
+ 
++  void finalizeLowering(MachineFunction &MF) const override;
++
+   /// Provide custom lowering hooks for some operations.
+   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+ 
+@@ -163,6 +165,8 @@ private:
+                            const SDLoc &DL, SelectionDAG &DAG,
+                            const CCValAssign &VA, ISD::ArgFlagsTy Flags) const;
+ 
++  SDValue LowerFRAMEADDR(SDValue Op, SelectionDAG &DAG) const;
++  SDValue LowerRETURNADDR(SDValue Op, SelectionDAG &DAG) const;
+   SDValue LowerXALUO(SDValue Op, SelectionDAG &DAG) const;
+   SDValue LowerToBTST(SDValue And, ISD::CondCode CC, const SDLoc &DL,
+                       SelectionDAG &DAG) const;
+@@ -232,6 +236,8 @@ private:
+   bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                               SDValue C) const override;
+ 
++  MachineBasicBlock *EmitCopyLoop(MachineInstr &MI,
++                                  MachineBasicBlock *BB) const;
+   MachineBasicBlock *EmitLoweredSelect(MachineInstr &I,
+                                        MachineBasicBlock *MBB) const;
+   MachineBasicBlock *EmitLoweredSegAlloca(MachineInstr &MI,
+diff --git a/llvm/lib/Target/M68k/M68kInstrCompiler.td b/llvm/lib/Target/M68k/M68kInstrCompiler.td
+index b808830b1..2b4c5b8b7 100644
+--- a/llvm/lib/Target/M68k/M68kInstrCompiler.td
++++ b/llvm/lib/Target/M68k/M68kInstrCompiler.td
+@@ -65,6 +65,13 @@ def CMOV8d  : MxCMove<MxType8d>;
+ def CMOV16d : MxCMove<MxType16d>;
+ def CMOV32r : MxCMove<MxType32r>;
+ 
++// A copy of constant size where a call is not possible, e.g. of an argument.
++let usesCustomInserter = 1, Defs = [CCR], mayLoad = 1, mayStore = 1 in
++def COPY_LOOP
++    : MxPseudo<(outs),
++               (ins MxARD32:$dst, MxARD32:$src, i32imm:$count, i32imm:$size),
++               [(MxCopyLoop i32:$dst, i32:$src, timm:$count, timm:$size)]>;
++
+ 
+ //===----------------------------------------------------------------------===//
+ // Calls
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index 0807d4a47..9a29ed424 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -157,6 +157,12 @@ def MxCmov    : SDNode<"M68kISD::CMOV",        MxSDT_Cmov>;
+ // is the block to branch if condition is true, operand 2 is the
+ // condition code, and operand 3 is the flag operand produced by a CMP
+ // or TEST instruction.
++// Copy loop: destination, source, number of elements, bytes per element
++def MxCopyLoop : SDNode<"M68kISD::COPY_LOOP",
++                        SDTypeProfile<0, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
++                                             SDTCisVT<2, i32>, SDTCisVT<3, i32>]>,
++                        [SDNPHasChain, SDNPMayLoad, SDNPMayStore]>;
++
+ def MxBrCond  : SDNode<"M68kISD::BRCOND",      MxSDT_BrCond, [SDNPHasChain]>;
+ 
+ // M68k SetCC. Operand 0 is condition code, and operand 1 is the CCR
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index 5fa9843e5..78e18d9bc 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -204,19 +204,40 @@ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+   if (BasePtr == StackPtr)
+     FIOffset += SPAdj;
+ 
+-  // Only a 16-bit displacement can be encoded. Fail instead of silently
+-  // accessing the wrong address.
+-  if (!isInt<16>(FIOffset + Imm))
+-    report_fatal_error("stack frame of function '" + MF.getName() +
+-                       "' is too large: frame offset does not fit in 16 bits");
++  if (isInt<16>(FIOffset + Imm)) {
++    Disp.ChangeToImmediate(FIOffset + Imm);
++    return false;
++  }
+ 
+-  Disp.ChangeToImmediate(FIOffset + Imm);
++  // Only a 16-bit displacement can be encoded: calculate the address with
++  // instructions that do not change CCR. The register scavenger replaces the
++  // virtual register.
++  const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
++  Register Offset =
++      MF.getRegInfo().createVirtualRegister(&M68k::AR32_NOSPRegClass);
++  Register Addr =
++      MF.getRegInfo().createVirtualRegister(&M68k::AR32_NOSPRegClass);
++  BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII->get(M68k::MOV32ai),
++          Offset)
++      .addImm(FIOffset + Imm);
++  BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII->get(M68k::LEA32f), Addr)
++      .addImm(0)
++      .addReg(BasePtr)
++      .addReg(Offset, RegState::Kill);
++  Base.ChangeToRegister(Addr, /*isDef=*/false, /*isImp=*/false,
++                        /*isKill=*/true);
++  Disp.ChangeToImmediate(0);
+   return false;
+ }
+ 
+ bool M68kRegisterInfo::requiresRegisterScavenging(
+     const MachineFunction &MF) const {
+-  return false;
++  return true;
++}
++
++bool M68kRegisterInfo::requiresFrameIndexScavenging(
++    const MachineFunction &MF) const {
++  return true;
+ }
+ 
+ bool M68kRegisterInfo::trackLivenessAfterRegAlloc(
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.h b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+index 513176834..5e0928ca0 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.h
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+@@ -82,6 +82,7 @@ public:
+   BitVector getReservedRegs(const MachineFunction &MF) const override;
+ 
+   bool requiresRegisterScavenging(const MachineFunction &MF) const override;
++  bool requiresFrameIndexScavenging(const MachineFunction &MF) const override;
+ 
+   bool trackLivenessAfterRegAlloc(const MachineFunction &MF) const override;
+ 
+diff --git a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp
+index a402c7721..38c719ea3 100644
+--- a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "M68kSelectionDAGInfo.h"
++#include "llvm/CodeGen/SelectionDAG.h"
+ 
+ #define GET_SDNODE_DESC
+ #include "M68kGenSDNodeInfo.inc"
+@@ -31,4 +32,39 @@ void M68kSelectionDAGInfo::verifyTargetNode(const SelectionDAG &DAG,
+   SelectionDAGGenTargetInfo::verifyTargetNode(DAG, N);
+ }
+ 
++SDValue M68kSelectionDAGInfo::EmitTargetCodeForMemcpy(
++    SelectionDAG &DAG, const SDLoc &DL, SDValue Chain, SDValue Dst, SDValue Src,
++    SDValue Size, Align DstAlign, Align SrcAlign, bool isVolatile,
++    bool AlwaysInline, MachinePointerInfo DstPtrInfo,
++    MachinePointerInfo SrcPtrInfo) const {
++  // Otherwise the generic code calls memcpy if that is better.
++  auto *ConstantSize = dyn_cast<ConstantSDNode>(Size);
++  if (!AlwaysInline || !ConstantSize)
++    return SDValue();
++  uint64_t Bytes = ConstantSize->getZExtValue();
++  // A word address is good enough for MOVE.L.
++  unsigned Unit = std::min(DstAlign, SrcAlign) >= Align(2) ? 4 : 1;
++  uint64_t Count = Bytes / Unit;
++  if (Count <= 8 || !isInt<32>(Bytes))
++    return SDValue();
++
++  Chain = DAG.getNode(M68kISD::COPY_LOOP, DL, MVT::Other, Chain, Dst, Src,
++                      DAG.getTargetConstant(Count, DL, MVT::i32),
++                      DAG.getTargetConstant(Unit, DL, MVT::i32));
++  uint64_t Done = Count * Unit;
++  if (Done == Bytes)
++    return Chain;
++  auto Rest = [&](SDValue Ptr) {
++    return DAG.getNode(ISD::ADD, DL, MVT::i32, Ptr,
++                       DAG.getConstant(Done, DL, MVT::i32));
++  };
++  return DAG.getMemcpy(Chain, DL, Rest(Dst), Rest(Src),
++                       DAG.getConstant(Bytes - Done, DL, MVT::i32),
++                       commonAlignment(DstAlign, Done),
++                       commonAlignment(SrcAlign, Done), isVolatile,
++                       /*AlwaysInline=*/true, /*CI=*/nullptr, std::nullopt,
++                       DstPtrInfo.getWithOffset(Done),
++                       SrcPtrInfo.getWithOffset(Done));
++}
++
+ M68kSelectionDAGInfo::~M68kSelectionDAGInfo() = default;
+diff --git a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h
+index de4667f83..95dd23764 100644
+--- a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h
++++ b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h
+@@ -24,6 +24,13 @@ public:
+ 
+   void verifyTargetNode(const SelectionDAG &DAG,
+                         const SDNode *N) const override;
++
++  SDValue EmitTargetCodeForMemcpy(SelectionDAG &DAG, const SDLoc &DL,
++                                  SDValue Chain, SDValue Dst, SDValue Src,
++                                  SDValue Size, Align DstAlign, Align SrcAlign,
++                                  bool isVolatile, bool AlwaysInline,
++                                  MachinePointerInfo DstPtrInfo,
++                                  MachinePointerInfo SrcPtrInfo) const override;
+ };
+ 
+ } // namespace llvm
+diff --git a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+index 92a6c1d28..6f3336b62 100644
+--- a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+@@ -4,12 +4,27 @@
+ define zeroext i8 @smul_i8(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-LABEL: smul_i8:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    moveq #0, %d1
+-; CHECK-NEXT:    move.b (11,%sp), %d1
+-; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.b (7,%sp), %d0
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.b (15,%sp), %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    move.b (11,%sp), %d0
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    ext.l %d0
+ ; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:    lsr.w #8, %d1
++; CHECK-NEXT:    move.b %d0, %d2
++; CHECK-NEXT:    asr.b #7, %d2
++; CHECK-NEXT:    cmp.b %d2, %d1
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    beq .LBB0_2
++; CHECK-NEXT:  ; %bb.1:
++; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB0_2: ; %entry
+ ; CHECK-NEXT:    ; kill: def $bd0 killed $bd0 killed $d0
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   %smul = tail call { i8, i1 } @llvm.smul.with.overflow.i8(i8 %a, i8 %b)
+@@ -22,7 +37,27 @@ entry:
+ define zeroext i8 @smul_i8_no_ovf(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-LABEL: smul_i8_no_ovf:
+ ; CHECK:       ; %bb.0: ; %entry
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.b (15,%sp), %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    move.b (11,%sp), %d0
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:    lsr.w #8, %d1
++; CHECK-NEXT:    move.b %d0, %d2
++; CHECK-NEXT:    asr.b #7, %d2
++; CHECK-NEXT:    cmp.b %d2, %d1
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    bne .LBB1_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
+ ; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB1_2: ; %entry
++; CHECK-NEXT:    ; kill: def $bd0 killed $bd0 killed $d0
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   %smul = tail call { i8, i1 } @llvm.smul.with.overflow.i8(i8 %a, i8 %b)
+@@ -37,10 +72,24 @@ declare { i8, i1 } @llvm.smul.with.overflow.i8(i8, i8) nounwind readnone
+ define zeroext i16 @smul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
+ ; CHECK-LABEL: smul_i16:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    move.w (6,%sp), %d0
+-; CHECK-NEXT:    move.w (10,%sp), %d1
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    move.w (14,%sp), %d1
+ ; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    moveq #15, %d1
++; CHECK-NEXT:    move.w %d0, %d2
++; CHECK-NEXT:    asr.w %d1, %d2
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    cmp.w %d2, %d1
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    beq .LBB2_2
++; CHECK-NEXT:  ; %bb.1:
++; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB2_2: ; %entry
+ ; CHECK-NEXT:    ; kill: def $wd0 killed $wd0 killed $d0
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   %smul = tail call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %a, i16 %b)
+@@ -64,19 +113,20 @@ define fastcc i1 @test1(i32 %v1, i32 %v2) nounwind {
+ ; CHECK-NEXT:    move.l %d3, -(%sp)
+ ; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    lea (-20,%sp), %sp
+-; CHECK-NEXT:    move.l %d1, %d2
+-; CHECK-NEXT:    move.l %d0, %d3
+-; CHECK-NEXT:    moveq #31, %d0
+-; CHECK-NEXT:    asr.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, (12,%sp)
++; CHECK-NEXT:    moveq #31, %d2
++; CHECK-NEXT:    asr.l %d2, %d1
+ ; CHECK-NEXT:    move.l %d1, (8,%sp)
+-; CHECK-NEXT:    move.l %d3, %d1
+-; CHECK-NEXT:    asr.l %d0, %d1
+-; CHECK-NEXT:    move.l %d1, (%sp)
+-; CHECK-NEXT:    move.l %d2, (12,%sp)
+-; CHECK-NEXT:    move.l %d3, (4,%sp)
++; CHECK-NEXT:    move.l %d0, (4,%sp)
++; CHECK-NEXT:    asr.l %d2, %d0
++; CHECK-NEXT:    move.l %d0, (%sp)
+ ; CHECK-NEXT:    jsr __muldi3
+-; CHECK-NEXT:    muls.l %d2, %d3
+-; CHECK-NEXT:    bvc .LBB3_1
++; CHECK-NEXT:    move.l %d1, %d3
++; CHECK-NEXT:    asr.l %d2, %d3
++; CHECK-NEXT:    cmp.l %d3, %d0
++; CHECK-NEXT:    sne %d0
++; CHECK-NEXT:    tst.b %d0
++; CHECK-NEXT:    beq .LBB3_1
+ ; CHECK-NEXT:  ; %bb.2: ; %overflow
+ ; CHECK-NEXT:    lea (no,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, (%sp)
+diff --git a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+index e3d7c21e7..b9d8b1b91 100644
+--- a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+@@ -9,6 +9,15 @@ define zeroext i8 @umul_i8(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (7,%sp), %d0
+ ; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:    lsr.w #8, %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    beq .LBB0_2
++; CHECK-NEXT:  ; %bb.1:
++; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB0_2: ; %entry
+ ; CHECK-NEXT:    ; kill: def $bd0 killed $bd0 killed $d0
+ ; CHECK-NEXT:    rts
+ entry:
+@@ -22,7 +31,21 @@ entry:
+ define zeroext i8 @umul_i8_no_ovf(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-LABEL: umul_i8_no_ovf:
+ ; CHECK:       ; %bb.0: ; %entry
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.b (11,%sp), %d1
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.b (7,%sp), %d0
++; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:    lsr.w #8, %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    bne .LBB1_2
++; CHECK-NEXT:  ; %bb.1: ; %entry
+ ; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB1_2: ; %entry
++; CHECK-NEXT:    ; kill: def $bd0 killed $bd0 killed $d0
+ ; CHECK-NEXT:    rts
+ entry:
+   %umul = tail call { i8, i1 } @llvm.umul.with.overflow.i8(i8 %a, i8 %b)
+@@ -37,10 +60,23 @@ declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8) nounwind readnone
+ define zeroext i16 @umul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
+ ; CHECK-LABEL: umul_i16:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    move.w (6,%sp), %d0
+-; CHECK-NEXT:    move.w (10,%sp), %d1
+-; CHECK-NEXT:    muls %d1, %d0
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    move.w (14,%sp), %d2
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    muls %d2, %d0
++; CHECK-NEXT:    mulu %d2, %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    tst.w %d1
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    tst.b %d1
++; CHECK-NEXT:    beq .LBB2_2
++; CHECK-NEXT:  ; %bb.1:
++; CHECK-NEXT:    moveq #42, %d0
++; CHECK-NEXT:  .LBB2_2: ; %entry
+ ; CHECK-NEXT:    ; kill: def $wd0 killed $wd0 killed $d0
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   %umul = tail call { i16, i1 } @llvm.umul.with.overflow.i16(i16 %a, i16 %b)
+diff --git a/llvm/test/CodeGen/M68k/CollapseMOVEM.mir b/llvm/test/CodeGen/M68k/CollapseMOVEM.mir
+index b0d7c5e46..80cfd24b1 100644
+--- a/llvm/test/CodeGen/M68k/CollapseMOVEM.mir
++++ b/llvm/test/CodeGen/M68k/CollapseMOVEM.mir
+@@ -174,3 +174,28 @@ body: |
+     MOVM32pm -4, $sp, 4
+ 
+ ...
++#
++# MOVEM accesses the registers in the order of the mask. %a0 is between the other
++# two, so it cannot be added below them.
++#
++# CHECK-LABEL: CollapseMOVEM_MR_Between
++# CHECK:       movem.l %d4/%a1, (8,%sp)
++# CHECK:       movem.l %a0, (4,%sp)
++name: CollapseMOVEM_MR_Between
++body: |
++  bb.0:
++    MOVM32pm 8,  $sp, 16
++    MOVM32pm 12, $sp, 512
++    MOVM32pm 4,  $sp, 256
++
++...
++#
++# CHECK-LABEL: CollapseMOVEM_MR_Pairs
++# CHECK:       movem.l %d2-%d5, (8,%sp)
++name: CollapseMOVEM_MR_Pairs
++body: |
++  bb.0:
++    MOVM32pm 8,  $sp, 12
++    MOVM32pm 16, $sp, 48
++
++...
+diff --git a/llvm/test/CodeGen/M68k/byval-copy.ll b/llvm/test/CodeGen/M68k/byval-copy.ll
+new file mode 100644
+index 000000000..e732cf15a
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/byval-copy.ll
+@@ -0,0 +1,31 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; A big argument is copied with a loop, not with a pair of moves for every word.
++
++declare void @callee(i32, ptr byval([1002 x i8]) align 4, i32)
++
++define void @caller(ptr %p) nounwind {
++; CHECK-LABEL: caller:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.l %a2, -(%sp)
++; CHECK-NEXT:    lea (-1016,%sp), %sp
++; CHECK-NEXT:    move.l %sp, %a0
++; CHECK-NEXT:    addq.l #4, %a0
++; CHECK-NEXT:    move.l (1024,%sp), %a1
++; CHECK-NEXT:    move.w #249, %d0
++; CHECK-NEXT:    move.l %a1, %a2
++; CHECK-NEXT:  .LBB0_1: ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.l (%a2)+, (%a0)+
++; CHECK-NEXT:    dbra %d0, .LBB0_1
++; CHECK-NEXT:  ; %bb.2:
++; CHECK-NEXT:    move.w (1000,%a1), (1004,%sp)
++; CHECK-NEXT:    move.l #3, (1008,%sp)
++; CHECK-NEXT:    move.l #1, (%sp)
++; CHECK-NEXT:    jsr callee
++; CHECK-NEXT:    lea (1016,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
++; CHECK-NEXT:    rts
++  call void @callee(i32 1, ptr byval([1002 x i8]) align 4 %p, i32 3)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/carry-x-flag.ll b/llvm/test/CodeGen/M68k/carry-x-flag.ll
+new file mode 100644
+index 000000000..273d603be
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/carry-x-flag.ll
+@@ -0,0 +1,53 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; SUBX and ADDX read X, which SUB sets but CMP does not.
++
++define i32 @mask(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: mask:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    cmp.l (8,%sp), %d0
++; CHECK-NEXT:    scs %d0
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    rts
++  %c = icmp ult i32 %a, %b
++  %r = select i1 %c, i32 -1, i32 0
++  ret i32 %r
++}
++
++define i32 @zero_or(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: zero_or:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    subq.l #1, %d0
++; CHECK-NEXT:    subx.l %d0, %d0
++; CHECK-NEXT:    or.l (8,%sp), %d0
++; CHECK-NEXT:    rts
++  %c = icmp eq i32 %a, 0
++  %r = select i1 %c, i32 -1, i32 %b
++  ret i32 %r
++}
++
++define i64 @carry(i64 %x, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: carry:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.l (16,%sp), %d0
++; CHECK-NEXT:    cmp.l (20,%sp), %d0
++; CHECK-NEXT:    scs %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    moveq #1, %d0
++; CHECK-NEXT:    and.l %d0, %d1
++; CHECK-NEXT:    move.l (8,%sp), %d2
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    add.l (12,%sp), %d1
++; CHECK-NEXT:    addx.l %d2, %d0
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++  %c = icmp ult i32 %a, %b
++  %e = zext i1 %c to i64
++  %r = add i64 %x, %e
++  ret i64 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/frame-return-address.ll b/llvm/test/CodeGen/M68k/frame-return-address.ll
+new file mode 100644
+index 000000000..3e638857c
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/frame-return-address.ll
+@@ -0,0 +1,49 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++declare ptr @llvm.frameaddress.p0(i32)
++declare ptr @llvm.returnaddress(i32)
++
++define ptr @fa0() nounwind {
++; CHECK-LABEL: fa0:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    link.w %a6, #0
++; CHECK-NEXT:    move.l %a6, %a0
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %r = call ptr @llvm.frameaddress.p0(i32 0)
++  ret ptr %r
++}
++
++define ptr @fa2() nounwind {
++; CHECK-LABEL: fa2:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    link.w %a6, #0
++; CHECK-NEXT:    move.l (%a6), %a0
++; CHECK-NEXT:    move.l (%a0), %a0
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %r = call ptr @llvm.frameaddress.p0(i32 2)
++  ret ptr %r
++}
++
++define ptr @ra0() nounwind {
++; CHECK-LABEL: ra0:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.l (0,%sp), %a0
++; CHECK-NEXT:    rts
++  %r = call ptr @llvm.returnaddress(i32 0)
++  ret ptr %r
++}
++
++define ptr @ra1() nounwind {
++; CHECK-LABEL: ra1:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    link.w %a6, #0
++; CHECK-NEXT:    move.l (%a6), %a0
++; CHECK-NEXT:    move.l (4,%a0), %a0
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %r = call ptr @llvm.returnaddress(i32 1)
++  ret ptr %r
++}
+diff --git a/llvm/test/CodeGen/M68k/large-frame.ll b/llvm/test/CodeGen/M68k/large-frame.ll
+new file mode 100644
+index 000000000..a3bd0be61
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/large-frame.ll
+@@ -0,0 +1,97 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M00
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M20
++
++; Offsets beyond 16 bits are calculated in an address register. LINK.L needs a
++; 68020.
++
++declare void @use(ptr)
++
++define i32 @no_fp(i32 %x) nounwind {
++; CHECK-LABEL: no_fp:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    suba.l #40012, %sp
++; CHECK-NEXT:    lea (12,%sp), %a0
++; CHECK-NEXT:    move.l %a0, (%sp)
++; CHECK-NEXT:    jsr use
++; CHECK-NEXT:    move.l #40016, %a0
++; CHECK-NEXT:    lea (0,%sp,%a0), %a0
++; CHECK-NEXT:    move.l (0,%a0), %d0
++; CHECK-NEXT:    adda.l #40012, %sp
++; CHECK-NEXT:    rts
++  %small = alloca i32
++  %big = alloca [40000 x i8], align 2
++  store volatile i32 %x, ptr %small
++  call void @use(ptr %big)
++  %r = load volatile i32, ptr %small
++  ret i32 %r
++}
++
++define i32 @fp(i32 %x) nounwind "frame-pointer"="all" {
++; M00-LABEL: fp:
++; M00:       ; %bb.0:
++; M00-NEXT:    link.w %a6, #0
++; M00-NEXT:    suba.l #40016, %sp
++; M00-NEXT:    move.l #-40008, %a0
++; M00-NEXT:    lea (0,%a6,%a0), %a0
++; M00-NEXT:    lea (0,%a0), %a0
++; M00-NEXT:    move.l %a0, (%sp)
++; M00-NEXT:    jsr use
++; M00-NEXT:    move.l (8,%a6), %d0
++; M00-NEXT:    unlk %a6
++; M00-NEXT:    rts
++;
++; M20-LABEL: fp:
++; M20:       ; %bb.0:
++; M20-NEXT:    link.l %a6, #-40016
++; M20-NEXT:    move.l #-40008, %a0
++; M20-NEXT:    lea (0,%a6,%a0), %a0
++; M20-NEXT:    lea (0,%a0), %a0
++; M20-NEXT:    move.l %a0, (%sp)
++; M20-NEXT:    jsr use
++; M20-NEXT:    move.l (8,%a6), %d0
++; M20-NEXT:    unlk %a6
++; M20-NEXT:    rts
++  %big = alloca [40000 x i8], align 2
++  %small = alloca i32
++  store volatile i32 %x, ptr %small
++  call void @use(ptr %big)
++  %r = load volatile i32, ptr %small
++  ret i32 %r
++}
++
++declare void @big_argument(ptr byval([40000 x i8]) align 2)
++
++; The slots behind the argument are too far away from %sp.
++define void @fp_for_argument(ptr %p) nounwind {
++; M00-LABEL: fp_for_argument:
++; M00:       ; %bb.0:
++; M00-NEXT:    link.w %a6, #0
++; M00-NEXT:    suba.l #40008, %sp
++; M00-NEXT:    move.l (8,%a6), %a0
++; M00-NEXT:    move.l %sp, %a1
++; M00-NEXT:    move.w #9999, %d0
++; M00-NEXT:  .LBB2_1: ; =>This Inner Loop Header: Depth=1
++; M00-NEXT:    move.l (%a0)+, (%a1)+
++; M00-NEXT:    dbra %d0, .LBB2_1
++; M00-NEXT:  ; %bb.2:
++; M00-NEXT:    jsr big_argument
++; M00-NEXT:    unlk %a6
++; M00-NEXT:    rts
++;
++; M20-LABEL: fp_for_argument:
++; M20:       ; %bb.0:
++; M20-NEXT:    link.l %a6, #-40008
++; M20-NEXT:    move.l (8,%a6), %a0
++; M20-NEXT:    move.l %sp, %a1
++; M20-NEXT:    move.w #9999, %d0
++; M20-NEXT:  .LBB2_1: ; =>This Inner Loop Header: Depth=1
++; M20-NEXT:    move.l (%a0)+, (%a1)+
++; M20-NEXT:    dbra %d0, .LBB2_1
++; M20-NEXT:  ; %bb.2:
++; M20-NEXT:    jsr big_argument
++; M20-NEXT:    unlk %a6
++; M20-NEXT:    rts
++  call void @big_argument(ptr byval([40000 x i8]) align 2 %p)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/vector-compare.ll b/llvm/test/CodeGen/M68k/vector-compare.ll
+new file mode 100644
+index 000000000..f1a015d1c
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/vector-compare.ll
+@@ -0,0 +1,21 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++define <2 x i32> @lt(<2 x i32> %a, <2 x i32> %b) nounwind {
++; CHECK-LABEL: lt:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    cmp.l (12,%sp), %d0
++; CHECK-NEXT:    slt %d0
++; CHECK-NEXT:    ext.w %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    move.l (8,%sp), %d1
++; CHECK-NEXT:    cmp.l (16,%sp), %d1
++; CHECK-NEXT:    slt %d1
++; CHECK-NEXT:    ext.w %d1
++; CHECK-NEXT:    ext.l %d1
++; CHECK-NEXT:    rts
++  %c = icmp slt <2 x i32> %a, %b
++  %r = sext <2 x i1> %c to <2 x i32>
++  ret <2 x i32> %r
++}
+-- 
+2.53.0
+
