@@ -14,8 +14,8 @@ rt="${RT-$here/../install/lib/m68k/libclang_softfp.a}"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 
-for src in smoke.c cxx.cpp fp.c; do
-  "$gcc" -O1 -static -fno-exceptions -fno-rtti "$here/$src" -o "$out/$src.ref" 2>"$out/$src.referr" \
+for src in smoke.c cxx.cpp fp.c libm.c; do
+  "$gcc" -O1 -static -fno-exceptions -fno-rtti "$here/$src" -lm -o "$out/$src.ref" 2>"$out/$src.referr" \
     && timeout 20 "$qemu" "$out/$src.ref" >"$out/$src.want" \
     || { echo "REFERENCE FAILED $src"; cat "$out/$src.referr"; exit 2; }
 done
@@ -25,7 +25,7 @@ one() { # src opt cpu
   [[ $1 == *.cpp ]] && { cc="$bin/clang++"; extra=(-fno-exceptions -fno-rtti); }
   if ! timeout 60 "$cc" --target=m68k-linux-gnu -mcpu="$3" "$2" "${extra[@]}" $flags -c "$here/$1" -o "$out/$id.o" 2>"$out/$id.err"; then
     echo "FAIL compile $id: $(grep -m1 -E 'error|Assertion|LLVM ERROR|UNREACHABLE' "$out/$id.err")"; return; fi
-  if ! m68k-linux-gnu-g++ -static "$out/$id.o" $rt -o "$out/$id" 2>"$out/$id.err"; then
+  if ! m68k-linux-gnu-g++ -static "$out/$id.o" $rt -lm -o "$out/$id" 2>"$out/$id.err"; then
     echo "FAIL link $id: $(head -1 "$out/$id.err")"; return; fi
   timeout 20 "$qemu" "$out/$id" >"$out/$id.got"; local rc=$?
   if [[ $rc != 0 ]] || ! cmp -s "$out/$id.got" "$out/$1.want"; then
@@ -33,7 +33,7 @@ one() { # src opt cpu
   echo "PASS $id"
 }
 
-for src in smoke.c cxx.cpp fp.c; do for opt in -O0 -O1 -O2 -Os; do for cpu in 68020 68040; do
+for src in smoke.c cxx.cpp fp.c libm.c; do for opt in -O0 -O1 -O2 -Os; do for cpu in 68020 68040; do
   one "$src" "$opt" "$cpu" &
 done; done; wait; done | sort | tee "$out/results"
 ! grep -q ^FAIL "$out/results"

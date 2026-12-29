@@ -3,8 +3,13 @@
 Scripts and patches to build clang 23.1.8 with LLVM's experimental M68k backend,
 including fixes for several bugs that made the stock release generate wrong code.
 
-**Status: experimental.** Ordinary integer C and simple C++ work on 68020/68040
-Linux in our tests. Read [Known problems](#known-problems) before relying on it.
+**Status: experimental.** C and simple C++ work in our tests on 68000 (Atari ST,
+Amiga) and on 68020/68040 Linux. Two complete Atari ST games run when built with
+it. Read [Known problems](#known-problems) before relying on it.
+
+**If you built a version with only patches 0001 to 0007, rebuild.** It contains
+bugs that silently generate wrong code, fixed in 0008 and 0009. `./build.sh` adds
+the new patches to an existing checkout. Recompile everything: the ABI changed too.
 
 ## Build
 
@@ -19,15 +24,45 @@ build took about an hour with 10 jobs on a 12-thread machine.
 
 ## Use
 
+### 68000: Atari ST, Amiga
+
+    install/bin/clang --target=m68k-linux-gnu -mcpu=68000 -O2 -ffreestanding \
+      -fno-pic -Xclang -mcmodel=large -c game.c
+    m68k-linux-gnu-ld -T your.ld startup.o game.o install/lib/m68k/libclang_rt68000.a
+
+Startup code, linker script and conversion to a TOS or Amiga program are up to
+you. `libclang_rt68000.a` has 32 and 64-bit multiplication and division, software
+floating point, and `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`.
+
+### 68020 and later: Linux
+
     install/bin/clang -mcpu=68020 -O2 -fno-pic -Xclang -mcmodel=large -c hello.c
-    m68k-linux-gnu-gcc -static hello.o install/lib/m68k/libclang_softfp.a -o hello
+    m68k-linux-gnu-gcc -static hello.o install/lib/m68k/libclang_softfp.a -lm -o hello
     qemu-m68k ./hello
 
-- `-fno-pic -Xclang -mcmodel=large`: the default code model reaches data with
-  16-bit offsets, which overflow in anything as big as a static glibc program.
-- `libclang_softfp.a`: clang expects floating-point helpers to return results in
-  `%d0/%d1`, while the Linux libgcc returns some of them in `%fp0`. Link this
-  archive if the program uses `float` or `double`.
+The default code model reaches data with 16-bit offsets, which overflow in large
+programs. `-fno-pic -Xclang -mcmodel=large` avoids that. The compiler uses the
+FPU only to return `float` and `double`; `libclang_softfp.a` has the arithmetic.
+
+## Compared with gcc
+
+Two Atari ST games in C and assembly, built by gcc 16.2 and by this clang with the
+same assembler files at -O2, on a cycle-counting 68000 emulator (`bench/`). Both
+builds have the same game state after 1500 frames, and both clang builds also run
+in Hatari (1 MB ST, TOS 1.04).
+
+| | gcc | clang | |
+|---|---|---|---|
+| Galaga, cycles per frame in play | 118188 | 118714 | +0.4% |
+| Phoenix, cycles per frame in play | 56287 | 57281 | +1.8% |
+| Galaga, code and constants (bytes) | 109312 | 110088 | +0.7% |
+| Phoenix, code and constants (bytes) | 73668 | 78868 | +7.1% |
+| Galaga, C code only (bytes) | 67340 | 67142 | -0.3% |
+| Phoenix, C code only (bytes) | 27322 | 32558 | +19.2% |
+
+Cycles include the assembly code, which is the same in both builds. They leave out
+the first 150 frames, where start-up code is still slower with clang (3% to 5%
+over the whole run). The games are not part of this repository.
 
 ## Fixes
 
@@ -40,40 +75,52 @@ build took about an hour with 10 jobs on a 12-thread machine.
 | 0005 | `btst` could test the wrong bit |
 | 0006 | `va_arg` of a struct read a pointer instead of the struct |
 | 0007 | Stack offsets beyond 16 bits were silently truncated; now an error |
+| 0008 | Loads that extend read too much memory; wrong zero extension in address registers; `va_arg` of `double`; `float` and `double` results of library functions; instructions that a 68000 does not have; `move` from `%sr`, which is privileged on later CPUs |
+| 0009 | Calls and structure layout did not match gcc, and returning a struct could overwrite the caller's variables; size and speed of the code |
 
-0002 to 0006 come with regression tests. None of 0002 to 0007 has been submitted
-upstream.
+They come with regression tests, except 0001 and 0007. None of 0002 to 0009 has
+been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k tests: 178 of 178 pass. The expected output of three of them was
-  regenerated for these fixes.
+- LLVM's M68k code generation, assembler and disassembler tests: 181 of 181 pass. The expected
+  output of about 70 of them was regenerated, because the code is different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2 and -Os for 68020
-  and 68040: 24 of 24 pass.
-- GCC's `gcc.c-torture/execute` (1702 programs, 68020, `tests/torture.sh`):
+  and 68040: 32 of 32 pass.
+- `tests/m68000/abi.sh`, calls between files from gcc and clang: 8 of 8 pass.
+- GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
+  `tests/m68000/torture.sh` on an emulated 68000:
 
-| | -O0 | -O2 |
-|---|---|---|
-| Pass | 1579 | 1560 |
-| Rejected by clang, mostly GCC-only extensions | 58 | 62 |
-| Skipped, also fails with gcc here | 23 | 34 |
-| Compiler error or crash | 16 | 12 |
-| Runs but gives a wrong result | 25 | 34 |
-| Does not link | 1 | 0 |
+| | 68000 -O0 | 68000 -O2 | 68020 -O0 | 68020 -O2 |
+|---|---|---|---|---|
+| Pass | 1527 | 1530 | 1592 | 1579 |
+| Rejected by clang, mostly GCC-only extensions | 53 | 58 | 58 | 62 |
+| Skipped, also fails with gcc here | 88 | 89 | 23 | 34 |
+| Compiler error or crash | 14 | 11 | 16 | 11 |
+| Runs but gives a wrong result | 16 | 13 | 12 | 16 |
+| Does not link | 4 | 1 | 1 | 0 |
 
 Not every wrong result is a compiler bug: some programs need flags such as
-`-fwrapv` that the script does not pass, or rely on GCC-specific behaviour. The
-rest have not all been investigated.
+`-fwrapv` that the scripts do not pass, or rely on GCC-specific behaviour. The
+rest have not all been investigated. Four of the 68000 -O2 rejections are only
+compilations that took longer than the 20-second limit.
+
+The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
+[Musashi](https://github.com/kstenerud/Musashi), and a gcc that supports `-m68000`:
+see the comments at the top of the scripts.
 
 ## Known problems
 
-- **Library functions returning `float` or `double` give wrong results**
-  (`sqrt`, `floor`, `pow`, ...). glibc returns them in `%fp0`; clang reads
-  `%d0/%d1`. There is no warning. The compiler does not use the FPU.
+- `long double` is the same as `double`. In gcc it has 12 bytes, so do not use it
+  in calls between the two.
+- A struct with a bit-field that is exactly as wide as a machine type and already
+  aligned can have alignment 1 instead of gcc's 2. Its size and contents match.
 - Functions with more than about 32 KB of local variables do not compile.
-- `__builtin_return_address` and some vector code crash the compiler.
-- 68000 and 68010 code generation is covered only by LLVM's own tests here;
-  nothing was run on those CPUs or on real hardware.
+- `__builtin_return_address`, `__builtin_frame_address` of a caller and some vector
+  code crash the compiler. `__builtin_setjmp` is not supported.
+- Inline assembly does not know `addq`, `subq`, `tst`, `clr` and `swap`; use
+  `add`, `sub`, `cmpi` and `move`, or a separate file for the GNU assembler.
+- Nothing was run on real hardware.
 
 ## Licence
 

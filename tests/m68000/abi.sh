@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Link abi.c from every combination of clang and gcc and run it on the 68000 emulator.
+# RUN68000, REFGCC, RT68000, BIN: see torture.sh
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"; bin="${BIN:-$here/../../install/bin}"; ref="${REFGCC:-m68k-linux-gnu-gcc}"
+rt="${RT68000:-$here/../../install/lib/m68k/libclang_rt68000.a}"; t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT; bad=0
+cc() { case $1 in
+  clang) "$bin/clang" --target=m68k-linux-gnu -mcpu=68000 -fno-pic -Xclang -mcmodel=large "${@:2}";;
+  gcc) "$ref" -m68000 "${@:2}";; esac; }
+m68k-linux-gnu-as -m68000 "$here/start.S" -o "$t/start.o"
+cc clang -O1 -ffreestanding -w -c "$here/lib.c" -o "$t/lib.o"
+for a in clang gcc; do for b in clang gcc; do for o in -O0 -O2; do
+  cc $a $o -DPART=1 -c "$here/abi.c" -o "$t/1.o" && cc $b $o -DPART=2 -c "$here/abi.c" -o "$t/2.o" &&
+  m68k-linux-gnu-ld -T "$here/link.ld" --no-warn-rwx-segments --gc-sections "$t/start.o" "$t/2.o" "$t/1.o" "$t/lib.o" "$rt" \
+    "$(cc gcc -print-libgcc-file-name)" -o "$t/x" && m68k-linux-gnu-objcopy -O binary "$t/x" "$t/bin" &&
+  "${RUN68000:?}" "$t/bin" 20000000; rc=$?
+  [[ $rc == 0 ]] && r=ok || { r="FAILED (check $rc)"; bad=1; }
+  echo "callee $a, caller $b, $o: $r"
+done; done; done
+exit $bad

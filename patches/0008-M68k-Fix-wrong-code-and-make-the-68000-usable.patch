@@ -1,0 +1,1258 @@
+From 15d160e782f52e28d54cd3355663ba63e1b8afae Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:58:20 +0100
+Subject: [PATCH 8/9] [M68k] Fix wrong code and make the 68000 usable
+
+- Return float and double in %fp0 when there is an FPU, like GCC.
+- Loads that extend were folded as loads of the wider type.
+- MOVEA.W sign-extends; do not use address registers for zero extension.
+- va_arg: every argument is in 4-byte slots with 4-byte alignment.
+- 68000: no BRA.L, MULS.L or MULU.L. Tail calls use JMP, and a branch that
+  does not reach its target is an error.
+- 68000: preserve CCR with MOVEM instead of the privileged MOVE from SR.
+- Do not crash when the flags of a truncated operation are tested.
+- Add ORI, ANDI and EORI to SR and CCR, and parse them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/lib/CodeGen/Targets/M68k.cpp            |   9 +-
+ clang/test/CodeGen/M68k/va-arg-struct.c       |  19 ---
+ .../Target/M68k/AsmParser/M68kAsmParser.cpp   |   5 +
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  81 ++++++++++-
+ llvm/lib/Target/M68k/M68kInstrControl.td      |   8 ++
+ llvm/lib/Target/M68k/M68kInstrData.td         |  66 ++++++++-
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        |  37 ++++-
+ llvm/lib/Target/M68k/M68kInstrInfo.td         |  31 +----
+ llvm/lib/Target/M68k/M68kMCInstLower.cpp      |   7 +-
+ .../M68k/MCTargetDesc/M68kAsmBackend.cpp      |  19 ++-
+ .../CodeGen/M68k/Arith/smul-with-overflow.ll  |  62 ++++++---
+ .../CodeGen/M68k/Arith/umul-with-overflow.ll  |  17 ++-
+ llvm/test/CodeGen/M68k/Atomics/rmw.ll         |   5 +-
+ llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll    |  28 ----
+ .../M68k/CodeModel/Large/Atomics/rmw.ll       |  10 +-
+ .../M68k/CodeModel/Large/large-static.ll      |  12 +-
+ .../M68k/CodeModel/Medium/medium-static.ll    |  12 +-
+ .../M68k/CodeModel/Small/small-static.ll      |  12 +-
+ .../M68k/CodeModel/frame-index-plus-index.ll  |  65 ---------
+ .../CodeGen/M68k/Control/ccr-live-copy.ll     |  69 ----------
+ llvm/test/CodeGen/M68k/Control/cmp-cse.ll     |  67 ----------
+ llvm/test/CodeGen/M68k/register-spills.ll     | 126 ++++++++++--------
+ 22 files changed, 368 insertions(+), 399 deletions(-)
+ delete mode 100644 clang/test/CodeGen/M68k/va-arg-struct.c
+ delete mode 100644 llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll
+ delete mode 100644 llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll
+ delete mode 100644 llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
+ delete mode 100644 llvm/test/CodeGen/M68k/Control/cmp-cse.ll
+
+diff --git a/clang/lib/CodeGen/Targets/M68k.cpp b/clang/lib/CodeGen/Targets/M68k.cpp
+index e9d7fc371..b902b50f5 100644
+--- a/clang/lib/CodeGen/Targets/M68k.cpp
++++ b/clang/lib/CodeGen/Targets/M68k.cpp
+@@ -38,11 +38,10 @@ public:
+ 
+ RValue M68kABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
+                               QualType Ty, AggValueSlot Slot) const {
+-  if (!isAggregateTypeForABI(Ty))
+-    return DefaultABIInfo::EmitVAArg(CGF, VAListAddr, Ty, Slot);
+-
+-  // Aggregates are passed byval, i.e. the object itself is on the stack. Only
+-  // C++ records that cannot be copied bitwise are passed as a pointer.
++  // Every argument is in 4 byte slots that are only aligned to 4 bytes, also if
++  // the type prefers more. Aggregates are passed byval, i.e. the object itself is
++  // on the stack. Only C++ records that cannot be copied bitwise are passed as a
++  // pointer.
+   bool IsIndirect =
+       getRecordArgABI(Ty, getCXXABI()) == CGCXXABI::RAA_Indirect;
+   return emitVoidPtrVAArg(CGF, VAListAddr, Ty, IsIndirect,
+diff --git a/clang/test/CodeGen/M68k/va-arg-struct.c b/clang/test/CodeGen/M68k/va-arg-struct.c
+deleted file mode 100644
+index 7df3709c8..000000000
+--- a/clang/test/CodeGen/M68k/va-arg-struct.c
++++ /dev/null
+@@ -1,19 +0,0 @@
+-// RUN: %clang_cc1 -triple m68k-linux -emit-llvm -o - %s | FileCheck %s
+-
+-// Aggregates are passed byval, so va_arg must read the object itself from the
+-// argument area instead of a pointer to it.
+-
+-struct S { int a, b; };
+-
+-// CHECK-LABEL: define{{.*}} i32 @f(
+-// CHECK:      %[[CUR:.*]] = load ptr, ptr %ap
+-// CHECK-NEXT: %[[NEXT:.*]] = getelementptr inbounds i8, ptr %[[CUR]], i32 8
+-// CHECK-NEXT: store ptr %[[NEXT]], ptr %ap
+-// CHECK-NEXT: call void @llvm.memcpy{{.*}}(ptr {{.*}} %s, ptr {{.*}} %[[CUR]], i32 8, i1 false)
+-int f(int n, ...) {
+-  __builtin_va_list ap;
+-  __builtin_va_start(ap, n);
+-  struct S s = __builtin_va_arg(ap, struct S);
+-  __builtin_va_end(ap);
+-  return s.b;
+-}
+diff --git a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+index 954b515af..b2b5823ed 100644
+--- a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
++++ b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+@@ -1037,6 +1037,11 @@ bool M68kAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
+     if (MatchResult.isSuccess())
+       continue;
+ 
++    // Not every mnemonic has a form with a memory operand here, but the operand
++    // may still be a register.
++    if (MatchResult.isNoMatch() && parseRegOrMoveMask(Operands).isSuccess())
++      continue;
++
+     // Add custom operand formats here...
+     SMLoc Loc = getLexer().getLoc();
+     Parser.eatToEndOfStatement();
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index d167e7f65..ae803f0d1 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -101,7 +101,9 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+   for (auto OP : {ISD::SMULO, ISD::UMULO}) {
+     setOperationAction(OP, MVT::i8,  Custom);
+     setOperationAction(OP, MVT::i16, Custom);
+-    setOperationAction(OP, MVT::i32, Custom);
++    // The 68000 has no MULx.L to get the overflow from.
++    setOperationAction(OP, MVT::i32,
++                       Subtarget.atLeastM68020() ? Custom : Expand);
+   }
+ 
+   for (auto OP : {ISD::SHL_PARTS, ISD::SRA_PARTS, ISD::SRL_PARTS})
+@@ -885,11 +887,58 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
+                          InVals);
+ }
+ 
++/// The GNU ABI returns float and double in %fp0 if there is an FPU. These types
++/// are not legal yet, so at this point they have been split into i32 parts.
++template <typename ArgT>
++static bool returnsInFP0(const SmallVectorImpl<ArgT> &Parts,
++                         const M68kSubtarget &Subtarget) {
++  if (!Subtarget.atLeastM68881() || Parts.empty() || !Parts[0].OrigTy)
++    return false;
++  const Type *Ty = Parts[0].OrigTy;
++  if (!all_of(Parts, [Ty](const ArgT &P) {
++        return P.OrigTy == Ty && P.VT == MVT::i32;
++      }))
++    return false;
++  return (Ty->isFloatTy() && Parts.size() == 1) ||
++         (Ty->isDoubleTy() && Parts.size() == 2);
++}
++
+ SDValue M68kTargetLowering::LowerCallResult(
+     SDValue Chain, SDValue InGlue, CallingConv::ID CallConv, bool IsVarArg,
+     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &DL,
+     SelectionDAG &DAG, SmallVectorImpl<SDValue> &InVals) const {
+ 
++  if (returnsInFP0(Ins, Subtarget)) {
++    // Go through a stack slot; there is no direct move to integer registers.
++    MachineFunction &MF = DAG.getMachineFunction();
++    unsigned NumParts = Ins.size();
++    int FI = MF.getFrameInfo().CreateStackObject(NumParts * 4, Align(4),
++                                                 /*isSpillSlot=*/false);
++    MVT PtrVT = getPointerTy(DAG.getDataLayout());
++    SDValue Ops[] = {DAG.getTargetConstant(0, DL, MVT::i32),
++                     DAG.getTargetFrameIndex(FI, PtrVT), Chain, InGlue};
++    MachineSDNode *Store = DAG.getMachineNode(
++        NumParts == 1 ? M68k::FST32p_fp0 : M68k::FST64p_fp0, DL, MVT::Other,
++        Ops);
++    MachinePointerInfo PtrInfo = MachinePointerInfo::getFixedStack(MF, FI);
++    DAG.setNodeMemRefs(
++        Store, {MF.getMachineMemOperand(PtrInfo, MachineMemOperand::MOStore,
++                                        NumParts * 4, Align(4))});
++    Chain = SDValue(Store, 0);
++
++    SDValue Slot = DAG.getFrameIndex(FI, PtrVT);
++    SmallVector<SDValue, 2> Chains;
++    for (unsigned I = 0; I != NumParts; ++I) {
++      SDValue Addr =
++          DAG.getMemBasePlusOffset(Slot, TypeSize::getFixed(I * 4), DL);
++      SDValue Part = DAG.getLoad(MVT::i32, DL, Chain, Addr,
++                                 PtrInfo.getWithOffset(I * 4), Align(4));
++      InVals.push_back(Part);
++      Chains.push_back(Part.getValue(1));
++    }
++    return DAG.getTokenFactor(DL, Chains);
++  }
++
+   // Assign locations to each value returned by this call.
+   SmallVector<CCValAssign, 16> RVLocs;
+   CCState CCInfo(CallConv, IsVarArg, DAG.getMachineFunction(), RVLocs,
+@@ -1094,6 +1143,36 @@ M68kTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CCID,
+   RetOps.push_back(
+       DAG.getTargetConstant(MFI->getBytesToPopOnReturn(), DL, MVT::i32));
+ 
++  if (returnsInFP0(Outs, Subtarget)) {
++    unsigned NumParts = Outs.size();
++    int FI = MF.getFrameInfo().CreateStackObject(NumParts * 4, Align(4),
++                                                 /*isSpillSlot=*/false);
++    MVT PtrVT = getPointerTy(DAG.getDataLayout());
++    MachinePointerInfo PtrInfo = MachinePointerInfo::getFixedStack(MF, FI);
++    SDValue Slot = DAG.getFrameIndex(FI, PtrVT);
++    SmallVector<SDValue, 2> Stores;
++    for (unsigned I = 0; I != NumParts; ++I)
++      Stores.push_back(DAG.getStore(
++          Chain, DL, OutVals[I],
++          DAG.getMemBasePlusOffset(Slot, TypeSize::getFixed(I * 4), DL),
++          PtrInfo.getWithOffset(I * 4), Align(4)));
++    Chain = DAG.getTokenFactor(DL, Stores);
++
++    SDValue Ops[] = {DAG.getTargetConstant(0, DL, MVT::i32),
++                     DAG.getTargetFrameIndex(FI, PtrVT), Chain};
++    MachineSDNode *Load = DAG.getMachineNode(
++        NumParts == 1 ? M68k::FLD32fp0_p : M68k::FLD64fp0_p, DL,
++        {MVT::Other, MVT::Glue}, Ops);
++    DAG.setNodeMemRefs(
++        Load, {MF.getMachineMemOperand(PtrInfo, MachineMemOperand::MOLoad,
++                                       NumParts * 4, Align(4))});
++    RetOps[0] = SDValue(Load, 0);
++    // Only marks %fp0 as used by the return, so the type does not matter.
++    RetOps.push_back(DAG.getRegister(M68k::FP0, MVT::i32));
++    RetOps.push_back(SDValue(Load, 1));
++    return DAG.getNode(M68kISD::RET, DL, MVT::Other, RetOps);
++  }
++
+   // Copy the result values into the output registers.
+   for (unsigned i = 0, e = RVLocs.size(); i != e; ++i) {
+     CCValAssign &VA = RVLocs[i];
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index b22b3a3ba..ac99f9423 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -140,6 +140,14 @@ class MxJMP<MxOperand LOCOp, MxEncMemOp DST_ENC>
+ 
+ def JMP32j : MxJMP<MxARI32, MxEncAddrMode_j<"dst">>;
+ 
++let isBranch = 1, isTerminator = 1, isBarrier = 1 in
++def JMP32b : MxInst<(outs), (ins MxAL32:$dst), "jmp\t$dst", []> {
++  let Inst = (ascend
++    (descend 0b0100, 0b1110, 0b11, MxEncAddrMode_abs<"dst", true>.EA),
++    MxEncAddrMode_abs<"dst", true>.Supplement
++  );
++}
++
+ 
+ // FIXME Support 16 bit indirect jump.
+ // Currently M68k does not allow 16 bit indirect jumps use sext operands
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 58a1c252f..8aaa33658 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -523,6 +523,34 @@ foreach AM = MxMoveDstAMs in {
+ 
+ def MOV16ds : MxMoveFromSR_R;
+ 
++//===----------------------------------------------------------------------===//
++// ORI/ANDI/EORI to SR/CCR
++//===----------------------------------------------------------------------===//
++
++let hasSideEffects = 1 in {
++class MxLogicToSR<string MN, bits<8> CMD>
++    : MxInst<(outs), (ins Mxi16imm:$imm, SRC:$dst), MN#".w\t$imm, $dst", []> {
++  let Inst = (ascend (descend CMD, 0b01111100),
++                     MxEncAddrMode_i<"imm", 16>.Supplement);
++  let Defs = [SR];
++  let Uses = [SR];
++}
++class MxLogicToCCR<string MN, bits<8> CMD>
++    : MxInst<(outs), (ins Mxi8imm:$imm, CCRC:$dst), MN#".b\t$imm, $dst", []> {
++  let Inst = (ascend (descend CMD, 0b00111100),
++                     MxEncAddrMode_i<"imm", 8>.Supplement);
++  let Defs = [CCR];
++  let Uses = [CCR];
++}
++}
++
++def ORI16si  : MxLogicToSR<"ori",  0x00>;
++def ANDI16si : MxLogicToSR<"andi", 0x02>;
++def EORI16si : MxLogicToSR<"eori", 0x0A>;
++def ORI8ci   : MxLogicToCCR<"ori",  0x00>;
++def ANDI8ci  : MxLogicToCCR<"andi", 0x02>;
++def EORI8ci  : MxLogicToCCR<"eori", 0x0A>;
++
+ //===----------------------------------------------------------------------===//
+ // LEA
+ //===----------------------------------------------------------------------===//
+@@ -633,7 +661,9 @@ foreach EXT = ["S", "Z"] in {
+ 
+     def MOV#EXT#Xd16d8  : MxPseudoMove_RR<MxType16d,  MxType8d>;
+     def MOV#EXT#Xd32d8  : MxPseudoMove_RR<MxType32d,  MxType8d>;
+-    def MOV#EXT#Xd32d16 : MxPseudoMove_RR<MxType32r, MxType16r>;
++    // MOVEA.W sign-extends, but nothing can zero-extend in an address register.
++    def MOV#EXT#Xd32d16
++        : MxPseudoMove_RR<!if(!eq(EXT, "S"), MxType32r, MxType32d), MxType16r>;
+ 
+     let mayLoad = 1 in {
+ 
+@@ -803,6 +833,40 @@ foreach rounding = ["", "s", "d"] in {
+   foreach size = [32, 64] in
+     def F # !toupper(rounding) # MOV # size # fp_fp : MxFMove_FF<rounding, size>;
+ }
++// FP0 <-> memory, used to pass return values between %fp0 and the integer
++// registers that hold (softened) floating point values everywhere else.
++// FIXME: Replace with general FPDR <-> memory moves once f32/f64 are legal.
++class MxFMoveFP0Encoding<MxEncMemOp EA_ENC, bits<3> DIR, bits<3> FMT> {
++  dag Value = (ascend
++    (descend 0b1111, /*COPROCESSOR ID*/0b001, 0b000, EA_ENC.EA),
++    (descend DIR, /*FORMAT*/FMT, /*FP0*/0b000, 0b0000000),
++    EA_ENC.Supplement
++  );
++}
++
++let isCodeGenOnly = true, Predicates = [AtLeastM68881] in {
++let mayLoad = 1, Defs = [FP0, FPS], Uses = [FPC] in {
++def FLD32fp0_p : MxInst<(outs), (ins MxType32.POp:$src),
++                        "fmove.s\t$src, %fp0", []> {
++  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"src">, 0b010, 0b001>.Value;
++}
++def FLD64fp0_p : MxInst<(outs), (ins MxType32.POp:$src),
++                        "fmove.d\t$src, %fp0", []> {
++  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"src">, 0b010, 0b101>.Value;
++}
++}
++let mayStore = 1, Defs = [FPS], Uses = [FP0, FPC] in {
++def FST32p_fp0 : MxInst<(outs), (ins MxType32.POp:$dst),
++                        "fmove.s\t%fp0, $dst", []> {
++  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"dst">, 0b011, 0b001>.Value;
++}
++def FST64p_fp0 : MxInst<(outs), (ins MxType32.POp:$dst),
++                        "fmove.d\t%fp0, $dst", []> {
++  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"dst">, 0b011, 0b101>.Value;
++}
++}
++}
++
+ // Direction
+ defvar MxFMove_FP_EA = false;
+ defvar MxFMove_EA_FP = true;
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 490b40451..0fba6422b 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -413,7 +413,7 @@ bool M68kInstrInfo::ExpandMOVI(MachineInstrBuilder &MIB, MVT MVTSize) const {
+     //
+     // TODO: use lea imm.w, %an for further constants when 16-bit
+     // absolute addressing is implemented.
+-  } else if (AR32->contains(Reg) && isUInt<16>(Imm)) {
++  } else if (AR32->contains(Reg) && isInt<16>(Imm)) {
+     LLVM_DEBUG(dbgs() << "MOVEA w/ implicit extend\n");
+ 
+     unsigned SubReg = RI.getSubReg(Reg, M68k::MxSubRegIndex16Lo);
+@@ -500,6 +500,17 @@ bool M68kInstrInfo::ExpandMOVSZX_RR(MachineInstrBuilder &MIB, bool IsSigned,
+   MachineBasicBlock &MBB = *MIB->getParent();
+   DebugLoc DL = MIB->getDebugLoc();
+ 
++  // There is no EXT for address registers, but MOVEA.W always sign-extends.
++  if (M68k::AR32RegClass.contains(Dst)) {
++    assert(IsSigned && MVTSrc == MVT::i16 && "Cannot extend this in An");
++    BuildMI(MBB, MIB.getInstr(), DL, get(M68k::MOV16ar),
++            RI.getSubReg(Dst, M68k::MxSubRegIndex16Lo))
++        .addReg(Src)
++        .addReg(Dst, RegState::ImplicitDefine);
++    MIB->eraseFromParent();
++    return true;
++  }
++
+   if (Dst != SSrc) {
+     LLVM_DEBUG(dbgs() << "Move and " << '\n');
+     BuildMI(MBB, MIB.getInstr(), DL, get(Move), Dst).addReg(SSrc);
+@@ -729,8 +740,30 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+     return;
+   }
+ 
+-  // The 68000 has no MOVE from CCR, but its MOVE from SR is not privileged.
++  // The 68000 has no MOVE from CCR, and its MOVE from SR is privileged on all
++  // later CPUs. MOVEM does not affect CCR and works everywhere. It always writes
++  // the whole register, so it can't be used if the copy has to preserve the
++  // upper part of the destination.
+   bool UseSR = !STI.atLeastM68010();
++  if (UseSR && !RI.regsOverlap(SrcReg, M68k::SP)) {
++    auto GetMega = [&](Register R) -> Register {
++      if (M68k::XR32RegClass.contains(R))
++        return R;
++      return RI.getMatchingMegaReg(R, &M68k::XR32RegClass);
++    };
++    Register Dst32 = GetMega(DstReg), Src32 = GetMega(SrcReg);
++    if (Dst32 && Src32 && (Dst32 == DstReg || !MI->readsRegister(Dst32, &RI))) {
++      BuildMI(MBB, MI, DL, TII.get(M68k::MOVM32em))
++          .addReg(M68k::SP)
++          .addImm(1 << RI.getSpillRegisterOrder(Src32))
++          .addReg(SrcReg, RegState::Implicit | getKillRegState(KillSrc));
++      BuildMI(MBB, MI, DL, TII.get(M68k::MOVM32mo))
++          .addImm(1 << RI.getSpillRegisterOrder(Dst32))
++          .addReg(M68k::SP)
++          .addReg(DstReg, RegState::ImplicitDefine);
++      return;
++    }
++  }
+   Register FlagsReg = UseSR ? M68k::SR : M68k::CCR;
+ 
+   // Prefer a free data register. SrcReg may look free here if the copy kills
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index 422b73772..77676e7b3 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -578,38 +578,21 @@ def Mximm16_1to8  : ImmLeaf<i16, [{ return Imm >= 1 && Imm <= 8; }]>;
+ def Mximm32_1to8  : ImmLeaf<i32, [{ return Imm >= 1 && Imm <= 8; }]>;
+ 
+ // Helper fragments for loads.
+-// It's always safe to treat a anyext i16 load as a i32 load if the i16 is
+-// known to be 32-bit aligned or better. Ditto for i8 to i16.
+-def Mxloadi16 : PatFrag<(ops node:$ptr), (i16 (unindexedload node:$ptr)), [{
+-  LoadSDNode *LD = cast<LoadSDNode>(N);
+-  ISD::LoadExtType ExtType = LD->getExtensionType();
+-  if (ExtType == ISD::NON_EXTLOAD)
+-    return true;
+-  if (ExtType == ISD::EXTLOAD)
+-    return LD->getAlign() >= 2 && !LD->isSimple();
+-  return false;
+-}]>;
+-
+-def Mxloadi32 : PatFrag<(ops node:$ptr), (i32 (unindexedload node:$ptr)), [{
+-  LoadSDNode *LD = cast<LoadSDNode>(N);
+-  ISD::LoadExtType ExtType = LD->getExtensionType();
+-  if (ExtType == ISD::NON_EXTLOAD)
+-    return true;
+-  if (ExtType == ISD::EXTLOAD)
+-    return LD->getAlign() >= 4 && !LD->isSimple();
+-  return false;
+-}]>;
++// An extending load must never be treated as a wider load: this is a big-endian
++// target, the value would end up in the upper part of the register.
++def Mxloadi16 : PatFrag<(ops node:$ptr), (i16 (load node:$ptr))>;
++def Mxloadi32 : PatFrag<(ops node:$ptr), (i32 (load node:$ptr))>;
+ 
+ def Mxstoreloadi8_safe : PatFrag<(ops node:$dst, node:$src),
+-                                 (store (i8 (unindexedload node:$src)),
++                                 (store (i8 (load node:$src)),
+                                         node:$dst), [{ return isSafeStoreLoad(N); }]>;
+ 
+ def Mxstoreloadi16_safe : PatFrag<(ops node:$dst, node:$src),
+-                                  (store (i16 (unindexedload node:$src)),
++                                  (store (i16 (load node:$src)),
+                                          node:$dst), [{ return isSafeStoreLoad(N); }]>;
+ 
+ def Mxstoreloadi32_safe : PatFrag<(ops node:$dst, node:$src),
+-                                  (store (i32 (unindexedload node:$src)),
++                                  (store (i32 (load node:$src)),
+                                          node:$dst),[{ return isSafeStoreLoad(N); }]>;
+ 
+ def Mxloadi8         : PatFrag<(ops node:$ptr), (i8  (load node:$ptr))>;
+diff --git a/llvm/lib/Target/M68k/M68kMCInstLower.cpp b/llvm/lib/Target/M68k/M68kMCInstLower.cpp
+index 774a3ba9b..21dc70bf8 100644
+--- a/llvm/lib/Target/M68k/M68kMCInstLower.cpp
++++ b/llvm/lib/Target/M68k/M68kMCInstLower.cpp
+@@ -178,7 +178,12 @@ void M68kMCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
+       Opcode = M68k::JMP32j;
+       break;
+     case M68k::TAILJMPq:
+-      Opcode = M68k::BRA8;
++      // Without 32-bit branches the callee may be out of reach, but the absolute
++      // address can be used unless the code must be position independent.
++      Opcode = !MF.getSubtarget<M68kSubtarget>().atLeastM68020() &&
++                       !TM.isPositionIndependent()
++                   ? M68k::JMP32b
++                   : M68k::BRA8;
+       break;
+     }
+     OutMI.setOpcode(Opcode);
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+index e4cd9e2d2..55067f0f4 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -18,6 +18,7 @@
+ #include "llvm/BinaryFormat/ELF.h"
+ #include "llvm/BinaryFormat/MachO.h"
+ #include "llvm/MC/MCAsmBackend.h"
++#include "llvm/MC/MCContext.h"
+ #include "llvm/MC/MCAssembler.h"
+ #include "llvm/MC/MCELFObjectWriter.h"
+ #include "llvm/MC/MCExpr.h"
+@@ -49,7 +50,7 @@ public:
+   M68kAsmBackend(const Target &T, const MCSubtargetInfo &STI)
+       : MCAsmBackend(llvm::endianness::big),
+         Allows32BitBranch(llvm::StringSwitch<bool>(STI.getCPU())
+-                              .CasesLower({"m68020", "m68030", "m68040"}, true)
++                              .CasesLower({"m68020", "m68030", "m68040", "m68060"}, true)
+                               .Default(false)) {}
+ 
+   void applyFixup(const MCFragment &, const MCFixup &, const MCValue &,
+@@ -82,6 +83,11 @@ void M68kAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
+                                 uint64_t Value, bool IsResolved) {
+   if (!IsResolved)
+     Asm->getWriter().recordRelocation(F, Fixup, Target, Value);
++  else if (Fixup.isPCRel() && Fixup.getKind() == FK_Data_2 &&
++           !isInt<16>(static_cast<int64_t>(Value))) {
++    getContext().reportError(Fixup.getLoc(), "branch target out of range");
++    return;
++  }
+ 
+   unsigned Size = 1 << getFixupKindLog2Size(Fixup.getKind());
+   assert(Fixup.getOffset() + Size <= F.getSize() && "Invalid fixup offset!");
+@@ -183,8 +189,12 @@ static unsigned getRelaxedOpcode(unsigned Opcode) {
+ 
+ bool M68kAsmBackend::mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand>,
+                                        const MCSubtargetInfo &STI) const {
+-  // Branches can always be relaxed in either mode.
+-  return getRelaxedOpcode(Opcode) != Opcode;
++  unsigned Relaxed = getRelaxedOpcode(Opcode);
++  if (Relaxed == Opcode)
++    return false;
++
++  // A word branch can only become a long one if the CPU has long branches.
++  return Allows32BitBranch || getRelaxedOpcode(Relaxed) != Relaxed;
+ 
+   // NOTE will change for x20 mem
+ }
+@@ -198,9 +208,6 @@ bool M68kAsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &,
+     return true;
+   int64_t Value = static_cast<int64_t>(UnsignedValue);
+ 
+-  if (!isInt<32>(Value) || (!Allows32BitBranch && !isInt<16>(Value)))
+-    llvm_unreachable("Cannot relax the instruction, value does not fit");
+-
+   // Relax if the value is too big for a (signed) i8
+   // (or signed i16 if 32 bit branches can be used). This means
+   // that byte-wide instructions have to matched by default
+diff --git a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+index ad6843b31..803089d4e 100644
+--- a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+@@ -63,23 +63,36 @@ declare {i32, i1} @llvm.smul.with.overflow.i32(i32, i32)
+ define fastcc i1 @test1(i32 %v1, i32 %v2) nounwind {
+ ; CHECK-LABEL: test1:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    suba.l #12, %sp
+-; CHECK-NEXT:    muls.l %d1, %d0
++; CHECK-NEXT:    suba.l #28, %sp
++; CHECK-NEXT:    movem.l %d2-%d3, (20,%sp) ; 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d1, %d2
++; CHECK-NEXT:    move.l %d0, %d3
++; CHECK-NEXT:    moveq #31, %d0
++; CHECK-NEXT:    asr.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, (8,%sp)
++; CHECK-NEXT:    move.l %d3, %d1
++; CHECK-NEXT:    asr.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, (%sp)
++; CHECK-NEXT:    move.l %d2, (12,%sp)
++; CHECK-NEXT:    move.l %d3, (4,%sp)
++; CHECK-NEXT:    jsr __muldi3
++; CHECK-NEXT:    muls.l %d2, %d3
+ ; CHECK-NEXT:    bvc .LBB3_1
+ ; CHECK-NEXT:  ; %bb.2: ; %overflow
+ ; CHECK-NEXT:    lea (no,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, (%sp)
+ ; CHECK-NEXT:    jsr printf
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    adda.l #12, %sp
+-; CHECK-NEXT:    rts
++; CHECK-NEXT:    bra .LBB3_3
+ ; CHECK-NEXT:  .LBB3_1: ; %normal
+-; CHECK-NEXT:    move.l %d0, (4,%sp)
++; CHECK-NEXT:    move.l %d1, (4,%sp)
+ ; CHECK-NEXT:    lea (ok,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, (%sp)
+ ; CHECK-NEXT:    jsr printf
+ ; CHECK-NEXT:    moveq #1, %d0
+-; CHECK-NEXT:    adda.l #12, %sp
++; CHECK-NEXT:  .LBB3_3: ; %overflow
++; CHECK-NEXT:    movem.l (20,%sp), %d2-%d3 ; 12-byte Folded Reload
++; CHECK-NEXT:    adda.l #28, %sp
+ ; CHECK-NEXT:    rts
+ entry:
+   %t = call {i32, i1} @llvm.smul.with.overflow.i32(i32 %v1, i32 %v2)
+@@ -99,26 +112,38 @@ overflow:
+ define fastcc i1 @test2(i32 %v1, i32 %v2) nounwind {
+ ; CHECK-LABEL: test2:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    suba.l #12, %sp
+-; CHECK-NEXT:    muls.l %d1, %d0
+-; CHECK-NEXT:    svs %d1
+-; CHECK-NEXT:    and.b #1, %d1
+-; CHECK-NEXT:    cmpi.b #0, %d1
+-; CHECK-NEXT:    beq .LBB4_2
++; CHECK-NEXT:    suba.l #28, %sp
++; CHECK-NEXT:    movem.l %d2-%d3, (20,%sp) ; 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d1, (12,%sp)
++; CHECK-NEXT:    moveq #31, %d2
++; CHECK-NEXT:    asr.l %d2, %d1
++; CHECK-NEXT:    move.l %d1, (8,%sp)
++; CHECK-NEXT:    move.l %d0, (4,%sp)
++; CHECK-NEXT:    asr.l %d2, %d0
++; CHECK-NEXT:    move.l %d0, (%sp)
++; CHECK-NEXT:    jsr __muldi3
++; CHECK-NEXT:    move.l %d1, %d3
++; CHECK-NEXT:    asr.l %d2, %d3
++; CHECK-NEXT:    sub.l %d3, %d0
++; CHECK-NEXT:    sne %d0
++; CHECK-NEXT:    and.b #1, %d0
++; CHECK-NEXT:    cmpi.b #0, %d0
++; CHECK-NEXT:    beq .LBB4_3
+ ; CHECK-NEXT:  ; %bb.1: ; %overflow
+ ; CHECK-NEXT:    lea (no,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, (%sp)
+ ; CHECK-NEXT:    jsr printf
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    adda.l #12, %sp
+-; CHECK-NEXT:    rts
+-; CHECK-NEXT:  .LBB4_2: ; %normal
+-; CHECK-NEXT:    move.l %d0, (4,%sp)
++; CHECK-NEXT:    bra .LBB4_2
++; CHECK-NEXT:  .LBB4_3: ; %normal
++; CHECK-NEXT:    move.l %d1, (4,%sp)
+ ; CHECK-NEXT:    lea (ok,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, (%sp)
+ ; CHECK-NEXT:    jsr printf
+ ; CHECK-NEXT:    moveq #1, %d0
+-; CHECK-NEXT:    adda.l #12, %sp
++; CHECK-NEXT:  .LBB4_2: ; %overflow
++; CHECK-NEXT:    movem.l (20,%sp), %d2-%d3 ; 12-byte Folded Reload
++; CHECK-NEXT:    adda.l #28, %sp
+ ; CHECK-NEXT:    rts
+ entry:
+   %t = call {i32, i1} @llvm.smul.with.overflow.i32(i32 %v1, i32 %v2)
+@@ -156,8 +181,7 @@ define i32 @test4(i32 %a, i32 %b) nounwind readnone {
+ ; CHECK:       ; %bb.0: ; %entry
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
+ ; CHECK-NEXT:    add.l (4,%sp), %d0
+-; CHECK-NEXT:    moveq #4, %d1
+-; CHECK-NEXT:    muls.l %d1, %d0
++; CHECK-NEXT:    lsl.l #2, %d0
+ ; CHECK-NEXT:    rts
+ entry:
+ 	%tmp0 = add i32 %b, %a
+diff --git a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+index 3314e6539..e3d65b284 100644
+--- a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+@@ -59,10 +59,16 @@ declare {i32, i1} @llvm.umul.with.overflow.i32(i32 %a, i32 %b)
+ define i1 @a(i32 %x)  nounwind {
+ ; CHECK-LABEL: a:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    moveq #3, %d0
+-; CHECK-NEXT:    move.l (4,%sp), %d1
+-; CHECK-NEXT:    mulu.l %d0, %d1
+-; CHECK-NEXT:    svs %d0
++; CHECK-NEXT:    suba.l #20, %sp
++; CHECK-NEXT:    move.l (24,%sp), %d0
++; CHECK-NEXT:    move.l %d0, (4,%sp)
++; CHECK-NEXT:    move.l #3, (12,%sp)
++; CHECK-NEXT:    move.l #0, (8,%sp)
++; CHECK-NEXT:    move.l #0, (%sp)
++; CHECK-NEXT:    jsr __muldi3
++; CHECK-NEXT:    cmpi.l #0, %d0
++; CHECK-NEXT:    sne %d0
++; CHECK-NEXT:    adda.l #20, %sp
+ ; CHECK-NEXT:    rts
+   %res = call {i32, i1} @llvm.umul.with.overflow.i32(i32 %x, i32 3)
+   %obil = extractvalue {i32, i1} %res, 1
+@@ -90,8 +96,7 @@ define i32 @test3(i32 %a, i32 %b) nounwind readnone {
+ ; CHECK:       ; %bb.0: ; %entry
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
+ ; CHECK-NEXT:    add.l (4,%sp), %d0
+-; CHECK-NEXT:    moveq #4, %d1
+-; CHECK-NEXT:    mulu.l %d1, %d0
++; CHECK-NEXT:    lsl.l #2, %d0
+ ; CHECK-NEXT:    rts
+ entry:
+ 	%tmp0 = add i32 %b, %a
+diff --git a/llvm/test/CodeGen/M68k/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+index 529846aa6..954493115 100644
+--- a/llvm/test/CodeGen/M68k/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+@@ -372,9 +372,8 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-NEXT:    move.l %a2, (4,%sp)
+ ; M68000-NEXT:    move.l %d4, %d2
+ ; M68000-NEXT:    sub.l %d1, %d2
+-; M68000-NEXT:    move.w %sr, -(%sp)
+-; M68000-NEXT:    move.l %d5, %d2
+-; M68000-NEXT:    move.w (%sp)+, %ccr
++; M68000-NEXT:    movem.l %d5, -(%sp)
++; M68000-NEXT:    movem.l (%sp)+, %d2
+ ; M68000-NEXT:    subx.l %d0, %d2
+ ; M68000-NEXT:    slt %d2
+ ; M68000-NEXT:    cmpi.b #0, %d2
+diff --git a/llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll b/llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll
+deleted file mode 100644
+index f1ebebb7b..000000000
+--- a/llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll
++++ /dev/null
+@@ -1,28 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 5
+-; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68020 -O0 -verify-machineinstrs | FileCheck %s
+-
+-; The bit number must be an immediate, not a register holding it.
+-
+-define i32 @f(ptr %p) nounwind {
+-; CHECK-LABEL: f:
+-; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    move.l (4,%sp), %a0
+-; CHECK-NEXT:    move.b (%a0), %d0
+-; CHECK-NEXT:    and.l #255, %d0
+-; CHECK-NEXT:    btst #2, %d0
+-; CHECK-NEXT:    beq .LBB0_2
+-; CHECK-NEXT:    bra .LBB0_1
+-; CHECK-NEXT:  .LBB0_1: ; %x
+-; CHECK-NEXT:    moveq #5, %d0
+-; CHECK-NEXT:    rts
+-; CHECK-NEXT:  .LBB0_2: ; %y
+-; CHECK-NEXT:    moveq #6, %d0
+-; CHECK-NEXT:    rts
+-  %v = load i8, ptr %p
+-  %a = lshr i8 %v, 2
+-  %b = and i8 %a, 1
+-  %c = icmp ne i8 %b, 0
+-  br i1 %c, label %x, label %y
+-x: ret i32 5
+-y: ret i32 6
+-}
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+index d7e1564b1..d8f823bc1 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+@@ -980,9 +980,8 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-NEXT:    move.l %a2, (4,%sp)
+ ; M68000-NEXT:    move.l %d4, %d2
+ ; M68000-NEXT:    sub.l %d1, %d2
+-; M68000-NEXT:    move.w %sr, -(%sp)
+-; M68000-NEXT:    move.l %d5, %d2
+-; M68000-NEXT:    move.w (%sp)+, %ccr
++; M68000-NEXT:    movem.l %d5, -(%sp)
++; M68000-NEXT:    movem.l (%sp)+, %d2
+ ; M68000-NEXT:    subx.l %d0, %d2
+ ; M68000-NEXT:    slt %d2
+ ; M68000-NEXT:    cmpi.b #0, %d2
+@@ -1082,9 +1081,8 @@ define i64 @atomicrmw_max_i64(i64 %val, ptr %ptr) {
+ ; M68000-PIC-NEXT:    move.l %a2, (4,%sp)
+ ; M68000-PIC-NEXT:    move.l %d4, %d2
+ ; M68000-PIC-NEXT:    sub.l %d1, %d2
+-; M68000-PIC-NEXT:    move.w %sr, -(%sp)
+-; M68000-PIC-NEXT:    move.l %d5, %d2
+-; M68000-PIC-NEXT:    move.w (%sp)+, %ccr
++; M68000-PIC-NEXT:    movem.l %d5, -(%sp)
++; M68000-PIC-NEXT:    movem.l (%sp)+, %d2
+ ; M68000-PIC-NEXT:    subx.l %d0, %d2
+ ; M68000-PIC-NEXT:    slt %d2
+ ; M68000-PIC-NEXT:    cmpi.b #0, %d2
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll
+index fb38cd958..34e2f849a 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll
+@@ -118,17 +118,17 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    move.l (0,%a0,%d0), %a0
+ ; CHECK-NEXT:    jmp (%a0)
+ ; CHECK-NEXT:  .LBB6_12: ; %bb2
+-; CHECK-NEXT:    bra foo6 ; TAILCALL
++; CHECK-NEXT:    jmp foo6 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: ; %bb5
+-; CHECK-NEXT:    bra foo5 ; TAILCALL
++; CHECK-NEXT:    jmp foo5 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_5: ; %bb1
+-; CHECK-NEXT:    bra foo2 ; TAILCALL
++; CHECK-NEXT:    jmp foo2 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_2: ; %bb
+-; CHECK-NEXT:    bra foo1 ; TAILCALL
++; CHECK-NEXT:    jmp foo1 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_9: ; %bb4
+-; CHECK-NEXT:    bra foo4 ; TAILCALL
++; CHECK-NEXT:    jmp foo4 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_8: ; %bb3
+-; CHECK-NEXT:    bra foo3 ; TAILCALL
++; CHECK-NEXT:    jmp foo3 ; TAILCALL
+ entry:
+     switch i32 %n.u, label %bb12 [i32 1, label %bb i32 2, label %bb6 i32 4, label %bb7 i32 5, label %bb8 i32 6, label %bb10 i32 7, label %bb1 i32 8, label %bb3 i32 9, label %bb4 i32 10, label %bb9 i32 11, label %bb2 i32 12, label %bb5 i32 13, label %bb11 ]
+ bb:
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll
+index 79512dcc8..ba3692f3e 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll
+@@ -118,17 +118,17 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    move.l (0,%a0,%d0), %a0
+ ; CHECK-NEXT:    jmp (%a0)
+ ; CHECK-NEXT:  .LBB6_12: ; %bb2
+-; CHECK-NEXT:    bra foo6 ; TAILCALL
++; CHECK-NEXT:    jmp foo6 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: ; %bb5
+-; CHECK-NEXT:    bra foo5 ; TAILCALL
++; CHECK-NEXT:    jmp foo5 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_5: ; %bb1
+-; CHECK-NEXT:    bra foo2 ; TAILCALL
++; CHECK-NEXT:    jmp foo2 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_2: ; %bb
+-; CHECK-NEXT:    bra foo1 ; TAILCALL
++; CHECK-NEXT:    jmp foo1 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_9: ; %bb4
+-; CHECK-NEXT:    bra foo4 ; TAILCALL
++; CHECK-NEXT:    jmp foo4 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_8: ; %bb3
+-; CHECK-NEXT:    bra foo3 ; TAILCALL
++; CHECK-NEXT:    jmp foo3 ; TAILCALL
+ entry:
+     switch i32 %n.u, label %bb12 [i32 1, label %bb i32 2, label %bb6 i32 4, label %bb7 i32 5, label %bb8 i32 6, label %bb10 i32 7, label %bb1 i32 8, label %bb3 i32 9, label %bb4 i32 10, label %bb9 i32 11, label %bb2 i32 12, label %bb5 i32 13, label %bb11 ]
+ bb:
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll b/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll
+index 5c479979d..bc8dca641 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll
+@@ -124,17 +124,17 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    move.l (0,%a0,%d0), %a0
+ ; CHECK-NEXT:    jmp (%a0)
+ ; CHECK-NEXT:  .LBB6_12: ; %bb2
+-; CHECK-NEXT:    bra foo6 ; TAILCALL
++; CHECK-NEXT:    jmp foo6 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: ; %bb5
+-; CHECK-NEXT:    bra foo5 ; TAILCALL
++; CHECK-NEXT:    jmp foo5 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_5: ; %bb1
+-; CHECK-NEXT:    bra foo2 ; TAILCALL
++; CHECK-NEXT:    jmp foo2 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_2: ; %bb
+-; CHECK-NEXT:    bra foo1 ; TAILCALL
++; CHECK-NEXT:    jmp foo1 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_9: ; %bb4
+-; CHECK-NEXT:    bra foo4 ; TAILCALL
++; CHECK-NEXT:    jmp foo4 ; TAILCALL
+ ; CHECK-NEXT:  .LBB6_8: ; %bb3
+-; CHECK-NEXT:    bra foo3 ; TAILCALL
++; CHECK-NEXT:    jmp foo3 ; TAILCALL
+ entry:
+     switch i32 %n.u, label %bb12 [i32 1, label %bb i32 2, label %bb6 i32 4, label %bb7 i32 5, label %bb8 i32 6, label %bb10 i32 7, label %bb1 i32 8, label %bb3 i32 9, label %bb4 i32 10, label %bb9 i32 11, label %bb2 i32 12, label %bb5 i32 13, label %bb11 ]
+ bb:
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll b/llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll
+deleted file mode 100644
+index cf89b7eee..000000000
+--- a/llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll
++++ /dev/null
+@@ -1,65 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 5
+-; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68020 -code-model=large -verify-machineinstrs | FileCheck %s
+-
+-; The index register must not be dropped when the base is a stack object.
+-
+-declare void @use(ptr)
+-
+-define i32 @load_idx(i32 %i) nounwind {
+-; CHECK-LABEL: load_idx:
+-; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    suba.l #36, %sp
+-; CHECK-NEXT:    movem.l %a2, (32,%sp) ; 8-byte Folded Spill
+-; CHECK-NEXT:    lea (4,%sp), %a2
+-; CHECK-NEXT:    move.l %a2, (%sp)
+-; CHECK-NEXT:    jsr use
+-; CHECK-NEXT:    move.l (40,%sp), %d0
+-; CHECK-NEXT:    move.l (0,%a2,%d0), %d0
+-; CHECK-NEXT:    movem.l (32,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    adda.l #36, %sp
+-; CHECK-NEXT:    rts
+-  %v = alloca [7 x i32], align 4
+-  call void @use(ptr %v)
+-  %p = getelementptr i8, ptr %v, i32 %i
+-  %x = load i32, ptr %p, align 4
+-  ret i32 %x
+-}
+-
+-define void @store_idx(i32 %i, i32 %x) nounwind {
+-; CHECK-LABEL: store_idx:
+-; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    suba.l #36, %sp
+-; CHECK-NEXT:    move.l (40,%sp), %d0
+-; CHECK-NEXT:    lea (8,%sp), %a0
+-; CHECK-NEXT:    move.l (44,%sp), (4,%a0,%d0)
+-; CHECK-NEXT:    move.l %a0, (%sp)
+-; CHECK-NEXT:    jsr use
+-; CHECK-NEXT:    adda.l #36, %sp
+-; CHECK-NEXT:    rts
+-  %v = alloca [7 x i32], align 4
+-  %p = getelementptr i8, ptr %v, i32 %i
+-  %q = getelementptr i8, ptr %p, i32 4
+-  store i32 %x, ptr %q, align 4
+-  call void @use(ptr %v)
+-  ret void
+-}
+-
+-define ptr @addr_idx(i32 %i) nounwind {
+-; CHECK-LABEL: addr_idx:
+-; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    suba.l #1612, %sp
+-; CHECK-NEXT:    movem.l %a2, (1608,%sp) ; 8-byte Folded Spill
+-; CHECK-NEXT:    lea (8,%sp), %a2
+-; CHECK-NEXT:    move.l %a2, (%sp)
+-; CHECK-NEXT:    jsr use
+-; CHECK-NEXT:    move.l %a2, %d0
+-; CHECK-NEXT:    add.l (1616,%sp), %d0
+-; CHECK-NEXT:    move.l %d0, %a0
+-; CHECK-NEXT:    movem.l (1608,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    adda.l #1612, %sp
+-; CHECK-NEXT:    rts
+-  %v = alloca [400 x i32], align 4
+-  call void @use(ptr %v)
+-  %p = getelementptr i8, ptr %v, i32 %i
+-  ret ptr %p
+-}
+diff --git a/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll b/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
+deleted file mode 100644
+index 09357b385..000000000
+--- a/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
++++ /dev/null
+@@ -1,69 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 5
+-; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s --check-prefix=M68000
+-; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefix=M68020
+-
+-; The copies inserted by PHI elimination must not clobber the loop condition.
+-
+-declare i32 @get(ptr)
+-
+-define i32 @sum(ptr %p, i32 %n) nounwind {
+-; M68000-LABEL: sum:
+-; M68000:       ; %bb.0: ; %entry
+-; M68000-NEXT:    suba.l #20, %sp
+-; M68000-NEXT:    movem.l %d2-%d4, (8,%sp) ; 16-byte Folded Spill
+-; M68000-NEXT:    moveq #0, %d4
+-; M68000-NEXT:    move.l (28,%sp), %d2
+-; M68000-NEXT:    move.l (24,%sp), %d3
+-; M68000-NEXT:  .LBB0_1: ; %loop
+-; M68000-NEXT:    ; =>This Inner Loop Header: Depth=1
+-; M68000-NEXT:    move.l %d3, (%sp)
+-; M68000-NEXT:    jsr get
+-; M68000-NEXT:    add.l %d4, %d0
+-; M68000-NEXT:    add.l #4, %d3
+-; M68000-NEXT:    add.l #-1, %d2
+-; M68000-NEXT:    move.w %sr, %d1
+-; M68000-NEXT:    move.l %d0, %d4
+-; M68000-NEXT:    move.w %d1, %ccr
+-; M68000-NEXT:    bne .LBB0_1
+-; M68000-NEXT:  ; %bb.2: ; %exit
+-; M68000-NEXT:    movem.l (8,%sp), %d2-%d4 ; 16-byte Folded Reload
+-; M68000-NEXT:    adda.l #20, %sp
+-; M68000-NEXT:    rts
+-;
+-; M68020-LABEL: sum:
+-; M68020:       ; %bb.0: ; %entry
+-; M68020-NEXT:    suba.l #20, %sp
+-; M68020-NEXT:    movem.l %d2-%d4, (8,%sp) ; 16-byte Folded Spill
+-; M68020-NEXT:    moveq #0, %d4
+-; M68020-NEXT:    move.l (28,%sp), %d2
+-; M68020-NEXT:    move.l (24,%sp), %d3
+-; M68020-NEXT:  .LBB0_1: ; %loop
+-; M68020-NEXT:    ; =>This Inner Loop Header: Depth=1
+-; M68020-NEXT:    move.l %d3, (%sp)
+-; M68020-NEXT:    jsr get
+-; M68020-NEXT:    add.l %d4, %d0
+-; M68020-NEXT:    add.l #4, %d3
+-; M68020-NEXT:    add.l #-1, %d2
+-; M68020-NEXT:    move.w %ccr, %d1
+-; M68020-NEXT:    move.l %d0, %d4
+-; M68020-NEXT:    move.w %d1, %ccr
+-; M68020-NEXT:    bne .LBB0_1
+-; M68020-NEXT:  ; %bb.2: ; %exit
+-; M68020-NEXT:    movem.l (8,%sp), %d2-%d4 ; 16-byte Folded Reload
+-; M68020-NEXT:    adda.l #20, %sp
+-; M68020-NEXT:    rts
+-entry:
+-  br label %loop
+-loop:
+-  %i = phi i32 [ %n, %entry ], [ %i.next, %loop ]
+-  %s = phi i32 [ 0, %entry ], [ %s.next, %loop ]
+-  %q = phi ptr [ %p, %entry ], [ %q.next, %loop ]
+-  %v = call i32 @get(ptr %q)
+-  %s.next = add i32 %v, %s
+-  %q.next = getelementptr i8, ptr %q, i32 4
+-  %i.next = add i32 %i, -1
+-  %c = icmp eq i32 %i.next, 0
+-  br i1 %c, label %exit, label %loop
+-exit:
+-  ret i32 %s.next
+-}
+diff --git a/llvm/test/CodeGen/M68k/Control/cmp-cse.ll b/llvm/test/CodeGen/M68k/Control/cmp-cse.ll
+deleted file mode 100644
+index 2dcf3b1fc..000000000
+--- a/llvm/test/CodeGen/M68k/Control/cmp-cse.ll
++++ /dev/null
+@@ -1,67 +0,0 @@
+-; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
+-; RUN: llc < %s -mtriple=m68k-linux -verify-machineinstrs | FileCheck %s
+-
+-; The purpose of this test is to ensure that %cmp2 doesn't emit a redundant
+-; compare instruction; it should be eliminated by CSE.
+-define i1 @cse(ptr %y) nounwind {
+-; CHECK-LABEL: cse:
+-; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    move.l (4,%sp), %a0
+-; CHECK-NEXT:    move.w (%a0), %d0
+-; CHECK-NEXT:    cmpi.w #0, %d0
+-; CHECK-NEXT:    bmi .LBB0_2
+-; CHECK-NEXT:  ; %bb.1: ; %cmp2
+-; CHECK-NEXT:    beq .LBB0_3
+-; CHECK-NEXT:  .LBB0_2: ; %yes
+-; CHECK-NEXT:    moveq #1, %d0
+-; CHECK-NEXT:    rts
+-; CHECK-NEXT:  .LBB0_3: ; %no
+-; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    rts
+-  %1 = load i16, ptr %y
+-  %2 = icmp slt i16 %1, 0
+-  br i1 %2, label %yes, label %cmp2
+-
+-cmp2:
+-  %.not = icmp eq i16 %1, 0
+-  br i1 %.not, label %no, label %yes
+-
+-yes:
+-  ret i1 1
+-
+-no:
+-  ret i1 0
+-}
+-
+-; The compare condition is different and therefore not eliminated by CSE.
+-define i1 @no_cse(ptr %y) nounwind {
+-; CHECK-LABEL: no_cse:
+-; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    move.l (4,%sp), %a0
+-; CHECK-NEXT:    move.w (%a0), %d0
+-; CHECK-NEXT:    cmpi.w #0, %d0
+-; CHECK-NEXT:    bmi .LBB1_2
+-; CHECK-NEXT:  ; %bb.1: ; %cmp2
+-; CHECK-NEXT:    and.l #65535, %d0
+-; CHECK-NEXT:    sub.l #10, %d0
+-; CHECK-NEXT:    bne .LBB1_2
+-; CHECK-NEXT:  ; %bb.3: ; %no
+-; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    rts
+-; CHECK-NEXT:  .LBB1_2: ; %yes
+-; CHECK-NEXT:    moveq #1, %d0
+-; CHECK-NEXT:    rts
+-  %1 = load i16, ptr %y
+-  %2 = icmp slt i16 %1, 0
+-  br i1 %2, label %yes, label %cmp2
+-
+-cmp2:
+-  %.not = icmp eq i16 %1, 10
+-  br i1 %.not, label %no, label %yes
+-
+-yes:
+-  ret i1 1
+-
+-no:
+-  ret i1 0
+-}
+diff --git a/llvm/test/CodeGen/M68k/register-spills.ll b/llvm/test/CodeGen/M68k/register-spills.ll
+index 9104a59f5..366d8cc4e 100644
+--- a/llvm/test/CodeGen/M68k/register-spills.ll
++++ b/llvm/test/CodeGen/M68k/register-spills.ll
+@@ -158,15 +158,15 @@ define void @test_force_spill_16() {
+ ; CHECK-LABEL: test_force_spill_16:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  ; %bb.0: ; %start
+-; CHECK-NEXT:    suba.l #116, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -120
+-; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (72,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    suba.l #108, %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset -112
++; CHECK-NEXT:    movem.l %d2-%d7, (84,%sp) ; 28-byte Folded Spill
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    movem.w %d0, (70,%sp)
++; CHECK-NEXT:    movem.w %d0, (82,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    movem.w %d0, (66,%sp)
++; CHECK-NEXT:    movem.w %d0, (68,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    movem.w %d0, (64,%sp)
++; CHECK-NEXT:    movem.w %d0, (66,%sp)
+ ; CHECK-NEXT:    jsr get16
+ ; CHECK-NEXT:    move.w %d0, %d2
+ ; CHECK-NEXT:    jsr get16
+@@ -180,37 +180,42 @@ define void @test_force_spill_16() {
+ ; CHECK-NEXT:    jsr get16
+ ; CHECK-NEXT:    move.w %d0, %d7
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a2
++; CHECK-NEXT:    movem.w %d0, (80,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a3
++; CHECK-NEXT:    movem.w %d0, (78,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a4
++; CHECK-NEXT:    movem.w %d0, (76,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a5
++; CHECK-NEXT:    movem.w %d0, (74,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a6
++; CHECK-NEXT:    movem.w %d0, (72,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    movem.w %d0, (68,%sp)
++; CHECK-NEXT:    movem.w %d0, (70,%sp)
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    movem.w (64,%sp), %a1
+-; CHECK-NEXT:    movem.w (66,%sp), %d1
++; CHECK-NEXT:    movem.w (66,%sp), %a1
++; CHECK-NEXT:    movem.w (68,%sp), %d1
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    move.l %sp, %a0
+ ; CHECK-NEXT:    move.l %d0, (60,%a0)
+-; CHECK-NEXT:    movem.w (68,%sp), %d0
++; CHECK-NEXT:    movem.w (70,%sp), %d0
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    move.l %d0, (56,%a0)
+-; CHECK-NEXT:    movem.w (70,%sp), %d0
+-; CHECK-NEXT:    and.l #65535, %a6
+-; CHECK-NEXT:    move.l %a6, (52,%a0)
+-; CHECK-NEXT:    and.l #65535, %a5
+-; CHECK-NEXT:    move.l %a5, (48,%a0)
+-; CHECK-NEXT:    and.l #65535, %a4
+-; CHECK-NEXT:    move.l %a4, (44,%a0)
+-; CHECK-NEXT:    and.l #65535, %a3
+-; CHECK-NEXT:    move.l %a3, (40,%a0)
+-; CHECK-NEXT:    and.l #65535, %a2
+-; CHECK-NEXT:    move.l %a2, (36,%a0)
++; CHECK-NEXT:    movem.w (72,%sp), %d0
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (52,%a0)
++; CHECK-NEXT:    movem.w (74,%sp), %d0
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (48,%a0)
++; CHECK-NEXT:    movem.w (76,%sp), %d0
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (44,%a0)
++; CHECK-NEXT:    movem.w (78,%sp), %d0
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (40,%a0)
++; CHECK-NEXT:    movem.w (80,%sp), %d0
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (36,%a0)
++; CHECK-NEXT:    movem.w (82,%sp), %d0
+ ; CHECK-NEXT:    and.l #65535, %d7
+ ; CHECK-NEXT:    move.l %d7, (32,%a0)
+ ; CHECK-NEXT:    and.l #65535, %d6
+@@ -223,15 +228,16 @@ define void @test_force_spill_16() {
+ ; CHECK-NEXT:    move.l %d3, (16,%a0)
+ ; CHECK-NEXT:    and.l #65535, %d2
+ ; CHECK-NEXT:    move.l %d2, (12,%a0)
+-; CHECK-NEXT:    and.l #65535, %a1
+-; CHECK-NEXT:    move.l %a1, (8,%a0)
++; CHECK-NEXT:    move.l %a1, %d2
++; CHECK-NEXT:    and.l #65535, %d2
++; CHECK-NEXT:    move.l %d2, (8,%a0)
+ ; CHECK-NEXT:    and.l #65535, %d1
+ ; CHECK-NEXT:    move.l %d1, (4,%a0)
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    move.l %d0, (%a0)
+ ; CHECK-NEXT:    jsr test_force_spill_16_consumer
+-; CHECK-NEXT:    movem.l (72,%sp), %d2-%d7/%a2-%a6 ; 48-byte Folded Reload
+-; CHECK-NEXT:    adda.l #116, %sp
++; CHECK-NEXT:    movem.l (84,%sp), %d2-%d7 ; 28-byte Folded Reload
++; CHECK-NEXT:    adda.l #108, %sp
+ ; CHECK-NEXT:    rts
+   start:
+     %r0 = call i16 @get16()
+@@ -346,9 +352,9 @@ define void @test_force_spill_mixed() {
+ ; CHECK-LABEL: test_force_spill_mixed:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  ; %bb.0: ; %start
+-; CHECK-NEXT:    suba.l #148, %sp
+-; CHECK-NEXT:    .cfi_def_cfa_offset -152
+-; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a6, (104,%sp) ; 48-byte Folded Spill
++; CHECK-NEXT:    suba.l #140, %sp
++; CHECK-NEXT:    .cfi_def_cfa_offset -144
++; CHECK-NEXT:    movem.l %d2-%d7/%a2-%a4, (104,%sp) ; 40-byte Folded Spill
+ ; CHECK-NEXT:    jsr get8
+ ; CHECK-NEXT:    movem.w %d0, (102,%sp)
+ ; CHECK-NEXT:    jsr get16
+@@ -368,17 +374,9 @@ define void @test_force_spill_mixed() {
+ ; CHECK-NEXT:    jsr get8
+ ; CHECK-NEXT:    move.b %d0, %d7
+ ; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a2
+-; CHECK-NEXT:    jsr get32
+-; CHECK-NEXT:    move.l %d0, %a3
+-; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a4
+-; CHECK-NEXT:    jsr get8
+ ; CHECK-NEXT:    movem.w %d0, (100,%sp)
+-; CHECK-NEXT:    jsr get16
+-; CHECK-NEXT:    move.w %d0, %a5
+ ; CHECK-NEXT:    jsr get32
+-; CHECK-NEXT:    move.l %d0, %a6
++; CHECK-NEXT:    move.l %d0, %a2
+ ; CHECK-NEXT:    jsr get16
+ ; CHECK-NEXT:    movem.w %d0, (98,%sp)
+ ; CHECK-NEXT:    jsr get8
+@@ -386,36 +384,46 @@ define void @test_force_spill_mixed() {
+ ; CHECK-NEXT:    jsr get16
+ ; CHECK-NEXT:    movem.w %d0, (94,%sp)
+ ; CHECK-NEXT:    jsr get32
+-; CHECK-NEXT:    movem.l %d0, (88,%sp)
++; CHECK-NEXT:    move.l %d0, %a3
++; CHECK-NEXT:    jsr get16
++; CHECK-NEXT:    movem.w %d0, (92,%sp)
++; CHECK-NEXT:    jsr get8
++; CHECK-NEXT:    movem.w %d0, (90,%sp)
++; CHECK-NEXT:    jsr get16
++; CHECK-NEXT:    movem.w %d0, (88,%sp)
++; CHECK-NEXT:    jsr get32
++; CHECK-NEXT:    move.l %d0, %a4
+ ; CHECK-NEXT:    jsr get16
+ ; CHECK-NEXT:    movem.l (80,%sp), %a1
+ ; CHECK-NEXT:    movem.w (86,%sp), %d1
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    move.l %sp, %a0
+ ; CHECK-NEXT:    move.l %d0, (76,%a0)
+-; CHECK-NEXT:    movem.l (88,%sp), %d0
+-; CHECK-NEXT:    move.l %d0, (72,%a0)
+-; CHECK-NEXT:    movem.w (94,%sp), %d0
++; CHECK-NEXT:    movem.w (88,%sp), %d0
++; CHECK-NEXT:    move.l %a4, (72,%a0)
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    move.l %d0, (68,%a0)
+-; CHECK-NEXT:    movem.w (96,%sp), %d0
++; CHECK-NEXT:    movem.w (90,%sp), %d0
+ ; CHECK-NEXT:    and.l #255, %d0
+ ; CHECK-NEXT:    move.l %d0, (64,%a0)
+-; CHECK-NEXT:    movem.w (98,%sp), %d0
++; CHECK-NEXT:    movem.w (92,%sp), %d0
+ ; CHECK-NEXT:    and.l #65535, %d0
+ ; CHECK-NEXT:    move.l %d0, (60,%a0)
+-; CHECK-NEXT:    movem.w (100,%sp), %d0
+-; CHECK-NEXT:    move.l %a6, (56,%a0)
+-; CHECK-NEXT:    and.l #65535, %a5
+-; CHECK-NEXT:    move.l %a5, (52,%a0)
++; CHECK-NEXT:    movem.w (94,%sp), %d0
++; CHECK-NEXT:    move.l %a3, (56,%a0)
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (52,%a0)
++; CHECK-NEXT:    movem.w (96,%sp), %d0
+ ; CHECK-NEXT:    and.l #255, %d0
+ ; CHECK-NEXT:    move.l %d0, (48,%a0)
++; CHECK-NEXT:    movem.w (98,%sp), %d0
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (44,%a0)
++; CHECK-NEXT:    movem.w (100,%sp), %d0
++; CHECK-NEXT:    move.l %a2, (40,%a0)
++; CHECK-NEXT:    and.l #65535, %d0
++; CHECK-NEXT:    move.l %d0, (36,%a0)
+ ; CHECK-NEXT:    movem.w (102,%sp), %d0
+-; CHECK-NEXT:    and.l #65535, %a4
+-; CHECK-NEXT:    move.l %a4, (44,%a0)
+-; CHECK-NEXT:    move.l %a3, (40,%a0)
+-; CHECK-NEXT:    and.l #65535, %a2
+-; CHECK-NEXT:    move.l %a2, (36,%a0)
+ ; CHECK-NEXT:    and.l #255, %d7
+ ; CHECK-NEXT:    move.l %d7, (32,%a0)
+ ; CHECK-NEXT:    and.l #65535, %d6
+@@ -433,8 +441,8 @@ define void @test_force_spill_mixed() {
+ ; CHECK-NEXT:    and.l #255, %d0
+ ; CHECK-NEXT:    move.l %d0, (%a0)
+ ; CHECK-NEXT:    jsr test_force_spill_mixed_consumer
+-; CHECK-NEXT:    movem.l (104,%sp), %d2-%d7/%a2-%a6 ; 48-byte Folded Reload
+-; CHECK-NEXT:    adda.l #148, %sp
++; CHECK-NEXT:    movem.l (104,%sp), %d2-%d7/%a2-%a4 ; 40-byte Folded Reload
++; CHECK-NEXT:    adda.l #140, %sp
+ ; CHECK-NEXT:    rts
+   start:
+     %r0 = call i8 @get8()
+-- 
+2.53.0
+

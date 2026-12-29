@@ -11,11 +11,18 @@ src="$root/llvm-project"
 if [[ ! -d "$src" ]]; then
   git clone --depth 1 -b "$tag" https://github.com/llvm/llvm-project.git "$src"
 fi
+# The stamp lists the patches that this checkout already has. Old versions of this
+# script left it empty after 0001 to 0007.
 stamp="$src/.git/m68k-patches-applied"
-if [[ ! -e "$stamp" ]]; then
-  git -C "$src" apply "$root"/patches/*.patch
-  touch "$stamp"
+if [[ -e "$stamp" && ! -s "$stamp" ]]; then
+  (cd "$root/patches" && ls 000[1-7]-*.patch) > "$stamp"
 fi
+for patch in "$root"/patches/*.patch; do
+  name="$(basename "$patch")"
+  grep -qxF "$name" "$stamp" 2>/dev/null && continue
+  git -C "$src" apply "$patch"
+  echo "$name" >> "$stamp"
+done
 
 cmake -G Ninja -S "$root/llvm-project/llvm" -B "$root/build" \
   -DCMAKE_BUILD_TYPE=Release \
@@ -34,4 +41,4 @@ cmake -G Ninja -S "$root/llvm-project/llvm" -B "$root/build" \
 
 ninja -C "$root/build" -j "$jobs"
 ninja -C "$root/build" install
-"$root/build-softfp.sh"
+"$root/build-runtime.sh"
