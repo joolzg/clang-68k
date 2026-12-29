@@ -53,14 +53,14 @@ in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
 |---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 22960 | -16.3% |
-| Galaga, C code only (bytes) | 64328 | 54050 | -16.0% |
-| Phoenix, code and constants (bytes) | 74548 | 70600 | -5.3% |
-| Galaga, code and constants (bytes) | 106728 | 97460 | -8.7% |
-| Phoenix, cycles per frame without key presses | 56340 | 57324 | +1.7% |
-| Galaga, cycles per frame without key presses | 116570 | 118150 | +1.4% |
-| Phoenix, cycles per frame, whole run with key presses | 86151 | 90334 | +4.9% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 168534 | +3.5% |
+| Phoenix, C code only (bytes) | 27424 | 22946 | -16.3% |
+| Galaga, C code only (bytes) | 64328 | 53804 | -16.4% |
+| Phoenix, code and constants (bytes) | 74548 | 70584 | -5.3% |
+| Galaga, code and constants (bytes) | 106728 | 97212 | -8.9% |
+| Phoenix, cycles per frame without key presses | 56340 | 57319 | +1.7% |
+| Galaga, cycles per frame without key presses | 116570 | 117862 | +1.1% |
+| Phoenix, cycles per frame, whole run with key presses | 86151 | 90226 | +4.7% |
+| Galaga, cycles per frame, whole run with key presses | 162820 | 168157 | +3.3% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
@@ -70,6 +70,21 @@ At -O1 and -O2 this clang inlines less than on other targets, and unrolls loops 
 if the code hardly grows. `-O3`, or `inline` on a function, gives speed priority.
 `-mllvm -inline-threshold=225` restores the usual limit. The games are not part of
 this repository.
+
+Code size of the 1588 programs of GCC's test suite (see below) that both compilers
+accept, for the 68000:
+
+| Size with gcc | -O2, clang compared with gcc |
+|---|---|
+| under 100 bytes | +11.6% |
+| 100 to 299 | +2.7% |
+| 300 to 999 | -9.1% |
+| 1000 and more | -12.3% |
+| All together | -7.4% |
+
+At -Os clang is 1.1% larger in total. Small functions are larger because clang
+reserves stack space for the arguments of a call and stores them there, where gcc
+pushes them, and does this even on a path without a call.
 
 ## Fixes
 
@@ -89,17 +104,18 @@ this repository.
 | 0012 | Values in the wrong stack slots when several registers are saved with one `movem`; wrong results of some comparisons (`cmp` followed by `subx` or `addx`); `__builtin_mul_overflow` missed overflows and used `mulu.l` on a 68000; arguments without a size or with an alignment above 4; crashes with stack frames over 32 KB, vector comparisons, `__builtin_return_address` and `__builtin_frame_address` |
 | 0013 | Inline assembly and `.s` files: only some instructions were known, and some gave wrong code without a message (everything after a `;` was dropped, `move.w #x,%sr` changed `%d0`, 16-bit index registers were used as 32-bit ones); `cmpi` with an operand relative to PC on the 68000 in the small code model; 32-bit displacements relative to PC in assembly for the 68020 |
 | 0014 | `__builtin_setjmp` and `__builtin_longjmp` were missing; the compiler stopped with "Cannot select" at a store like `array[2] = x` to a global array in the small code model, which is the default, and sometimes with `-fPIC` |
+| 0015 | Slow and large copies: `memcpy` and `memset` of a constant size use `move.l (a0)+,(a1)+` or a `dbra` loop up to 256 bytes (32 at an unknown address on the 68000); shorter code for words and longs at odd addresses, for a long put together from four bytes, and for `__builtin_bswap32`; the 68020 accesses unaligned data directly |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0014 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0015 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 197 of 197 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 199 of 199 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2 and -Os for 68020
-  and 68040: 80 of 80 pass.
+  and 68040: 88 of 88 pass.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
   addressing modes. All but two are accepted, `sub.b` and `subq.b` with an address
   register, which do not exist. The bytes are the same, or a longer form of the same
@@ -111,8 +127,8 @@ been submitted upstream.
 
 | | 68000 -O0 | 68000 -O2 | 68020 -O0 | 68020 -O2 |
 |---|---|---|---|---|
-| Pass | 1549 | 1552 | 1616 | 1595 |
-| Rejected by clang, mostly GCC-only extensions | 48 | 49 | 53 | 58 |
+| Pass | 1549 | 1552 | 1616 | 1600 |
+| Rejected by clang, mostly GCC-only extensions | 48 | 49 | 53 | 53 |
 | Skipped, also fails with gcc here | 88 | 89 | 23 | 34 |
 | Compiler error or crash | 0 | 0 | 0 | 0 |
 | Runs but gives a wrong result, or takes too long | 13 | 11 | 9 | 15 |

@@ -1,0 +1,1558 @@
+From ce6ea8b7bd57e800fa07f6578b4f29b282bb26ba Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:56:47 +0100
+Subject: [PATCH] [M68k] Better block copies and unaligned accesses
+
+- memcpy and memset of a constant size: a word address is good enough for
+  MOVE.L, so it is used there. Blocks that need more than 8 moves (4 at -Os)
+  are copied or filled by a DBRA loop up to 256 bytes, or 32 bytes if the
+  address may be odd on the 68000. memmove needs a register for every load
+  and is a call after 4 moves.
+- The stores of a block are scheduled with rising addresses, so that (An)+
+  can be used.
+- The 68020 and later access any address.
+- On the 68000 an unaligned word or long is read and written with word shifts
+  and SWAP in one register. The same is used for a long that a program puts
+  together from four bytes in any order. InstCombine keeps an unaligned
+  memcpy of 2, 4 or 8 bytes on the 68000, where single bytes are better than
+  an integer load and store.
+- bswap of a long is ROL.W, SWAP, ROL.W, a rotation by 16 is SWAP.
+- An any-extending load does not clear the register first.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Transforms/InstCombine/InstCombiner.h     |   4 +
+ llvm/lib/Target/M68k/M68kExpandPseudo.cpp     |  14 +
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     |  64 +++-
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     | 313 ++++++++++++++++--
+ llvm/lib/Target/M68k/M68kISelLowering.h       |  12 +-
+ llvm/lib/Target/M68k/M68kInstrCompiler.td     |  17 +-
+ llvm/lib/Target/M68k/M68kInstrData.td         |  55 ++-
+ llvm/lib/Target/M68k/M68kInstrInfo.td         |  23 +-
+ llvm/lib/Target/M68k/M68kInstrShiftRotate.td  |   5 +
+ llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp | 100 ++++--
+ llvm/lib/Target/M68k/M68kSelectionDAGInfo.h   |   6 +
+ .../InstCombine/InstCombineCalls.cpp          |   9 +
+ .../InstCombine/InstructionCombining.cpp      |   6 +
+ llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll    |   5 +-
+ llvm/test/CodeGen/M68k/Data/load-extend.ll    |   6 +-
+ llvm/test/CodeGen/M68k/Data/sext-i1.ll        |   2 -
+ llvm/test/CodeGen/M68k/block-copy.ll          | 216 ++++++++++++
+ llvm/test/CodeGen/M68k/byval-copy.ll          |  13 +-
+ llvm/test/CodeGen/M68k/multiple-return.ll     |   8 +-
+ llvm/test/CodeGen/M68k/unaligned.ll           | 195 +++++++++++
+ .../Transforms/InstCombine/M68k/lit.local.cfg |   2 +
+ .../Transforms/InstCombine/M68k/memcpy.ll     |  38 +++
+ 22 files changed, 1021 insertions(+), 92 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/block-copy.ll
+ create mode 100644 llvm/test/CodeGen/M68k/unaligned.ll
+ create mode 100644 llvm/test/Transforms/InstCombine/M68k/lit.local.cfg
+ create mode 100644 llvm/test/Transforms/InstCombine/M68k/memcpy.ll
+
+diff --git a/llvm/include/llvm/Transforms/InstCombine/InstCombiner.h b/llvm/include/llvm/Transforms/InstCombine/InstCombiner.h
+index 8f9c58606..38ae54763 100644
+--- a/llvm/include/llvm/Transforms/InstCombine/InstCombiner.h
++++ b/llvm/include/llvm/Transforms/InstCombine/InstCombiner.h
+@@ -567,6 +567,10 @@ public:
+                              bool AllowMultipleUsers = false) = 0;
+ 
+   LLVM_ABI bool isValidAddrSpaceCast(unsigned FromAS, unsigned ToAS) const;
++
++  /// Whether the target can access \p Bits at an address with this alignment.
++  LLVM_ABI bool allowsMisalignedAccess(unsigned Bits, unsigned AS,
++                                       Align Alignment) const;
+ };
+ 
+ } // namespace llvm
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index c55ca735c..9cf087071 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -256,6 +256,20 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+     ADD_SUB(SUB, xi, di, ai)
+ #undef ADD_SUB
+ 
++  case M68k::SHL32lo8:
++  case M68k::ROL32lo8: {
++    Register Reg = MI.getOperand(0).getReg();
++    Register Low = TRI->getSubReg(Reg, M68k::MxSubRegIndex16Lo);
++    BuildMI(MBB, MBBI, DL,
++            TII->get(Opcode == M68k::SHL32lo8 ? M68k::SHL16di : M68k::ROL16di),
++            Low)
++        .addReg(Low)
++        .addImm(8)
++        .addReg(Reg, RegState::Implicit)
++        .addReg(Reg, RegState::ImplicitDefine);
++    MI.eraseFromParent();
++    return true;
++  }
+   case M68k::SHL32hi:
+   case M68k::LSR32hi: {
+     Register Reg = MI.getOperand(0).getReg();
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 0bf9bf2e2..8e87643dd 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -801,8 +801,60 @@ static SDValue rotateInsteadOfShift(SDNode *N, SelectionDAG &DAG) {
+   return DAG.getNode(ISD::AND, DL, VT, Rotate, N->getOperand(1));
+ }
+ 
++/// The scheduler works from the end and puts the first of several independent
++/// stores last. Turn them around, so that the addresses go up and (An)+ can be
++/// used.
++static void sortStores(SDNode *Factor, SelectionDAG &DAG) {
++  // The loads of a memcpy are between its stores, but become a part of them.
++  SmallVector<SDValue, 16> Ops, Others;
++  SDValue LastBase;
++  int64_t LastOffset = 0;
++  unsigned GroupStart = 0;
++  auto EndGroup = [&] {
++    std::reverse(Ops.begin() + GroupStart, Ops.end());
++    GroupStart = Ops.size();
++  };
++  for (SDValue Op : Factor->ops()) {
++    auto *Store = dyn_cast<StoreSDNode>(Op);
++    if (!Store || !Store->isUnindexed()) {
++      Others.push_back(Op);
++      continue;
++    }
++    SDValue Base = Store->getBasePtr();
++    int64_t Offset = 0;
++    if (DAG.isBaseWithConstantOffset(Base)) {
++      Offset = cast<ConstantSDNode>(Base.getOperand(1))->getSExtValue();
++      Base = Base.getOperand(0);
++    }
++    // The address of the stack does not change.
++    bool IsStack =
++        Base.getOpcode() == ISD::FrameIndex ||
++        (Base.getOpcode() == ISD::CopyFromReg &&
++         cast<RegisterSDNode>(Base.getOperand(1))->getReg() == M68k::SP);
++    if (IsStack || Base != LastBase || Offset <= LastOffset)
++      EndGroup();
++    LastBase = Base;
++    LastOffset = Offset;
++    Ops.push_back(Op);
++  }
++  EndGroup();
++  if (Ops.size() < 2)
++    return;
++  Ops.append(Others);
++  DAG.UpdateNodeOperands(Factor, Ops);
++}
++
+ void M68kDAGToDAGISel::PreprocessISelDAG() {
+-  if (OptLevel == CodeGenOptLevel::None || Subtarget->atLeastM68020())
++  if (OptLevel == CodeGenOptLevel::None)
++    return;
++  SmallVector<SDNode *, 16> Factors;
++  for (SDNode &N : CurDAG->allnodes())
++    if (N.getOpcode() == ISD::TokenFactor && !N.use_empty())
++      Factors.push_back(&N);
++  for (SDNode *N : Factors)
++    sortStores(N, *CurDAG);
++
++  if (Subtarget->atLeastM68020())
+     return;
+   bool Changed = false;
+   for (SelectionDAG::allnodes_iterator I = CurDAG->allnodes_begin();
+@@ -851,6 +903,16 @@ void M68kDAGToDAGISel::Select(SDNode *Node) {
+   case M68kISD::GLOBAL_BASE_REG:
+     ReplaceNode(Node, getGlobalBaseReg());
+     return;
++
++  case M68kISD::INSERT_LOW: {
++    SDValue Low = Node->getOperand(1);
++    unsigned Index = Low.getValueType() == MVT::i8 ? M68k::MxSubRegIndex8Lo
++                                                   : M68k::MxSubRegIndex16Lo;
++    SDValue Res = CurDAG->getTargetInsertSubreg(
++        Index, DL, Node->getValueType(0), Node->getOperand(0), Low);
++    ReplaceNode(Node, Res.getNode());
++    return;
++  }
+   }
+ 
+   SelectCode(Node);
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index ab37d3717..b33b662e7 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -85,7 +85,7 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+     setOperationAction({ISD::MUL, ISD::SDIV, ISD::UDIV}, MVT::i32, Legal);
+   else
+     setOperationAction({ISD::MUL, ISD::SDIV, ISD::UDIV}, MVT::i32, LibCall);
+-  setTargetDAGCombine({ISD::MUL, ISD::SETCC});
++  setTargetDAGCombine({ISD::MUL, ISD::SETCC, ISD::LOAD, ISD::STORE, ISD::OR});
+   setOperationAction(ISD::MUL, MVT::i64, LibCall);
+ 
+   for (auto OP :
+@@ -141,7 +141,7 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+   }
+ 
+   for (auto VT : {MVT::i8, MVT::i16, MVT::i32}) {
+-    setOperationAction(ISD::BSWAP, VT, Expand);
++    setOperationAction(ISD::BSWAP, VT, VT == MVT::i32 ? Legal : Expand);
+     setOperationAction(ISD::CTTZ, VT, Expand);
+     setOperationAction(ISD::CTLZ, VT, Expand);
+     setOperationAction(ISD::CTPOP, VT, Expand);
+@@ -199,6 +199,9 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+       {MVT::i8, MVT::i16, MVT::i32}, LibCall);
+ 
+   setMinFunctionAlignment(Align(2));
++
++  // It needs a register for every load.
++  MaxStoresPerMemmove = 4;
+ }
+ 
+ TargetLoweringBase::AtomicExpansionKind
+@@ -1683,6 +1686,15 @@ bool M68kTargetLowering::isTruncateFree(EVT From, EVT To) const {
+          From.bitsLE(MVT::i32) && From.bitsGT(To);
+ }
+ 
++bool M68kTargetLowering::allowsMisalignedMemoryAccesses(
++    EVT VT, unsigned AddrSpace, Align Alignment, MachineMemOperand::Flags Flags,
++    unsigned *Fast) const {
++  if (Fast)
++    *Fast = 0;
++  return VT.isSimple() && VT.isScalarInteger() &&
++         (Alignment >= Align(2) || VT == MVT::i8 || Subtarget.atLeastM68020());
++}
++
+ bool M68kTargetLowering::decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                                                 SDValue C) const {
+   // Shifts and add instructions in M68000 and M68010 support
+@@ -3484,7 +3496,8 @@ M68kTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
+   case M68k::EH_SJLJ_SETJMP:
+     return EmitSetJmp(MI, BB);
+   case M68k::COPY_LOOP:
+-    return EmitCopyLoop(MI, BB);
++  case M68k::FILL_LOOP:
++    return EmitBlockLoop(MI, BB);
+   }
+ }
+ 
+@@ -3569,13 +3582,17 @@ MachineBasicBlock *M68kTargetLowering::EmitSetJmp(MachineInstr &MI,
+ 
+ /// The later passes change the loop to MOVE (An)+,(Am)+ and DBRA.
+ MachineBasicBlock *
+-M68kTargetLowering::EmitCopyLoop(MachineInstr &MI,
+-                                 MachineBasicBlock *BB) const {
++M68kTargetLowering::EmitBlockLoop(MachineInstr &MI,
++                                  MachineBasicBlock *BB) const {
+   const TargetInstrInfo *TII = Subtarget.getInstrInfo();
+   const DebugLoc &DL = MI.getDebugLoc();
+   MachineFunction &MF = *BB->getParent();
+   MachineRegisterInfo &MRI = MF.getRegInfo();
+-  int64_t Count = MI.getOperand(2).getImm(), Size = MI.getOperand(3).getImm();
++  bool IsCopy = MI.getOpcode() == M68k::COPY_LOOP;
++  // The results: the addresses after the loop
++  unsigned NumDefs = IsCopy ? 2 : 1;
++  int64_t Count = MI.getOperand(NumDefs + 2).getImm();
++  int64_t Size = MI.getOperand(NumDefs + 3).getImm();
+   // DBRA has a 16-bit counter, and ends after 0.
+   bool IsShort = Count <= 0x10000;
+ 
+@@ -3598,21 +3615,24 @@ M68kTargetLowering::EmitCopyLoop(MachineInstr &MI,
+   const TargetRegisterClass *DR =
+       IsShort ? &M68k::DR16RegClass : &M68k::DR32RegClass;
+   Register StartDst = MRI.createVirtualRegister(AR);
+-  Register StartSrc = MRI.createVirtualRegister(AR);
+   Register StartCount = MRI.createVirtualRegister(DR);
+   BuildMI(*BB, MI, DL, TII->get(TargetOpcode::COPY), StartDst)
+-      .add(MI.getOperand(0));
+-  BuildMI(*BB, MI, DL, TII->get(TargetOpcode::COPY), StartSrc)
+-      .add(MI.getOperand(1));
+-  BuildMI(*BB, MI, DL, TII->get(IsShort ? M68k::MOV16di : M68k::MOV32di),
+-          StartCount)
+-      .addImm(IsShort ? SignExtend64<16>(Count - 1) : Count);
++      .add(MI.getOperand(NumDefs));
++  if (Count <= 128) {
++    // A MOVEQ; the loop does not read the upper half.
++    Register Long = MRI.createVirtualRegister(&M68k::DR32RegClass);
++    BuildMI(*BB, MI, DL, TII->get(M68k::MOVQ), Long).addImm(Count - 1);
++    BuildMI(*BB, MI, DL, TII->get(TargetOpcode::COPY), StartCount)
++        .addReg(Long, RegState{}, M68k::MxSubRegIndex16Lo);
++  } else {
++    BuildMI(*BB, MI, DL, TII->get(IsShort ? M68k::MOV16di : M68k::MOV32di),
++            StartCount)
++        .addImm(IsShort ? SignExtend64<16>(Count - 1) : Count);
++  }
+ 
+   Register Dst = MRI.createVirtualRegister(AR);
+-  Register Src = MRI.createVirtualRegister(AR);
+   Register Counter = MRI.createVirtualRegister(DR);
+-  Register NextDst = MRI.createVirtualRegister(AR);
+-  Register NextSrc = MRI.createVirtualRegister(AR);
++  Register NextDst = MI.getOperand(0).getReg();
+   Register NextCounter = MRI.createVirtualRegister(DR);
+   auto Phi = [&](Register Reg, Register Start, Register Step) {
+     BuildMI(Loop, DL, TII->get(TargetOpcode::PHI), Reg)
+@@ -3622,15 +3642,28 @@ M68kTargetLowering::EmitCopyLoop(MachineInstr &MI,
+         .addMBB(Loop);
+   };
+   Phi(Dst, StartDst, NextDst);
+-  Phi(Src, StartSrc, NextSrc);
+   Phi(Counter, StartCount, NextCounter);
+-  BuildMI(Loop, DL,
+-          TII->get(Size == 4   ? M68k::MOV32jj
+-                   : Size == 2 ? M68k::MOV16jj
+-                               : M68k::MOV8jj))
+-      .addReg(Dst)
+-      .addReg(Src);
+-  BuildMI(Loop, DL, TII->get(M68k::ADD32ai), NextSrc).addReg(Src).addImm(Size);
++  if (IsCopy) {
++    Register StartSrc = MRI.createVirtualRegister(AR);
++    Register Src = MRI.createVirtualRegister(AR);
++    Register NextSrc = MI.getOperand(1).getReg();
++    BuildMI(*BB, MI, DL, TII->get(TargetOpcode::COPY), StartSrc)
++        .add(MI.getOperand(NumDefs + 1));
++    Phi(Src, StartSrc, NextSrc);
++    BuildMI(Loop, DL, TII->get(Size == 4 ? M68k::MOV32jj : M68k::MOV8jj))
++        .addReg(Dst)
++        .addReg(Src);
++    BuildMI(Loop, DL, TII->get(M68k::ADD32ai), NextSrc)
++        .addReg(Src)
++        .addImm(Size);
++  } else {
++    // The value is used in every round.
++    Register Value = MI.getOperand(NumDefs + 1).getReg();
++    MRI.clearKillFlags(Value);
++    BuildMI(Loop, DL, TII->get(Size == 4 ? M68k::MOV32jd : M68k::MOV8jd))
++        .addReg(Dst)
++        .addReg(Value, RegState{}, Size == 4 ? 0 : M68k::MxSubRegIndex8Lo);
++  }
+   BuildMI(Loop, DL, TII->get(M68k::ADD32ai), NextDst).addReg(Dst).addImm(Size);
+   BuildMI(Loop, DL, TII->get(IsShort ? M68k::SUB16di : M68k::SUB32di),
+           NextCounter)
+@@ -3981,12 +4014,34 @@ static SDValue expandMULByConstant(SDValue X, uint32_t C, const SDLoc &DL,
+   return Sum;
+ }
+ 
++/// Two bytes or words in a register, the upper one first.
++static SDValue joinHalves(SDValue Hi, SDValue Lo, MVT VT, const SDLoc &DL,
++                          SelectionDAG &DAG) {
++  unsigned Half = VT.getSizeInBits() / 2;
++  return DAG.getNode(ISD::OR, DL, VT,
++                     DAG.getNode(ISD::SHL, DL, VT,
++                                 DAG.getNode(ISD::ANY_EXTEND, DL, VT, Hi),
++                                 DAG.getShiftAmountConstant(Half, VT, DL)),
++                     DAG.getNode(ISD::ZERO_EXTEND, DL, VT, Lo));
++}
++
+ static SDValue combineMUL(SDNode *N, SelectionDAG &DAG,
+                           const M68kSubtarget &Subtarget) {
+-  if (N->getValueType(0) != MVT::i32 || Subtarget.atLeastM68020())
+-    return SDValue();
+   SDValue A = N->getOperand(0), B = N->getOperand(1);
+   SDLoc DL(N);
++  // memset copies a byte into all bytes this way.
++  EVT VT = N->getValueType(0);
++  auto *Factor = dyn_cast<ConstantSDNode>(B);
++  if (Factor && (VT == MVT::i16 || VT == MVT::i32) &&
++      Factor->getAPIntValue().isSplat(8) &&
++      (Factor->getZExtValue() & 0xff) == 1 &&
++      DAG.computeKnownBits(A).countMaxActiveBits() <= 8) {
++    SDValue Byte = DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, A);
++    SDValue Word = joinHalves(Byte, Byte, MVT::i16, DL, DAG);
++    return VT == MVT::i16 ? Word : joinHalves(Word, Word, MVT::i32, DL, DAG);
++  }
++  if (VT != MVT::i32 || Subtarget.atLeastM68020())
++    return SDValue();
+   if (DAG.computeKnownBits(A).countMinLeadingZeros() >= 16 &&
+       DAG.computeKnownBits(B).countMinLeadingZeros() >= 16)
+     return DAG.getNode(M68kISD::MULU16, DL, MVT::i32, A, B);
+@@ -3998,6 +4053,206 @@ static SDValue combineMUL(SDNode *N, SelectionDAG &DAG,
+   return SDValue();
+ }
+ 
++/// The low byte or word of a value whose upper half does not matter.
++static SDValue getLowPart(SDValue V, MVT VT, const SDLoc &DL,
++                          SelectionDAG &DAG) {
++  // Nothing has to clear the upper half of a loaded value.
++  auto *Load = dyn_cast<LoadSDNode>(V);
++  if (!Load || Load->getExtensionType() == ISD::NON_EXTLOAD ||
++      Load->getMemoryVT() != VT || !Load->isUnindexed() || !V.hasOneUse())
++    return DAG.getNode(ISD::TRUNCATE, DL, VT, V);
++  SDValue New = DAG.getLoad(VT, DL, Load->getChain(), Load->getBasePtr(),
++                            Load->getMemOperand());
++  DAG.ReplaceAllUsesOfValueWith(SDValue(Load, 1), New.getValue(1));
++  return New;
++}
++
++/// Find the values that make up the four bytes of a long, the lowest one first.
++/// The lowest bit of \p V is bit \p Pos of it, and its bits from \p End on are
++/// not used.
++static bool findBytes(SDValue V, unsigned Pos, unsigned End, SDValue *Bytes) {
++  unsigned Bits = V.getValueSizeInBits();
++  End = std::min(End, Pos + Bits);
++  if (V.hasOneUse() || Pos + Bits == 32) {
++    switch (V.getOpcode()) {
++    case ISD::OR:
++      return findBytes(V.getOperand(0), Pos, End, Bytes) &&
++             findBytes(V.getOperand(1), Pos, End, Bytes);
++    case ISD::SHL:
++      if (!isa<ConstantSDNode>(V.getOperand(1)) ||
++          V.getConstantOperandVal(1) >= Bits)
++        return false;
++      return findBytes(V.getOperand(0), Pos + V.getConstantOperandVal(1), End,
++                       Bytes);
++    case ISD::ANY_EXTEND:
++      if (Pos + V.getOperand(0).getValueSizeInBits() < End)
++        return false;
++      [[fallthrough]];
++    case ISD::ZERO_EXTEND:
++      if (V.getOperand(0).getValueType() == MVT::i16)
++        return findBytes(V.getOperand(0), Pos, End, Bytes);
++      break;
++    case M68kISD::INSERT_LOW:
++      if (V.getOperand(0).getOpcode() != ISD::SHL ||
++          V.getOperand(1).getValueType() != MVT::i8)
++        return false;
++      return findBytes(V.getOperand(0), Pos, End, Bytes) &&
++             findBytes(V.getOperand(1), Pos, End, Bytes);
++    default:
++      break;
++    }
++  }
++  if (Pos % 8 || Pos + 8 > End || Bytes[Pos / 8] || isa<ConstantSDNode>(V))
++    return false;
++  // Only a byte that needs no other instruction is better this way.
++  auto *Load = dyn_cast<LoadSDNode>(V);
++  bool IsByte =
++      V.getValueType() == MVT::i8 ||
++      (V.getOpcode() == ISD::ZERO_EXTEND &&
++       V.getOperand(0).getValueType() == MVT::i8) ||
++      (Load && V.hasOneUse() && Load->getMemoryVT() == MVT::i8 &&
++       (Load->getExtensionType() == ISD::ZEXTLOAD ||
++        (Load->getExtensionType() == ISD::EXTLOAD && Pos + 8 >= End))) ||
++      (V.getOpcode() == ISD::ANY_EXTEND && Pos + 8 >= End &&
++       V.getOperand(0).getValueType() == MVT::i8);
++  if (!IsByte)
++    return false;
++  Bytes[Pos / 8] = V;
++  return true;
++}
++
++/// Joining two halves only has to replace the lower half of a register.
++static SDValue combineOR(SDNode *N, SelectionDAG &DAG,
++                         TargetLowering::DAGCombinerInfo &DCI) {
++  EVT VT = N->getValueType(0);
++  if (!DCI.isAfterLegalizeDAG() || (VT != MVT::i16 && VT != MVT::i32))
++    return SDValue();
++  SDLoc DL(N);
++
++  SDValue Bytes[4];
++  if (VT == MVT::i32 && findBytes(SDValue(N, 0), 0, 32, Bytes) && Bytes[0] &&
++      Bytes[1] && Bytes[2] && Bytes[3]) {
++    for (SDValue &Byte : Bytes)
++      Byte = getLowPart(Byte, MVT::i8, DL, DAG);
++    SDValue V = DAG.getNode(ISD::ANY_EXTEND, DL, VT, Bytes[3]);
++    auto Insert = [&](SDValue Byte) {
++      V = DAG.getNode(M68kISD::INSERT_LOW, DL, VT, V, Byte);
++    };
++    V = DAG.getNode(M68kISD::SHL_LOW8, DL, VT, V);
++    Insert(Bytes[2]);
++    V = DAG.getNode(ISD::ROTL, DL, VT, V,
++                    DAG.getShiftAmountConstant(16, VT, DL));
++    Insert(Bytes[1]);
++    V = DAG.getNode(M68kISD::SHL_LOW8, DL, VT, V);
++    Insert(Bytes[0]);
++    return V;
++  }
++
++  unsigned Half = VT.getSizeInBits() / 2;
++  for (unsigned I : {0, 1}) {
++    SDValue Hi = N->getOperand(I), Lo = N->getOperand(1 - I);
++    if (Hi.getOpcode() != ISD::SHL || !Hi.hasOneUse() ||
++        !isa<ConstantSDNode>(Hi.getOperand(1)) ||
++        Hi.getConstantOperandVal(1) != Half || isa<ConstantSDNode>(Lo) ||
++        DAG.computeKnownBits(Lo).countMaxActiveBits() > Half)
++      continue;
++    Lo = getLowPart(Lo, MVT::getIntegerVT(Half), DL, DAG);
++    if (VT == MVT::i32)
++      Hi = DAG.getNode(ISD::ROTL, DL, VT, Hi.getOperand(0),
++                       DAG.getShiftAmountConstant(16, VT, DL));
++    return DAG.getNode(M68kISD::INSERT_LOW, DL, VT, Hi, Lo);
++  }
++  return SDValue();
++}
++
++/// The 68000 has no access to a word or long at an odd address. The generic
++/// code does everything with 32 bits, where shifts are slow.
++static bool isOddAccess(const LSBaseSDNode *N, const M68kSubtarget &Subtarget) {
++  EVT VT = N->getMemoryVT();
++  return !Subtarget.atLeastM68020() && N->isUnindexed() &&
++         N->getAlign() < Align(2) && (VT == MVT::i16 || VT == MVT::i32);
++}
++
++static SDValue combineLOAD(SDNode *N, SelectionDAG &DAG,
++                           TargetLowering::DAGCombinerInfo &DCI,
++                           const M68kSubtarget &Subtarget) {
++  auto *Load = cast<LoadSDNode>(N);
++  EVT VT = Load->getValueType(0);
++  if (!isOddAccess(Load, Subtarget) || (VT != MVT::i16 && VT != MVT::i32))
++    return SDValue();
++  SDLoc DL(N);
++  // In this order, to use (An)+.
++  SmallVector<SDValue, 4> Bytes;
++  SDValue Chain = Load->getChain();
++  for (unsigned I = 0, E = Load->getMemoryVT().getStoreSize(); I != E; ++I) {
++    SDValue Byte = DAG.getLoad(
++        MVT::i8, DL, Chain,
++        DAG.getObjectPtrOffset(DL, Load->getBasePtr(), TypeSize::getFixed(I)),
++        Load->getPointerInfo().getWithOffset(I), Align(1),
++        Load->getMemOperand()->getFlags(), Load->getAAInfo());
++    Bytes.push_back(Byte);
++    Chain = Byte.getValue(1);
++  }
++  SDValue Value = joinHalves(Bytes[0], Bytes[1], MVT::i16, DL, DAG);
++  if (Bytes.size() == 4)
++    Value = joinHalves(Value, joinHalves(Bytes[2], Bytes[3], MVT::i16, DL, DAG),
++                       MVT::i32, DL, DAG);
++  if (Value.getValueType() != VT)
++    Value =
++        DAG.getNode(ISD::getExtForLoadExtType(false, Load->getExtensionType()),
++                    DL, VT, Value);
++  return DCI.CombineTo(N, Value, Chain);
++}
++
++static SDValue combineSTORE(SDNode *N, SelectionDAG &DAG,
++                            const M68kSubtarget &Subtarget) {
++  auto *Store = cast<StoreSDNode>(N);
++  SDValue Value = Store->getValue();
++  EVT VT = Value.getValueType();
++  if (!isOddAccess(Store, Subtarget) || (VT != MVT::i16 && VT != MVT::i32))
++    return SDValue();
++  SDLoc DL(N);
++  if (auto *C = dyn_cast<ConstantSDNode>(Value)) {
++    SDValue Chain = Store->getChain();
++    unsigned Size = Store->getMemoryVT().getStoreSize();
++    for (unsigned I = 0; I != Size; ++I)
++      Chain = DAG.getStore(
++          Chain, DL,
++          DAG.getConstant(C->getAPIntValue().extractBits(8, 8 * (Size - 1 - I)),
++                          DL, MVT::i8),
++          DAG.getObjectPtrOffset(DL, Store->getBasePtr(),
++                                 TypeSize::getFixed(I)),
++          Store->getPointerInfo().getWithOffset(I), Align(1),
++          Store->getMemOperand()->getFlags(), Store->getAAInfo());
++    return Chain;
++  }
++  // The lowest byte is first in the register and last in memory.
++  SDValue Chain = Store->getChain();
++  unsigned Offset = Store->getMemoryVT().getStoreSize();
++  auto StoreWord = [&](SDValue Word) {
++    SDValue Upper = DAG.getNode(ISD::SRL, DL, MVT::i16, Word,
++                                DAG.getShiftAmountConstant(8, MVT::i16, DL));
++    for (SDValue Part : {Word, Upper}) {
++      --Offset;
++      Chain =
++          DAG.getStore(Chain, DL, DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, Part),
++                       DAG.getObjectPtrOffset(DL, Store->getBasePtr(),
++                                              TypeSize::getFixed(Offset)),
++                       Store->getPointerInfo().getWithOffset(Offset), Align(1),
++                       Store->getMemOperand()->getFlags(), Store->getAAInfo());
++    }
++  };
++  bool IsLong = Offset == 4;
++  StoreWord(DAG.getAnyExtOrTrunc(Value, DL, MVT::i16));
++  // A SWAP; the generic code would make a slow shift by 24 of a right shift.
++  if (IsLong)
++    StoreWord(
++        DAG.getNode(ISD::TRUNCATE, DL, MVT::i16,
++                    DAG.getNode(ISD::ROTL, DL, MVT::i32, Value,
++                                DAG.getShiftAmountConstant(16, MVT::i32, DL))));
++  return Chain;
++}
++
+ /// Compare the lower part if the upper part of both operands is only a zero or
+ /// sign extension.
+ static SDValue combineSETCC(SDNode *N, SelectionDAG &DAG,
+@@ -4045,6 +4300,12 @@ SDValue M68kTargetLowering::PerformDAGCombine(SDNode *N,
+     return combineMUL(N, DAG, Subtarget);
+   case ISD::SETCC:
+     return combineSETCC(N, DAG, DCI);
++  case ISD::OR:
++    return combineOR(N, DAG, DCI);
++  case ISD::LOAD:
++    return combineLOAD(N, DAG, DCI, Subtarget);
++  case ISD::STORE:
++    return combineSTORE(N, DAG, Subtarget);
+   case M68kISD::SUBX:
+     return combineSUBX(N, DAG);
+   case M68kISD::ADDX:
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index 5a5a31830..9d1a8f367 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -236,8 +236,16 @@ private:
+   bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                               SDValue C) const override;
+ 
+-  MachineBasicBlock *EmitCopyLoop(MachineInstr &MI,
+-                                  MachineBasicBlock *BB) const;
++  /// The 68020 and later access any address; the 68000 only needs an even one
++  /// for a word and for a long.
++  bool allowsMisalignedMemoryAccesses(EVT VT, unsigned AddrSpace,
++                                      Align Alignment,
++                                      MachineMemOperand::Flags Flags,
++                                      unsigned *Fast) const override;
++
++  /// COPY_LOOP and FILL_LOOP.
++  MachineBasicBlock *EmitBlockLoop(MachineInstr &MI,
++                                   MachineBasicBlock *BB) const;
+   MachineBasicBlock *EmitSetJmp(MachineInstr &MI, MachineBasicBlock *BB) const;
+   MachineBasicBlock *EmitLoweredSelect(MachineInstr &I,
+                                        MachineBasicBlock *MBB) const;
+diff --git a/llvm/lib/Target/M68k/M68kInstrCompiler.td b/llvm/lib/Target/M68k/M68kInstrCompiler.td
+index c6d544626..f87b274c8 100644
+--- a/llvm/lib/Target/M68k/M68kInstrCompiler.td
++++ b/llvm/lib/Target/M68k/M68kInstrCompiler.td
+@@ -65,12 +65,19 @@ def CMOV8d  : MxCMove<MxType8d>;
+ def CMOV16d : MxCMove<MxType16d>;
+ def CMOV32r : MxCMove<MxType32r>;
+ 
+-// A copy of constant size where a call is not possible, e.g. of an argument.
++// Copies and fills of constant size that are too long for single moves.
+ let usesCustomInserter = 1, Defs = [CCR], mayLoad = 1, mayStore = 1 in
+ def COPY_LOOP
+-    : MxPseudo<(outs),
++    : MxPseudo<(outs MxARD32:$dstend, MxARD32:$srcend),
+                (ins MxARD32:$dst, MxARD32:$src, i32imm:$count, i32imm:$size),
+-               [(MxCopyLoop i32:$dst, i32:$src, timm:$count, timm:$size)]>;
++               [(set i32:$dstend, i32:$srcend,
++                     (MxCopyLoop i32:$dst, i32:$src, timm:$count, timm:$size))]>;
++let usesCustomInserter = 1, Defs = [CCR], mayStore = 1 in
++def FILL_LOOP
++    : MxPseudo<(outs MxARD32:$dstend),
++               (ins MxARD32:$dst, MxDRD32:$value, i32imm:$count, i32imm:$size),
++               [(set i32:$dstend,
++                     (MxFillLoop i32:$dst, i32:$value, timm:$count, timm:$size))]>;
+ 
+ 
+ let hasSideEffects = 1, isNotDuplicable = 1 in {
+@@ -153,3 +160,7 @@ let Defs = [SP, CCR], Uses = [SP] in
+ let usesCustomInserter = 1 in
+ def SALLOCA : MxPseudo<(outs MxARD32:$dst), (ins MxARD32:$size),
+                        [(set iPTR:$dst, (MxSegAlloca iPTR:$size))]>;
++
++def : Pat<(rotl i32:$src, (i32 16)), (SWAP32d $src)>;
++def : Pat<(rotr i32:$src, (i32 16)), (SWAP32d $src)>;
++def : Pat<(bswap i32:$src), (ROL32lo8 (SWAP32d (ROL32lo8 $src)))>;
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 53bde0372..4b2e0a71d 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -813,27 +813,47 @@ def: Pat<(or MxLowZero16i32:$hi, (i32 (zext i16:$src))),
+ // i16 <- anyext i8
+ def: Pat<(i16 (anyext i8:$src)), (MOVXd16d8 MxDRD8:$src)>;
+ def: Pat<(MxExtLoadi16i8 MxCP_ARI:$src),
+-          (EXTRACT_SUBREG (MOVZXd32j8 MxARI8:$src), MxSubRegIndex16Lo)>;
++         (INSERT_SUBREG (i16 (IMPLICIT_DEF)), (MOV8dj MxARI8:$src),
++                        MxSubRegIndex8Lo)>;
+ def: Pat<(MxExtLoadi16i8 MxCP_ARID:$src),
+-          (EXTRACT_SUBREG (MOVZXd32p8 MxARID8:$src), MxSubRegIndex16Lo)>;
++         (INSERT_SUBREG (i16 (IMPLICIT_DEF)), (MOV8dp MxARID8:$src),
++                        MxSubRegIndex8Lo)>;
+ def: Pat<(MxExtLoadi16i8 MxCP_ARII:$src),
+-          (EXTRACT_SUBREG (MOVZXd32f8 MxARII8:$src), MxSubRegIndex16Lo)>;
++         (INSERT_SUBREG (i16 (IMPLICIT_DEF)), (MOV8df MxARII8:$src),
++                        MxSubRegIndex8Lo)>;
+ def: Pat<(MxExtLoadi16i8 MxCP_PCD:$src),
+-          (EXTRACT_SUBREG (MOVZXd32q8 MxPCD8:$src), MxSubRegIndex16Lo)>;
++         (INSERT_SUBREG (i16 (IMPLICIT_DEF)), (MOV8dq MxPCD8:$src),
++                        MxSubRegIndex8Lo)>;
+ 
+ // i32 <- anyext i8
+ def: Pat<(i32 (anyext i8:$src)), (MOVXd32d8 MxDRD8:$src)>;
+-def: Pat<(MxExtLoadi32i8 MxCP_ARI :$src), (MOVZXd32j8 MxARI8 :$src)>;
+-def: Pat<(MxExtLoadi32i8 MxCP_ARID:$src), (MOVZXd32p8 MxARID8:$src)>;
+-def: Pat<(MxExtLoadi32i8 MxCP_ARII:$src), (MOVZXd32f8 MxARII8:$src)>;
+-def: Pat<(MxExtLoadi32i8 MxCP_PCD:$src), (MOVZXd32q8 MxPCD8:$src)>;
++def: Pat<(MxExtLoadi32i8 MxCP_ARI:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV8dj MxARI8:$src),
++                        MxSubRegIndex8Lo)>;
++def: Pat<(MxExtLoadi32i8 MxCP_ARID:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV8dp MxARID8:$src),
++                        MxSubRegIndex8Lo)>;
++def: Pat<(MxExtLoadi32i8 MxCP_ARII:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV8df MxARII8:$src),
++                        MxSubRegIndex8Lo)>;
++def: Pat<(MxExtLoadi32i8 MxCP_PCD:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV8dq MxPCD8:$src),
++                        MxSubRegIndex8Lo)>;
+ 
+ // i32 <- anyext i16
+ def: Pat<(i32 (anyext i16:$src)), (MOVXd32d16 MxDRD16:$src)>;
+-def: Pat<(MxExtLoadi32i16 MxCP_ARI :$src), (MOVZXd32j16 MxARI16 :$src)>;
+-def: Pat<(MxExtLoadi32i16 MxCP_ARID:$src), (MOVZXd32p16 MxARID16:$src)>;
+-def: Pat<(MxExtLoadi32i16 MxCP_ARII:$src), (MOVZXd32f16 MxARII16:$src)>;
+-def: Pat<(MxExtLoadi32i16 MxCP_PCD:$src), (MOVZXd32q16 MxPCD16:$src)>;
++def: Pat<(MxExtLoadi32i16 MxCP_ARI:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV16rj MxARI16:$src),
++                        MxSubRegIndex16Lo)>;
++def: Pat<(MxExtLoadi32i16 MxCP_ARID:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV16rp MxARID16:$src),
++                        MxSubRegIndex16Lo)>;
++def: Pat<(MxExtLoadi32i16 MxCP_ARII:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV16rf MxARII16:$src),
++                        MxSubRegIndex16Lo)>;
++def: Pat<(MxExtLoadi32i16 MxCP_PCD:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV16rq MxPCD16:$src),
++                        MxSubRegIndex16Lo)>;
+ 
+ // absolute addresses
+ def: Pat<(MxSExtLoadi16i8 MxCP_AL:$src),
+@@ -845,9 +865,14 @@ def: Pat<(MxZExtLoadi16i8 MxCP_AL:$src),
+ def: Pat<(MxZExtLoadi32i8 MxCP_AL:$src), (MOVZXd32b8 MxAL8:$src)>;
+ def: Pat<(MxZExtLoadi32i16 MxCP_AL:$src), (MOVZXd32b16 MxAL16:$src)>;
+ def: Pat<(MxExtLoadi16i8 MxCP_AL:$src),
+-          (EXTRACT_SUBREG (MOVZXd32b8 MxAL8:$src), MxSubRegIndex16Lo)>;
+-def: Pat<(MxExtLoadi32i8 MxCP_AL:$src), (MOVZXd32b8 MxAL8:$src)>;
+-def: Pat<(MxExtLoadi32i16 MxCP_AL:$src), (MOVZXd32b16 MxAL16:$src)>;
++         (INSERT_SUBREG (i16 (IMPLICIT_DEF)), (MOV8db MxAL8:$src),
++                        MxSubRegIndex8Lo)>;
++def: Pat<(MxExtLoadi32i8 MxCP_AL:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV8db MxAL8:$src),
++                        MxSubRegIndex8Lo)>;
++def: Pat<(MxExtLoadi32i16 MxCP_AL:$src),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV16rb MxAL16:$src),
++                        MxSubRegIndex16Lo)>;
+ 
+ // trunc patterns
+ def : Pat<(i16 (trunc i32:$src)),
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index 319c91aa8..1dadacf5c 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -165,11 +165,28 @@ def MxLongJmp : SDNode<"M68kISD::EH_SJLJ_LONGJMP",
+                        SDTypeProfile<0, 1, [SDTCisVT<0, i32>]>,
+                        [SDNPHasChain, SDNPMayLoad, SDNPSideEffect]>;
+ 
+-// Copy loop: destination, source, number of elements, bytes per element
++// Shift the lower word left by 8, keep the upper one.
++def MxShlLow8 : SDNode<"M68kISD::SHL_LOW8",
++                       SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>>;
++
++// Copy loop: destination, source, number of elements, bytes per element. The
++// results are the addresses after the last element.
+ def MxCopyLoop : SDNode<"M68kISD::COPY_LOOP",
+-                        SDTypeProfile<0, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
+-                                             SDTCisVT<2, i32>, SDTCisVT<3, i32>]>,
++                        SDTypeProfile<2, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
++                                             SDTCisVT<2, i32>, SDTCisVT<3, i32>,
++                                             SDTCisVT<4, i32>, SDTCisVT<5, i32>]>,
+                         [SDNPHasChain, SDNPMayLoad, SDNPMayStore]>;
++// The same with a value in place of the source address
++def MxFillLoop : SDNode<"M68kISD::FILL_LOOP",
++                        SDTypeProfile<1, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
++                                             SDTCisVT<2, i32>, SDTCisVT<3, i32>,
++                                             SDTCisVT<4, i32>]>,
++                        [SDNPHasChain, SDNPMayStore]>;
++
++// Replace the low byte or word of the first operand.
++def MxInsertLow : SDNode<"M68kISD::INSERT_LOW",
++                         SDTypeProfile<1, 2, [SDTCisSameAs<0, 1>, SDTCisInt<0>,
++                                              SDTCisOpSmallerThanOp<2, 1>]>>;
+ 
+ def MxBrCond  : SDNode<"M68kISD::BRCOND",      MxSDT_BrCond, [SDNPHasChain]>;
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrShiftRotate.td b/llvm/lib/Target/M68k/M68kInstrShiftRotate.td
+index 47aaad88e..bb1ee0f7e 100644
+--- a/llvm/lib/Target/M68k/M68kInstrShiftRotate.td
++++ b/llvm/lib/Target/M68k/M68kInstrShiftRotate.td
+@@ -94,6 +94,11 @@ multiclass MxSROp<string MN, SDNode NODE, bit RODI, bits<2> ROOP> {
+ let Defs = [CCR], Constraints = "$src = $dst" in {
+ def SHL32hi : MxPseudo<(outs MxDRD32:$dst), (ins MxDRD32:$src)>; // swap, clr.w
+ def LSR32hi : MxPseudo<(outs MxDRD32:$dst), (ins MxDRD32:$src)>; // clr.w, swap
++// LSL.W #8, which keeps the upper word
++def SHL32lo8 : MxPseudo<(outs MxDRD32:$dst), (ins MxDRD32:$src),
++                        [(set i32:$dst, (MxShlLow8 i32:$src))]>;
++// ROL.W #8
++def ROL32lo8 : MxPseudo<(outs MxDRD32:$dst), (ins MxDRD32:$src)>;
+ }
+ 
+ defm SHL : MxSROp<"lsl", shl, MxRODI_L, MxROOP_LS>;
+diff --git a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp
+index 38c719ea3..82bcc1f7f 100644
+--- a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.cpp
+@@ -7,6 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "M68kSelectionDAGInfo.h"
++#include "M68kSubtarget.h"
+ #include "llvm/CodeGen/SelectionDAG.h"
+ 
+ #define GET_SDNODE_DESC
+@@ -32,34 +33,60 @@ void M68kSelectionDAGInfo::verifyTargetNode(const SelectionDAG &DAG,
+   SelectionDAGGenTargetInfo::verifyTargetNode(DAG, N);
+ }
+ 
++/// How to copy or fill a block of constant size that needs more single moves
++/// than the generic code makes.
++struct BlockPlan {
++  enum { Call, Moves, Loop } Kind;
++  unsigned Unit = 1;  // Bytes per round
++  uint64_t Count = 0; // Rounds
++};
++
++static BlockPlan planBlock(SDValue Size, Align Alignment, bool AlwaysInline,
++                           const SelectionDAG &DAG) {
++  auto *ConstantSize = dyn_cast<ConstantSDNode>(Size);
++  if (!ConstantSize || !isInt<32>(ConstantSize->getZExtValue()))
++    return {BlockPlan::Call};
++  uint64_t Bytes = ConstantSize->getZExtValue();
++  // An even address is good enough for MOVE.L.
++  unsigned Unit =
++      Alignment >= Align(2) || DAG.getSubtarget<M68kSubtarget>().atLeastM68020()
++          ? 4
++          : 1;
++  uint64_t Count = Bytes / Unit;
++  bool OptSize = DAG.shouldOptForSize();
++  if (Count <= (OptSize ? 4 : 8))
++    return {BlockPlan::Moves};
++  // The library can align the addresses, and use MOVEM for long blocks.
++  if (!AlwaysInline && Bytes > (Unit == 1 ? 32 : 256))
++    return {BlockPlan::Call};
++  return {BlockPlan::Loop, Unit, Count};
++}
++
+ SDValue M68kSelectionDAGInfo::EmitTargetCodeForMemcpy(
+     SelectionDAG &DAG, const SDLoc &DL, SDValue Chain, SDValue Dst, SDValue Src,
+     SDValue Size, Align DstAlign, Align SrcAlign, bool isVolatile,
+     bool AlwaysInline, MachinePointerInfo DstPtrInfo,
+     MachinePointerInfo SrcPtrInfo) const {
+-  // Otherwise the generic code calls memcpy if that is better.
+-  auto *ConstantSize = dyn_cast<ConstantSDNode>(Size);
+-  if (!AlwaysInline || !ConstantSize)
+-    return SDValue();
+-  uint64_t Bytes = ConstantSize->getZExtValue();
+-  // A word address is good enough for MOVE.L.
+-  unsigned Unit = std::min(DstAlign, SrcAlign) >= Align(2) ? 4 : 1;
+-  uint64_t Count = Bytes / Unit;
+-  if (Count <= 8 || !isInt<32>(Bytes))
+-    return SDValue();
++  BlockPlan Plan =
++      planBlock(Size, std::min(DstAlign, SrcAlign), AlwaysInline, DAG);
++  if (Plan.Kind == BlockPlan::Call ||
++      (Plan.Kind == BlockPlan::Moves && AlwaysInline))
++    return SDValue(); // The generic code does it.
+ 
+-  Chain = DAG.getNode(M68kISD::COPY_LOOP, DL, MVT::Other, Chain, Dst, Src,
+-                      DAG.getTargetConstant(Count, DL, MVT::i32),
+-                      DAG.getTargetConstant(Unit, DL, MVT::i32));
+-  uint64_t Done = Count * Unit;
+-  if (Done == Bytes)
++  uint64_t Done = Plan.Count * Plan.Unit;
++  if (Plan.Kind == BlockPlan::Loop) {
++    // The rest continues where the loop ends.
++    Dst = DAG.getNode(
++        M68kISD::COPY_LOOP, DL, DAG.getVTList(MVT::i32, MVT::i32, MVT::Other),
++        {Chain, Dst, Src, DAG.getTargetConstant(Plan.Count, DL, MVT::i32),
++         DAG.getTargetConstant(Plan.Unit, DL, MVT::i32)});
++    Src = Dst.getValue(1);
++    Chain = Dst.getValue(2);
++  }
++  uint64_t Rest = Size->getAsZExtVal() - Done;
++  if (!Rest)
+     return Chain;
+-  auto Rest = [&](SDValue Ptr) {
+-    return DAG.getNode(ISD::ADD, DL, MVT::i32, Ptr,
+-                       DAG.getConstant(Done, DL, MVT::i32));
+-  };
+-  return DAG.getMemcpy(Chain, DL, Rest(Dst), Rest(Src),
+-                       DAG.getConstant(Bytes - Done, DL, MVT::i32),
++  return DAG.getMemcpy(Chain, DL, Dst, Src, DAG.getConstant(Rest, DL, MVT::i32),
+                        commonAlignment(DstAlign, Done),
+                        commonAlignment(SrcAlign, Done), isVolatile,
+                        /*AlwaysInline=*/true, /*CI=*/nullptr, std::nullopt,
+@@ -67,4 +94,35 @@ SDValue M68kSelectionDAGInfo::EmitTargetCodeForMemcpy(
+                        SrcPtrInfo.getWithOffset(Done));
+ }
+ 
++SDValue M68kSelectionDAGInfo::EmitTargetCodeForMemset(
++    SelectionDAG &DAG, const SDLoc &DL, SDValue Chain, SDValue Dst,
++    SDValue Value, SDValue Size, Align Alignment, bool isVolatile,
++    bool AlwaysInline, MachinePointerInfo DstPtrInfo) const {
++  BlockPlan Plan = planBlock(Size, Alignment, AlwaysInline, DAG);
++  if (Plan.Kind == BlockPlan::Call ||
++      (Plan.Kind == BlockPlan::Moves && AlwaysInline))
++    return SDValue();
++
++  uint64_t Done = Plan.Count * Plan.Unit;
++  if (Plan.Kind == BlockPlan::Loop) {
++    SDValue Long = DAG.getZExtOrTrunc(Value, DL, MVT::i32);
++    if (Plan.Unit == 4)
++      Long = DAG.getNode(ISD::MUL, DL, MVT::i32,
++                         DAG.getZeroExtendInReg(Long, DL, MVT::i8),
++                         DAG.getConstant(0x01010101, DL, MVT::i32));
++    Dst = DAG.getNode(
++        M68kISD::FILL_LOOP, DL, DAG.getVTList(MVT::i32, MVT::Other),
++        {Chain, Dst, Long, DAG.getTargetConstant(Plan.Count, DL, MVT::i32),
++         DAG.getTargetConstant(Plan.Unit, DL, MVT::i32)});
++    Chain = Dst.getValue(1);
++  }
++  uint64_t Rest = Size->getAsZExtVal() - Done;
++  if (!Rest)
++    return Chain;
++  return DAG.getMemset(
++      Chain, DL, Dst, Value, DAG.getConstant(Rest, DL, MVT::i32),
++      commonAlignment(Alignment, Done), isVolatile,
++      /*AlwaysInline=*/true, /*CI=*/nullptr, DstPtrInfo.getWithOffset(Done));
++}
++
+ M68kSelectionDAGInfo::~M68kSelectionDAGInfo() = default;
+diff --git a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h
+index 95dd23764..03d7a8822 100644
+--- a/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h
++++ b/llvm/lib/Target/M68k/M68kSelectionDAGInfo.h
+@@ -31,6 +31,12 @@ public:
+                                   bool isVolatile, bool AlwaysInline,
+                                   MachinePointerInfo DstPtrInfo,
+                                   MachinePointerInfo SrcPtrInfo) const override;
++
++  SDValue EmitTargetCodeForMemset(SelectionDAG &DAG, const SDLoc &DL,
++                                  SDValue Chain, SDValue Dst, SDValue Value,
++                                  SDValue Size, Align Alignment,
++                                  bool isVolatile, bool AlwaysInline,
++                                  MachinePointerInfo DstPtrInfo) const override;
+ };
+ 
+ } // namespace llvm
+diff --git a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+index dcda2f576..759f6f614 100644
+--- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
+@@ -173,6 +173,15 @@ Instruction *InstCombinerImpl::SimplifyAnyMemTransfer(AnyMemTransferInst *MI) {
+     if (*CopyDstAlign < Size || *CopySrcAlign < Size)
+       return nullptr;
+ 
++  // The 68000 has to do an unaligned access byte by byte, and then a copy does
++  // not need to put the bytes together.
++  if (Size > 1 &&
++      MI->getModule()->getTargetTriple().getArch() == Triple::m68k) {
++    if (!allowsMisalignedAccess(Size * 8, MI->getDestAddressSpace(),
++                                std::min(*CopyDstAlign, *CopySrcAlign)))
++      return nullptr;
++  }
++
+   // Use an integer load+store unless we can find something better.
+   IntegerType* IntType = IntegerType::get(MI->getContext(), Size<<3);
+ 
+diff --git a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
+index ea3830453..cdfa6323c 100644
+--- a/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
++++ b/llvm/lib/Transforms/InstCombine/InstructionCombining.cpp
+@@ -217,6 +217,12 @@ bool InstCombiner::isValidAddrSpaceCast(unsigned FromAS, unsigned ToAS) const {
+   return TTIForTargetIntrinsicsOnly.isValidAddrSpaceCast(FromAS, ToAS);
+ }
+ 
++bool InstCombiner::allowsMisalignedAccess(unsigned Bits, unsigned AS,
++                                          Align Alignment) const {
++  return TTIForTargetIntrinsicsOnly.allowsMisalignedMemoryAccesses(
++      Builder.getContext(), Bits, AS, Alignment);
++}
++
+ Value *InstCombinerImpl::EmitGEPOffset(GEPOperator *GEP, bool RewriteGEP) {
+   if (!RewriteGEP)
+     return llvm::emitGEPOffset(&Builder, DL, GEP);
+diff --git a/llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll b/llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll
+index d90f36d5d..daa17730b 100644
+--- a/llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll
++++ b/llvm/test/CodeGen/M68k/Bits/btst-imm-O0.ll
+@@ -7,8 +7,9 @@ define i32 @f(ptr %p) nounwind {
+ ; CHECK-LABEL: f:
+ ; CHECK:       | %bb.0:
+ ; CHECK-NEXT:    move.l (4,%sp), %a0
+-; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.b (%a0), %d0
++; CHECK-NEXT:    move.b (%a0), %d1
++; CHECK-NEXT:    | implicit-def: $d0
++; CHECK-NEXT:    move.b %d1, %d0
+ ; CHECK-NEXT:    btst #2, %d0
+ ; CHECK-NEXT:    beq .LBB0_2
+ ; CHECK-NEXT:    bra .LBB0_1
+diff --git a/llvm/test/CodeGen/M68k/Data/load-extend.ll b/llvm/test/CodeGen/M68k/Data/load-extend.ll
+index 95df2408f..45bb2deff 100644
+--- a/llvm/test/CodeGen/M68k/Data/load-extend.ll
++++ b/llvm/test/CodeGen/M68k/Data/load-extend.ll
+@@ -45,10 +45,8 @@ define i32 @"test_zext_pcd_i16_to_i32"() {
+ define i16 @test_anyext_pcd_i8_to_i16() nounwind {
+ ; CHECK-LABEL: test_anyext_pcd_i8_to_i16:
+ ; CHECK:       | %bb.0:
+-; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (__unnamed_1+4,%pc), %d0
+ ; CHECK-NEXT:    lsl.w #8, %d0
+-; CHECK-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
+ ; CHECK-NEXT:    rts
+   %copyload = load i8, ptr getelementptr inbounds nuw (i8, ptr @0, i32 4)
+   %insert_ext = zext i8 %copyload to i16
+@@ -59,9 +57,8 @@ define i16 @test_anyext_pcd_i8_to_i16() nounwind {
+ define i32 @test_anyext_pcd_i8_to_i32() nounwind {
+ ; CHECK-LABEL: test_anyext_pcd_i8_to_i32:
+ ; CHECK:       | %bb.0:
+-; CHECK-NEXT:    moveq #24, %d1
+-; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (__unnamed_1+4,%pc), %d0
++; CHECK-NEXT:    moveq #24, %d1
+ ; CHECK-NEXT:    lsl.l %d1, %d0
+ ; CHECK-NEXT:    rts
+   %copyload = load i8, ptr getelementptr inbounds nuw (i8, ptr @0, i32 4)
+@@ -73,7 +70,6 @@ define i32 @test_anyext_pcd_i8_to_i32() nounwind {
+ define i32 @test_anyext_pcd_i16_to_i32() nounwind {
+ ; CHECK-LABEL: test_anyext_pcd_i16_to_i32:
+ ; CHECK:       | %bb.0:
+-; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.w (__unnamed_1+4,%pc), %d0
+ ; CHECK-NEXT:    swap %d0
+ ; CHECK-NEXT:    clr.w %d0
+diff --git a/llvm/test/CodeGen/M68k/Data/sext-i1.ll b/llvm/test/CodeGen/M68k/Data/sext-i1.ll
+index 535325a08..1c3baafc3 100644
+--- a/llvm/test/CodeGen/M68k/Data/sext-i1.ll
++++ b/llvm/test/CodeGen/M68k/Data/sext-i1.ll
+@@ -21,7 +21,6 @@ define void @sext_inreg_i1_to_i16(i1 %val, ptr %ptr) {
+ ; CHECK-LABEL: sext_inreg_i1_to_i16:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+-; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (7,%sp), %d0
+ ; CHECK-NEXT:    and.w #1, %d0
+ ; CHECK-NEXT:    neg.w %d0
+@@ -38,7 +37,6 @@ define void @sext_inreg_i1_to_i32(i1 %val, ptr %ptr) {
+ ; CHECK-LABEL: sext_inreg_i1_to_i32:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+-; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (7,%sp), %d0
+ ; CHECK-NEXT:    moveq #1, %d1
+ ; CHECK-NEXT:    and.l %d1, %d0
+diff --git a/llvm/test/CodeGen/M68k/block-copy.ll b/llvm/test/CodeGen/M68k/block-copy.ll
+new file mode 100644
+index 000000000..62bf3e7b1
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/block-copy.ll
+@@ -0,0 +1,216 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68000
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68020
++
++; An even address is good enough for MOVE.L.
++define void @copy12(ptr %d, ptr %s) nounwind {
++; CHECK-LABEL: copy12:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (4,%sp), %a1
++; CHECK-NEXT:    move.l (%a0)+, (%a1)+
++; CHECK-NEXT:    move.l (%a0)+, (%a1)+
++; CHECK-NEXT:    move.l (%a0)+, (%a1)+
++; CHECK-NEXT:    rts
++  call void @llvm.memcpy.p0.p0.i32(ptr align 2 %d, ptr align 2 %s, i32 12, i1 false)
++  ret void
++}
++
++define void @copy_odd4(ptr %d, ptr %s) nounwind {
++; M68000-LABEL: copy_odd4:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.l (8,%sp), %a0
++; M68000-NEXT:    move.l (4,%sp), %a1
++; M68000-NEXT:    move.b (%a0)+, (%a1)+
++; M68000-NEXT:    move.b (%a0)+, (%a1)+
++; M68000-NEXT:    move.b (%a0)+, (%a1)+
++; M68000-NEXT:    move.b (%a0)+, (%a1)+
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: copy_odd4:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (8,%sp), %a0
++; M68020-NEXT:    move.l (4,%sp), %a1
++; M68020-NEXT:    move.l (%a0), (%a1)
++; M68020-NEXT:    rts
++  call void @llvm.memcpy.p0.p0.i32(ptr %d, ptr %s, i32 4, i1 false)
++  ret void
++}
++
++define void @copy_odd30(ptr %d, ptr %s) nounwind {
++; M68000-LABEL: copy_odd30:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.l (8,%sp), %a0
++; M68000-NEXT:    move.l (4,%sp), %a1
++; M68000-NEXT:    moveq #29, %d0
++; M68000-NEXT:  .LBB2_1: | =>This Inner Loop Header: Depth=1
++; M68000-NEXT:    move.b (%a0)+, (%a1)+
++; M68000-NEXT:    dbra %d0, .LBB2_1
++; M68000-NEXT:  | %bb.2:
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: copy_odd30:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (8,%sp), %a0
++; M68020-NEXT:    move.l (4,%sp), %a1
++; M68020-NEXT:    move.l (%a0)+, (%a1)+
++; M68020-NEXT:    move.l (%a0)+, (%a1)+
++; M68020-NEXT:    move.l (%a0)+, (%a1)+
++; M68020-NEXT:    move.l (%a0)+, (%a1)+
++; M68020-NEXT:    move.l (%a0)+, (%a1)+
++; M68020-NEXT:    move.l (%a0)+, (%a1)+
++; M68020-NEXT:    move.l (%a0)+, (%a1)+
++; M68020-NEXT:    move.w (%a0)+, (%a1)+
++; M68020-NEXT:    rts
++  call void @llvm.memcpy.p0.p0.i32(ptr %d, ptr %s, i32 30, i1 false)
++  ret void
++}
++
++define void @copy_loop(ptr %d, ptr %s) nounwind {
++; CHECK-LABEL: copy_loop:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (4,%sp), %a1
++; CHECK-NEXT:    moveq #15, %d0
++; CHECK-NEXT:  .LBB3_1: | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.l (%a0)+, (%a1)+
++; CHECK-NEXT:    dbra %d0, .LBB3_1
++; CHECK-NEXT:  | %bb.2:
++; CHECK-NEXT:    move.w (%a0)+, (%a1)+
++; CHECK-NEXT:    move.b (%a0)+, (%a1)+
++; CHECK-NEXT:    rts
++  call void @llvm.memcpy.p0.p0.i32(ptr align 2 %d, ptr align 2 %s, i32 67, i1 false)
++  ret void
++}
++
++define void @copy_size(ptr %d, ptr %s) nounwind optsize {
++; CHECK-LABEL: copy_size:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (4,%sp), %a1
++; CHECK-NEXT:    moveq #4, %d0
++; CHECK-NEXT:  .LBB4_1: | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.l (%a0)+, (%a1)+
++; CHECK-NEXT:    dbra %d0, .LBB4_1
++; CHECK-NEXT:  | %bb.2:
++; CHECK-NEXT:    rts
++  call void @llvm.memcpy.p0.p0.i32(ptr align 2 %d, ptr align 2 %s, i32 20, i1 false)
++  ret void
++}
++
++define void @copy_long(ptr %d, ptr %s) nounwind {
++; CHECK-LABEL: copy_long:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    lea (-12,%sp), %sp
++; CHECK-NEXT:    move.l (20,%sp), %d0
++; CHECK-NEXT:    move.l %d0, (4,%sp)
++; CHECK-NEXT:    move.l (16,%sp), %d0
++; CHECK-NEXT:    move.l %d0, (%sp)
++; CHECK-NEXT:    move.l #1000, (8,%sp)
++; CHECK-NEXT:    jsr memcpy
++; CHECK-NEXT:    lea (12,%sp), %sp
++; CHECK-NEXT:    rts
++  call void @llvm.memcpy.p0.p0.i32(ptr align 2 %d, ptr align 2 %s, i32 1000, i1 false)
++  ret void
++}
++
++define void @move8(ptr %d, ptr %s) nounwind {
++; CHECK-LABEL: move8:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (4,%a0), %d0
++; CHECK-NEXT:    move.l (4,%sp), %a1
++; CHECK-NEXT:    move.l (%a0), (%a1)+
++; CHECK-NEXT:    move.l %d0, (%a1)+
++; CHECK-NEXT:    rts
++  call void @llvm.memmove.p0.p0.i32(ptr align 2 %d, ptr align 2 %s, i32 8, i1 false)
++  ret void
++}
++
++define void @clear16(ptr %d) nounwind {
++; CHECK-LABEL: clear16:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    clr.l (%a0)+
++; CHECK-NEXT:    clr.l (%a0)+
++; CHECK-NEXT:    clr.l (%a0)+
++; CHECK-NEXT:    clr.l (%a0)+
++; CHECK-NEXT:    rts
++  call void @llvm.memset.p0.i32(ptr align 2 %d, i8 0, i32 16, i1 false)
++  ret void
++}
++
++define void @clear_loop(ptr %d) nounwind {
++; CHECK-LABEL: clear_loop:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    moveq #15, %d1
++; CHECK-NEXT:  .LBB8_1: | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.l %d0, (%a0)+
++; CHECK-NEXT:    dbra %d1, .LBB8_1
++; CHECK-NEXT:  | %bb.2:
++; CHECK-NEXT:    rts
++  call void @llvm.memset.p0.i32(ptr align 2 %d, i8 0, i32 64, i1 false)
++  ret void
++}
++
++; The byte is copied to all bytes of a long.
++define void @fill_loop(ptr %d, i8 %v) nounwind {
++; CHECK-LABEL: fill_loop:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.b (15,%sp), %d1
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    lsl.w #8, %d0
++; CHECK-NEXT:    move.b %d1, %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    move.w %d0, %d1
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    moveq #15, %d2
++; CHECK-NEXT:  .LBB9_1: | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.l %d1, (%a0)+
++; CHECK-NEXT:    dbra %d2, .LBB9_1
++; CHECK-NEXT:  | %bb.2:
++; CHECK-NEXT:    move.w %d0, (%a0)
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++  call void @llvm.memset.p0.i32(ptr align 2 %d, i8 %v, i32 66, i1 false)
++  ret void
++}
++
++define void @fill_odd(ptr %d, i8 %v) nounwind {
++; M68000-LABEL: fill_odd:
++; M68000:       | %bb.0:
++; M68000-NEXT:    moveq #0, %d0
++; M68000-NEXT:    move.b (11,%sp), %d0
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    moveq #19, %d1
++; M68000-NEXT:  .LBB10_1: | =>This Inner Loop Header: Depth=1
++; M68000-NEXT:    move.b %d0, (%a0)+
++; M68000-NEXT:    dbra %d1, .LBB10_1
++; M68000-NEXT:  | %bb.2:
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: fill_odd:
++; M68020:       | %bb.0:
++; M68020-NEXT:    moveq #0, %d0
++; M68020-NEXT:    move.b (11,%sp), %d0
++; M68020-NEXT:    move.w %d0, %d1
++; M68020-NEXT:    lsl.w #8, %d1
++; M68020-NEXT:    move.b %d0, %d1
++; M68020-NEXT:    move.l %d1, %d0
++; M68020-NEXT:    swap %d0
++; M68020-NEXT:    move.w %d1, %d0
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.l %d0, (%a0)+
++; M68020-NEXT:    move.l %d0, (%a0)+
++; M68020-NEXT:    move.l %d0, (%a0)+
++; M68020-NEXT:    move.l %d0, (%a0)+
++; M68020-NEXT:    move.l %d0, (%a0)+
++; M68020-NEXT:    rts
++  call void @llvm.memset.p0.i32(ptr %d, i8 %v, i32 20, i1 false)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/byval-copy.ll b/llvm/test/CodeGen/M68k/byval-copy.ll
+index dfa0e1e0b..d903c1526 100644
+--- a/llvm/test/CodeGen/M68k/byval-copy.ll
++++ b/llvm/test/CodeGen/M68k/byval-copy.ll
+@@ -8,23 +8,20 @@ declare void @callee(i32, ptr byval([1002 x i8]) align 4, i32)
+ define void @caller(ptr %p) nounwind {
+ ; CHECK-LABEL: caller:
+ ; CHECK:       | %bb.0:
+-; CHECK-NEXT:    move.l %a2, -(%sp)
+-; CHECK-NEXT:    lea (-1016,%sp), %sp
++; CHECK-NEXT:    lea (-1012,%sp), %sp
+ ; CHECK-NEXT:    move.l %sp, %a0
+ ; CHECK-NEXT:    addq.l #4, %a0
+-; CHECK-NEXT:    move.l (1024,%sp), %a1
++; CHECK-NEXT:    move.l (1016,%sp), %a1
+ ; CHECK-NEXT:    move.w #249, %d0
+-; CHECK-NEXT:    move.l %a1, %a2
+ ; CHECK-NEXT:  .LBB0_1: | =>This Inner Loop Header: Depth=1
+-; CHECK-NEXT:    move.l (%a2)+, (%a0)+
++; CHECK-NEXT:    move.l (%a1)+, (%a0)+
+ ; CHECK-NEXT:    dbra %d0, .LBB0_1
+ ; CHECK-NEXT:  | %bb.2:
+-; CHECK-NEXT:    move.w (1000,%a1), (1004,%sp)
++; CHECK-NEXT:    move.w (%a1), (%a0)
+ ; CHECK-NEXT:    move.l #3, (1008,%sp)
+ ; CHECK-NEXT:    move.l #1, (%sp)
+ ; CHECK-NEXT:    jsr callee
+-; CHECK-NEXT:    lea (1016,%sp), %sp
+-; CHECK-NEXT:    move.l (%sp)+, %a2
++; CHECK-NEXT:    lea (1012,%sp), %sp
+ ; CHECK-NEXT:    rts
+   call void @callee(i32 1, ptr byval([1002 x i8]) align 4 %p, i32 3)
+   ret void
+diff --git a/llvm/test/CodeGen/M68k/multiple-return.ll b/llvm/test/CodeGen/M68k/multiple-return.ll
+index 9a4bae490..f5203dc0f 100644
+--- a/llvm/test/CodeGen/M68k/multiple-return.ll
++++ b/llvm/test/CodeGen/M68k/multiple-return.ll
+@@ -6,10 +6,10 @@ define { i32, i32, i32, i32 } @test0() {
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %start
+ ; CHECK-NEXT:    move.l %a1, %a0
+-; CHECK-NEXT:    move.l #23, (12,%a0)
+-; CHECK-NEXT:    move.l #19, (8,%a0)
+-; CHECK-NEXT:    move.l #17, (4,%a0)
+-; CHECK-NEXT:    move.l #13, (%a0)
++; CHECK-NEXT:    move.l #13, (%a0)+
++; CHECK-NEXT:    move.l #17, (%a0)+
++; CHECK-NEXT:    move.l #19, (%a0)+
++; CHECK-NEXT:    move.l #23, (%a0)+
+ ; CHECK-NEXT:    rts
+ start:
+   ret { i32, i32, i32, i32 } { i32 13, i32 17, i32 19, i32 23 }
+diff --git a/llvm/test/CodeGen/M68k/unaligned.ll b/llvm/test/CodeGen/M68k/unaligned.ll
+new file mode 100644
+index 000000000..b39c11fe8
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/unaligned.ll
+@@ -0,0 +1,195 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68000
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M68020
++
++define i16 @load16(ptr %p) nounwind {
++; M68000-LABEL: load16:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    lsl.w #8, %d0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: load16:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.w (%a0), %d0
++; M68020-NEXT:    rts
++  %v = load i16, ptr %p, align 1
++  ret i16 %v
++}
++
++define i32 @load32(ptr %p) nounwind {
++; M68000-LABEL: load32:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    lsl.w #8, %d0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    swap %d0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    lsl.w #8, %d0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: load32:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.l (%a0), %d0
++; M68020-NEXT:    rts
++  %v = load i32, ptr %p, align 1
++  ret i32 %v
++}
++
++define i32 @sext16(ptr %p) nounwind {
++; M68000-LABEL: sext16:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    lsl.w #8, %d0
++; M68000-NEXT:    move.b (%a0)+, %d0
++; M68000-NEXT:    ext.l %d0
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: sext16:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.w (%a0), %d0
++; M68020-NEXT:    ext.l %d0
++; M68020-NEXT:    rts
++  %v = load i16, ptr %p, align 1
++  %x = sext i16 %v to i32
++  ret i32 %x
++}
++
++define void @store16(ptr %p, i16 %v) nounwind {
++; M68000-LABEL: store16:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.w (10,%sp), %d0
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.b %d0, (1,%a0)
++; M68000-NEXT:    lsr.w #8, %d0
++; M68000-NEXT:    move.b %d0, (%a0)
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: store16:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.w (10,%sp), (%a0)
++; M68020-NEXT:    rts
++  store i16 %v, ptr %p, align 1
++  ret void
++}
++
++define void @store32(ptr %p, i32 %v) nounwind {
++; M68000-LABEL: store32:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.l (8,%sp), %d0
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.b %d0, (3,%a0)
++; M68000-NEXT:    move.l %d0, %d1
++; M68000-NEXT:    swap %d1
++; M68000-NEXT:    move.b %d1, (1,%a0)
++; M68000-NEXT:    lsr.w #8, %d0
++; M68000-NEXT:    move.b %d0, (2,%a0)
++; M68000-NEXT:    lsr.w #8, %d1
++; M68000-NEXT:    move.b %d1, (%a0)
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: store32:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.l (8,%sp), (%a0)
++; M68020-NEXT:    rts
++  store i32 %v, ptr %p, align 1
++  ret void
++}
++
++define void @store_constant(ptr %p) nounwind {
++; M68000-LABEL: store_constant:
++; M68000:       | %bb.0:
++; M68000-NEXT:    move.l (4,%sp), %a0
++; M68000-NEXT:    move.b #18, (%a0)+
++; M68000-NEXT:    move.b #52, (%a0)+
++; M68000-NEXT:    move.b #86, (%a0)+
++; M68000-NEXT:    move.b #120, (%a0)+
++; M68000-NEXT:    rts
++;
++; M68020-LABEL: store_constant:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %a0
++; M68020-NEXT:    move.l #305419896, (%a0)
++; M68020-NEXT:    rts
++  store i32 305419896, ptr %p, align 1
++  ret void
++}
++
++; Four bytes make a long, whatever their order is.
++define i32 @little_endian(ptr %p) nounwind {
++; CHECK-LABEL: little_endian:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.b (3,%a0), %d0
++; CHECK-NEXT:    lsl.w #8, %d0
++; CHECK-NEXT:    move.b (2,%a0), %d0
++; CHECK-NEXT:    swap %d0
++; CHECK-NEXT:    move.b (1,%a0), %d0
++; CHECK-NEXT:    lsl.w #8, %d0
++; CHECK-NEXT:    move.b (%a0), %d0
++; CHECK-NEXT:    rts
++  %p1 = getelementptr i8, ptr %p, i32 1
++  %p2 = getelementptr i8, ptr %p, i32 2
++  %p3 = getelementptr i8, ptr %p, i32 3
++  %b0 = load i8, ptr %p
++  %b1 = load i8, ptr %p1
++  %b2 = load i8, ptr %p2
++  %b3 = load i8, ptr %p3
++  %z0 = zext i8 %b0 to i32
++  %z1 = zext i8 %b1 to i32
++  %z2 = zext i8 %b2 to i32
++  %z3 = zext i8 %b3 to i32
++  %s1 = shl i32 %z1, 8
++  %s2 = shl i32 %z2, 16
++  %s3 = shl i32 %z3, 24
++  %o1 = or i32 %z0, %s1
++  %o2 = or i32 %o1, %s2
++  %o3 = or i32 %o2, %s3
++  ret i32 %o3
++}
++
++define i32 @words(i16 %a, i16 %b) nounwind {
++; CHECK-LABEL: words:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    swap %d0
++; CHECK-NEXT:    move.w (10,%sp), %d0
++; CHECK-NEXT:    rts
++  %x = zext i16 %a to i32
++  %y = zext i16 %b to i32
++  %s = shl i32 %x, 16
++  %o = or i32 %s, %y
++  ret i32 %o
++}
++
++define i32 @swap32(i32 %v) nounwind {
++; CHECK-LABEL: swap32:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    rol.w #8, %d0
++; CHECK-NEXT:    swap %d0
++; CHECK-NEXT:    rol.w #8, %d0
++; CHECK-NEXT:    rts
++  %r = call i32 @llvm.bswap.i32(i32 %v)
++  ret i32 %r
++}
++
++define i32 @halves(i32 %v) nounwind {
++; CHECK-LABEL: halves:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    swap %d0
++; CHECK-NEXT:    rts
++  %r = call i32 @llvm.fshl.i32(i32 %v, i32 %v, i32 16)
++  ret i32 %r
++}
+diff --git a/llvm/test/Transforms/InstCombine/M68k/lit.local.cfg b/llvm/test/Transforms/InstCombine/M68k/lit.local.cfg
+new file mode 100644
+index 000000000..dd33fe312
+--- /dev/null
++++ b/llvm/test/Transforms/InstCombine/M68k/lit.local.cfg
+@@ -0,0 +1,2 @@
++if not "M68k" in config.root.targets:
++    config.unsupported = True
+diff --git a/llvm/test/Transforms/InstCombine/M68k/memcpy.ll b/llvm/test/Transforms/InstCombine/M68k/memcpy.ll
+new file mode 100644
+index 000000000..602f6c1bf
+--- /dev/null
++++ b/llvm/test/Transforms/InstCombine/M68k/memcpy.ll
+@@ -0,0 +1,38 @@
++; NOTE: Assertions have been autogenerated by utils/update_test_checks.py
++; RUN: opt < %s -passes=instcombine -mtriple=m68k-linux -mcpu=M68000 -S | FileCheck %s --check-prefixes=CHECK,M68000
++; RUN: opt < %s -passes=instcombine -mtriple=m68k-linux -mcpu=M68020 -S | FileCheck %s --check-prefixes=CHECK,M68020
++
++; The 68000 has no unaligned access; copying single bytes is better.
++define void @odd(ptr %d, ptr %s) {
++; M68000-LABEL: @odd(
++; M68000-NEXT:    call void @llvm.memcpy.p0.p0.i32(ptr noundef nonnull align 1 dereferenceable(4) [[D:%.*]], ptr noundef nonnull align 2 dereferenceable(4) [[S:%.*]], i32 4, i1 false)
++; M68000-NEXT:    ret void
++;
++; M68020-LABEL: @odd(
++; M68020-NEXT:    [[TMP1:%.*]] = load i32, ptr [[S:%.*]], align 2
++; M68020-NEXT:    store i32 [[TMP1]], ptr [[D:%.*]], align 1
++; M68020-NEXT:    ret void
++;
++  call void @llvm.memcpy.p0.p0.i32(ptr align 1 %d, ptr align 2 %s, i32 4, i1 false)
++  ret void
++}
++
++define void @even(ptr %d, ptr %s) {
++; CHECK-LABEL: @even(
++; CHECK-NEXT:    [[TMP1:%.*]] = load i32, ptr [[S:%.*]], align 2
++; CHECK-NEXT:    store i32 [[TMP1]], ptr [[D:%.*]], align 2
++; CHECK-NEXT:    ret void
++;
++  call void @llvm.memcpy.p0.p0.i32(ptr align 2 %d, ptr align 2 %s, i32 4, i1 false)
++  ret void
++}
++
++define void @byte(ptr %d, ptr %s) {
++; CHECK-LABEL: @byte(
++; CHECK-NEXT:    [[TMP1:%.*]] = load i8, ptr [[S:%.*]], align 1
++; CHECK-NEXT:    store i8 [[TMP1]], ptr [[D:%.*]], align 1
++; CHECK-NEXT:    ret void
++;
++  call void @llvm.memcpy.p0.p0.i32(ptr align 1 %d, ptr align 1 %s, i32 1, i1 false)
++  ret void
++}
+-- 
+2.53.0
+
