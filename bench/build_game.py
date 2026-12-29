@@ -22,7 +22,7 @@ out.mkdir(parents=True, exist_ok=True)
 GCC_ONLY = ("-m68000", "-mtune=68000", "-fno-store-merging", "-fdisable-tree-bswap",
             "-fno-tree-loop-distribute-patterns", "-DOPTIMIZED_GCC", "-g")
 CLANG_FLAGS = ["--target=m68k-linux-gnu", "-mcpu=68000", "-fno-pic", "-Xclang", "-mcmodel=large",
-               "-ffreestanding", "-w", "-ffunction-sections", "-fdata-sections"]
+               "-ffreestanding", "-w", "-fdata-sections"]
 
 
 def run(cmd):

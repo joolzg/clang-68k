@@ -23,13 +23,17 @@ static unsigned idle[8], nidle, last_pc = -1, vbl_now, vbls, key = 0, key_ready;
 static unsigned long long total, *spent, at_pc[RAM / 2];
 static struct sym { unsigned a; char n[120]; } *syms; static int nsyms;
 static short *owner; static unsigned char io[0x8000];
-static const char *keys;
+static const char *keys; static int bus_error;
 static void die(const char *w, unsigned a) {
   unsigned pc = m68k_get_reg(NULL, M68K_REG_PPC);
   fprintf(stderr, "%s at %06x, pc %06x (%s), vbl %u\n", w, a, pc, pc < RAM && owner[pc / 2] >= 0 ? syms[owner[pc / 2]].n : "?", vbls);
   exit(125);
 }
+/* Registers of the TT and the Mega STE: a plain ST has a bus error there, the games
+   look for it to find out what machine they run on */
+static int no_register(unsigned a) { return (a >= 0xff8400 && a < 0xff8600) || (a >= 0xff8e00 && a < 0xff8f00) || a == 0xff8262; }
 static unsigned io_read(unsigned a) {
+  if (no_register(a)) { bus_error = 1; return 0; }
   if (a == 0xfffc00) return key_ready ? 0x83 : 0x02;
   if (a == 0xfffc02) { key_ready = 0; return key; }
   if (a == 0xfffc04) return 0x02;
@@ -54,7 +58,7 @@ static void poll(unsigned a, unsigned n) {
 unsigned m68k_read_memory_8(unsigned a) { poll(a & 0xffffff, 1); return rd8(a); }
 unsigned m68k_read_memory_16(unsigned a) { if (a & 1) die("address error", a); poll(a & 0xffffff, 2); return rd8(a) << 8 | rd8(a + 1); }
 unsigned m68k_read_memory_32(unsigned a) { return m68k_read_memory_16(a) << 16 | m68k_read_memory_16(a + 2); }
-void m68k_write_memory_8(unsigned a, unsigned v) { a &= 0xffffff; if (a < RAM) mem[a] = v; else if (a < 0xff8000) die("bad write", a); else io[a & 0x7fff] = v; }
+void m68k_write_memory_8(unsigned a, unsigned v) { a &= 0xffffff; if (a < RAM) mem[a] = v; else if (a < 0xff8000) die("bad write", a); else if (no_register(a)) bus_error = 1; else io[a & 0x7fff] = v; }
 void m68k_write_memory_16(unsigned a, unsigned v) { if (a & 1) die("address error", a); m68k_write_memory_8(a, v >> 8 & 255); m68k_write_memory_8(a + 1, v & 255); }
 void m68k_write_memory_32(unsigned a, unsigned v) { m68k_write_memory_16(a, v >> 16); m68k_write_memory_16(a + 2, v & 0xffff); }
 unsigned m68k_read_disassembler_8(unsigned a) { return rd8(a); }
@@ -95,6 +99,11 @@ int main(int c, char **v) {
     if (pc == 0x75c) m68k_set_reg(M68K_REG_D0, 0);
     else if (pc >= 0x700 && pc != 0x738 && pc < 0x780) { char s[40]; sprintf(s, "exception %u", (pc - 0x700) / 2); die(s, pc); }
     unsigned n = m68k_execute(1);
+    if (bus_error) {
+      /* The handler only sees that the stack pointer moved by 14 bytes */
+      if (vec(8) < 0x8000) die("bus error", pc);
+      bus_error = 0; m68k_set_reg(M68K_REG_SP, m68k_get_reg(NULL, M68K_REG_SP) - 14); m68k_set_reg(M68K_REG_PC, vec(8));
+    }
     if (vbls >= first) { total += n; int o = pc < RAM ? owner[pc / 2] : -1; spent[o < 0 ? 49999 : o] += n; if (pc < RAM) at_pc[pc / 2] += n; }
     if ((since += n) > 200000000ull) die("hangs", pc);
     if (vbl_now) {

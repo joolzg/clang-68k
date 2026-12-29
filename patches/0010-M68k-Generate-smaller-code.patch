@@ -1,0 +1,1658 @@
+From c4b58786f333d472a4e3465cabd2e7f0011c7b12 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:15:31 +0100
+Subject: [PATCH] [M68k] Generate smaller code
+
+Clang inlines less for M68k at -O1 and -O2, and loops are only unrolled
+completely at -O2 if the code hardly grows.
+
+- Calls and jumps to functions of the same section are relative to PC. The
+  assembler backend changes them to the absolute form when necessary.
+- Registers are saved with -(%sp) and restored with (%sp)+, one or two of
+  them with MOVE.
+- A result is tested again instead of saving CCR for a branch.
+- An OR into bits that are zero replaces the low byte or word.
+- BTST for a bit test of a register that is still needed.
+- CMPA with a 16-bit constant for address registers.
+
+Also, the disassembler does not read behind the end of a section any more.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/lib/CodeGen/BackendUtil.cpp             |   5 +
+ llvm/lib/Target/M68k/CMakeLists.txt           |   1 +
+ .../M68k/Disassembler/M68kDisassembler.cpp    |  12 +
+ llvm/lib/Target/M68k/M68k.h                   |   4 +
+ llvm/lib/Target/M68k/M68kCCRCopies.cpp        | 236 ++++++++++++++++++
+ llvm/lib/Target/M68k/M68kExpandPseudo.cpp     |   8 +
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     |  13 +
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   |  23 ++
+ llvm/lib/Target/M68k/M68kInstrControl.td      |  13 +
+ llvm/lib/Target/M68k/M68kInstrData.td         |  34 +++
+ llvm/lib/Target/M68k/M68kInstrInfo.td         |   6 +
+ llvm/lib/Target/M68k/M68kMCInstLower.cpp      |   7 +-
+ llvm/lib/Target/M68k/M68kPeephole.cpp         | 103 ++++++++
+ llvm/lib/Target/M68k/M68kTargetMachine.cpp    |   7 +
+ .../lib/Target/M68k/M68kTargetTransformInfo.h |   4 +-
+ .../M68k/MCTargetDesc/M68kAsmBackend.cpp      |   8 +
+ llvm/test/CodeGen/M68k/Arith/add.ll           |  12 +-
+ llvm/test/CodeGen/M68k/Arith/bitwise.ll       |  20 +-
+ .../CodeGen/M68k/Arith/divide-by-constant.ll  |  18 +-
+ .../CodeGen/M68k/Arith/smul-with-overflow.ll  |  20 +-
+ llvm/test/CodeGen/M68k/Atomics/cmpxchg.ll     |  14 +-
+ .../M68k/CodeModel/Large/Atomics/cmpxchg.ll   |  28 +--
+ .../CodeGen/M68k/CodeModel/Large/large-pic.ll |  24 +-
+ .../M68k/CodeModel/Medium/medium-pic.ll       |   6 +-
+ .../M68k/CodeModel/frame-index-plus-index.ll  |  16 +-
+ .../CodeGen/M68k/Control/ccr-live-copy.ll     |  16 +-
+ llvm/test/CodeGen/M68k/Control/cmp.ll         |   6 +-
+ llvm/test/CodeGen/M68k/Control/setcc.ll       |   6 +-
+ .../CodeGen/M68k/Data/address-reg-extend.ll   |   6 +-
+ llvm/test/CodeGen/M68k/Regression/146213.ll   |  16 +-
+ llvm/test/CodeGen/M68k/call-pcrel.ll          |  31 +++
+ llvm/test/CodeGen/M68k/code-size.ll           | 137 ++++++++++
+ llvm/test/CodeGen/M68k/late-peephole.ll       |   6 +-
+ llvm/test/CodeGen/M68k/pipeline.ll            |   1 +
+ 34 files changed, 740 insertions(+), 127 deletions(-)
+ create mode 100644 llvm/lib/Target/M68k/M68kCCRCopies.cpp
+ create mode 100644 llvm/test/CodeGen/M68k/call-pcrel.ll
+ create mode 100644 llvm/test/CodeGen/M68k/code-size.ll
+
+diff --git a/clang/lib/CodeGen/BackendUtil.cpp b/clang/lib/CodeGen/BackendUtil.cpp
+index e3ae446fb..3f5662c38 100644
+--- a/clang/lib/CodeGen/BackendUtil.cpp
++++ b/clang/lib/CodeGen/BackendUtil.cpp
+@@ -904,6 +904,11 @@ void EmitAssemblyHelper::RunOptimizationPipeline(
+     TM->setPGOOption(PGOOpt);
+ 
+   PipelineTuningOptions PTO;
++  // Calls are cheap on a CPU without a cache and memory is small, so -O2 inlines
++  // about as much as GCC. This does not change functions with "inline".
++  if (TargetTriple.getArch() == llvm::Triple::m68k &&
++      CodeGenOpts.OptimizationLevel <= 2 && !CodeGenOpts.OptimizeSize)
++    PTO.InlinerThreshold = 50;
+   PTO.LoopUnrolling = CodeGenOpts.UnrollLoops;
+   PTO.LoopInterchange = CodeGenOpts.InterchangeLoops;
+   PTO.LoopFusion = CodeGenOpts.FuseLoops;
+diff --git a/llvm/lib/Target/M68k/CMakeLists.txt b/llvm/lib/Target/M68k/CMakeLists.txt
+index c4f0e5bfc..ef8f31545 100644
+--- a/llvm/lib/Target/M68k/CMakeLists.txt
++++ b/llvm/lib/Target/M68k/CMakeLists.txt
+@@ -24,6 +24,7 @@ add_llvm_target(M68kCodeGen
+   GISel/M68kLegalizerInfo.cpp
+   GISel/M68kRegisterBankInfo.cpp
+   M68kAsmPrinter.cpp
++  M68kCCRCopies.cpp
+   M68kCollapseMOVEMPass.cpp
+   M68kExpandPseudo.cpp
+   M68kFrameLowering.cpp
+diff --git a/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp b/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
+index 8e57add28..c77b456ff 100644
+--- a/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
++++ b/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
+@@ -168,6 +168,11 @@ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
+                                               uint64_t Address,
+                                               raw_ostream &CStream) const {
+   DecodeStatus Result;
++  if (Bytes.size() < 2) {
++    Size = Bytes.size();
++    return MCDisassembler::Fail;
++  }
++  bool Truncated = false;
+   auto MakeUp = [&](APInt &Insn, unsigned InstrBits) {
+     unsigned Idx = Insn.getBitWidth() >> 3;
+     unsigned RoundUp = alignTo(InstrBits, Align(16));
+@@ -175,6 +180,11 @@ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
+       Insn = Insn.zext(RoundUp);
+     RoundUp = RoundUp >> 3;
+     for (; Idx < RoundUp; Idx += 2) {
++      // The section can end in the middle of the instruction.
++      if (Idx + 2 > Bytes.size()) {
++        Truncated = true;
++        break;
++      }
+       Insn.insertBits(support::endian::read16be(&Bytes[Idx]), Idx * 8, 16);
+     }
+   };
+@@ -185,6 +195,8 @@ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
+   Size = 2;
+   Result = decodeInstruction(DecoderTable80, Instr, Insn, Address, this, STI,
+                              MakeUp);
++  if (Truncated)
++    return MCDisassembler::Fail;
+   if (Result == DecodeStatus::Success)
+     Size = InstrLenTable[Instr.getOpcode()] >> 3;
+   return Result;
+diff --git a/llvm/lib/Target/M68k/M68k.h b/llvm/lib/Target/M68k/M68k.h
+index 0cc9c8ac6..dc5ac364b 100644
+--- a/llvm/lib/Target/M68k/M68k.h
++++ b/llvm/lib/Target/M68k/M68k.h
+@@ -45,6 +45,9 @@ FunctionPass *createM68kCollapseMOVEMPass();
+ /// Return a pass that replaces instructions by shorter and faster ones.
+ FunctionPass *createM68kPeepholePass();
+ 
++/// Test a result again instead of saving CCR.
++FunctionPass *createM68kCCRCopiesPass();
++
+ InstructionSelector *
+ createM68kInstructionSelector(const M68kTargetMachine &, const M68kSubtarget &,
+                               const M68kRegisterBankInfo &);
+@@ -55,6 +58,7 @@ void initializeM68kExpandPseudoPass(PassRegistry &);
+ void initializeM68kGlobalBaseRegPass(PassRegistry &);
+ void initializeM68kCollapseMOVEMPass(PassRegistry &);
+ void initializeM68kPeepholePass(PassRegistry &);
++void initializeM68kCCRCopiesPass(PassRegistry &);
+ 
+ } // namespace llvm
+ 
+diff --git a/llvm/lib/Target/M68k/M68kCCRCopies.cpp b/llvm/lib/Target/M68k/M68kCCRCopies.cpp
+new file mode 100644
+index 000000000..21fb1b654
+--- /dev/null
++++ b/llvm/lib/Target/M68k/M68kCCRCopies.cpp
+@@ -0,0 +1,236 @@
++//===-- M68kCCRCopies.cpp - Avoid copies of CCR -----------------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// The scheduler saves CCR in a data register if another instruction changes it
++/// before the branch that needs it. Testing the result again is shorter and
++/// faster, does not need a register, and does not need the MOVE from SR that is
++/// privileged on the 68010 and later:
++///
++///   sub.b #1,%d0 ; move.w %sr,%d1 ; move.b %d0,x ; move.w %d1,%ccr ; beq y
++///   sub.b #1,%d0 ; move.b %d0,x ; tst.b %d0 ; beq y
++///
++/// Runs before register allocation, while virtual registers have one definition.
++///
++//===----------------------------------------------------------------------===//
++
++#include "M68k.h"
++#include "M68kInstrInfo.h"
++#include "M68kSubtarget.h"
++
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineRegisterInfo.h"
++
++using namespace llvm;
++
++#define DEBUG_TYPE "m68k-ccr-copies"
++#define PASS_NAME "M68k CCR copy elimination"
++
++namespace {
++class M68kCCRCopies : public MachineFunctionPass {
++public:
++  static char ID;
++  M68kCCRCopies() : MachineFunctionPass(ID) {}
++  bool runOnMachineFunction(MachineFunction &MF) override;
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesCFG();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++private:
++  const M68kInstrInfo *TII;
++  const M68kRegisterInfo *TRI;
++  MachineRegisterInfo *MRI;
++
++  bool needsOnly(MachineInstr &Restore, bool AlsoN) const;
++  bool replace(MachineInstr &Restore) const;
++  bool changeAndToBtst(MachineInstr &Cmp) const;
++};
++
++char M68kCCRCopies::ID = 0;
++} // end anonymous namespace
++
++INITIALIZE_PASS(M68kCCRCopies, DEBUG_TYPE, PASS_NAME, false, false)
++
++FunctionPass *llvm::createM68kCCRCopiesPass() { return new M68kCCRCopies(); }
++
++/// Do the users of the CCR that \p Restore sets only look at Z, or at N and Z?
++bool M68kCCRCopies::needsOnly(MachineInstr &Restore, bool AlsoN) const {
++  MachineBasicBlock &MBB = *Restore.getParent();
++  for (auto I = std::next(Restore.getIterator()); I != MBB.end(); ++I) {
++    if (I->isDebugInstr())
++      continue;
++    if (I->readsRegister(M68k::CCR, TRI))
++      switch (M68k::GetCondFromBranchOpc(I->getOpcode())) {
++      case M68k::COND_EQ:
++      case M68k::COND_NE:
++        break;
++      case M68k::COND_MI:
++      case M68k::COND_PL:
++        if (AlsoN)
++          break;
++        return false;
++      default:
++        return false;
++      }
++    if (I->modifiesRegister(M68k::CCR, TRI))
++      return true;
++  }
++  return none_of(MBB.successors(), [](const MachineBasicBlock *Succ) {
++    return Succ->isLiveIn(M68k::CCR);
++  });
++}
++
++bool M68kCCRCopies::replace(MachineInstr &Restore) const {
++  if (!Restore.isCopy() || Restore.getOperand(0).getReg() != M68k::CCR ||
++      !Restore.getOperand(1).getReg().isVirtual())
++    return false;
++  MachineInstr *Save = MRI->getUniqueVRegDef(Restore.getOperand(1).getReg());
++  if (!Save || !Save->isCopy() || Save->getOperand(1).getReg() != M68k::CCR)
++    return false;
++
++  // The instruction that set the saved CCR
++  MachineBasicBlock::iterator I = Save, Begin = Save->getParent()->begin();
++  do {
++    if (I == Begin)
++      return false;
++    --I;
++  } while (!I->modifiesRegister(M68k::CCR, TRI));
++
++  unsigned Compare;
++  switch (I->getOpcode()) {
++  default:
++    return false;
++#define SIZE(N)                                                                \
++  case M68k::ADD##N##dd:                                                       \
++  case M68k::ADD##N##di:                                                       \
++  case M68k::ADD##N##dj:                                                       \
++  case M68k::ADD##N##dp:                                                       \
++  case M68k::ADD##N##df:                                                       \
++  case M68k::ADD##N##db:                                                       \
++  case M68k::SUB##N##dd:                                                       \
++  case M68k::SUB##N##di:                                                       \
++  case M68k::SUB##N##dj:                                                       \
++  case M68k::SUB##N##dp:                                                       \
++  case M68k::SUB##N##df:                                                       \
++  case M68k::SUB##N##db:                                                       \
++  case M68k::AND##N##dd:                                                       \
++  case M68k::AND##N##di:                                                       \
++  case M68k::AND##N##dj:                                                       \
++  case M68k::AND##N##dp:                                                       \
++  case M68k::AND##N##df:                                                       \
++  case M68k::AND##N##db:                                                       \
++  case M68k::OR##N##dd:                                                        \
++  case M68k::OR##N##di:                                                        \
++  case M68k::OR##N##dj:                                                        \
++  case M68k::OR##N##dp:                                                        \
++  case M68k::OR##N##df:                                                        \
++  case M68k::OR##N##db:                                                        \
++  case M68k::XOR##N##dd:                                                       \
++  case M68k::XOR##N##di:                                                       \
++    Compare = M68k::CMP##N##di;                                                \
++    break;
++    SIZE(8)
++    SIZE(16)
++    SIZE(32)
++#undef SIZE
++  }
++  Register Result = I->getOperand(0).getReg();
++  if (!Result.isVirtual() || I->getOperand(0).getSubReg() ||
++      !MRI->hasOneDef(Result) || !needsOnly(Restore, /*AlsoN=*/true))
++    return false;
++
++  BuildMI(*Restore.getParent(), Restore, Restore.getDebugLoc(),
++          TII->get(Compare))
++      .addImm(0)
++      .addReg(Result);
++  MRI->clearKillFlags(Result);
++  Register Saved = Restore.getOperand(1).getReg();
++  Restore.eraseFromParent();
++  if (MRI->use_nodbg_empty(Saved))
++    Save->eraseFromParent();
++  return true;
++}
++
++/// An AND with one bit that is only compared with zero changes a copy of the
++/// register, BTST does not.
++bool M68kCCRCopies::changeAndToBtst(MachineInstr &Cmp) const {
++  unsigned Opc = Cmp.getOpcode();
++  if ((Opc != M68k::CMP8di && Opc != M68k::CMP16di && Opc != M68k::CMP32di) ||
++      !Cmp.getOperand(0).isImm() || Cmp.getOperand(0).getImm() != 0)
++    return false;
++  Register Result = Cmp.getOperand(1).getReg();
++  if (!Result.isVirtual() || Cmp.getOperand(1).getSubReg() ||
++      !MRI->hasOneNonDBGUse(Result))
++    return false;
++  MachineInstr *And = MRI->getUniqueVRegDef(Result);
++  if (!And || And->getParent() != Cmp.getParent())
++    return false;
++  unsigned Bits = 8;
++  switch (And->getOpcode()) {
++  default:
++    return false;
++  case M68k::AND8di:
++    break;
++  case M68k::AND16di:
++    Bits = 16;
++    break;
++  case M68k::AND32di:
++    Bits = 32;
++    break;
++  }
++  Register Src = And->getOperand(1).getReg();
++  if (!And->getOperand(2).isImm() || And->getOperand(1).getSubReg() ||
++      !Src.isVirtual())
++    return false;
++  uint64_t Mask =
++      And->getOperand(2).getImm() & maskTrailingOnes<uint64_t>(Bits);
++  // Without a copy, a short AND has the same size and is faster.
++  if (!isPowerOf2_64(Mask) || (Bits != 32 && MRI->hasOneNonDBGUse(Src)) ||
++      !needsOnly(Cmp, /*AlsoN=*/false))
++    return false;
++
++  MachineBasicBlock &MBB = *Cmp.getParent();
++  const DebugLoc &DL = Cmp.getDebugLoc();
++  MRI->clearKillFlags(Src);
++  // BTST looks at a register of 32 bits.
++  if (Bits != 32) {
++    Register Undef = MRI->createVirtualRegister(&M68k::DR32RegClass);
++    Register Wide = MRI->createVirtualRegister(&M68k::DR32RegClass);
++    BuildMI(MBB, Cmp, DL, TII->get(TargetOpcode::IMPLICIT_DEF), Undef);
++    BuildMI(MBB, Cmp, DL, TII->get(TargetOpcode::INSERT_SUBREG), Wide)
++        .addReg(Undef)
++        .addReg(Src)
++        .addImm(Bits == 8 ? M68k::MxSubRegIndex8Lo : M68k::MxSubRegIndex16Lo);
++    Src = Wide;
++  } else if (!MRI->constrainRegClass(Src, &M68k::DR32RegClass)) {
++    return false;
++  }
++  BuildMI(MBB, Cmp, DL, TII->get(M68k::BTST32di))
++      .addReg(Src)
++      .addImm(Log2_64(Mask));
++  Cmp.eraseFromParent();
++  And->eraseFromParent();
++  return true;
++}
++
++bool M68kCCRCopies::runOnMachineFunction(MachineFunction &MF) {
++  if (skipFunction(MF.getFunction()))
++    return false;
++  const M68kSubtarget &STI = MF.getSubtarget<M68kSubtarget>();
++  TII = STI.getInstrInfo();
++  TRI = STI.getRegisterInfo();
++  MRI = &MF.getRegInfo();
++
++  bool Changed = false;
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : make_early_inc_range(MBB))
++      Changed |= replace(MI) || changeAndToBtst(MI);
++  return Changed;
++}
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index 93b582111..00cd6c4fb 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -230,6 +230,14 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+   case M68k::MOVM32mp_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM32mp), /*IsRM=*/true);
+ 
++  case M68k::CMP32xi:
++    MI.setDesc(TII->get(
++        M68k::DR32RegClass.contains(MI.getOperand(1).getReg()) ? M68k::CMP32di
++        : isInt<16>(static_cast<int32_t>(MI.getOperand(0).getImm()))
++            ? M68k::CMP32aw
++            : M68k::CMP32ai));
++    return true;
++
+ #define ADD_SUB(NAME, SUFFIX, D_SUFFIX, A_SUFFIX)                              \
+   case M68k::NAME##32##SUFFIX:                                                 \
+     MI.setDesc(TII->get(M68k::DR32RegClass.contains(MI.getOperand(0).getReg()) \
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index b9fd8d583..8424e8cf9 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -306,6 +306,19 @@ private:
+   bool SelectARIPI(SDNode *Parent, SDValue N, SDValue &Base);
+   bool SelectARIPD(SDNode *Parent, SDValue N, SDValue &Base);
+   bool SelectARID(SDNode *Parent, SDValue N, SDValue &Imm, SDValue &Base);
++
++  /// Match a value whose low \p Bits bits are zero. \p Hi has the same other bits.
++  template <unsigned Bits> bool SelectLowZero(SDValue N, SDValue &Hi) {
++    unsigned Size = N.getValueSizeInBits();
++    if (!CurDAG->MaskedValueIsZero(N, APInt::getLowBitsSet(Size, Bits)))
++      return false;
++    Hi = N;
++    if (N.getOpcode() == ISD::AND && N.hasOneUse())
++      if (auto *C = dyn_cast<ConstantSDNode>(N.getOperand(1)))
++        if (C->getAPIntValue() == APInt::getHighBitsSet(Size, Size - Bits))
++          Hi = N.getOperand(0);
++    return !isa<ConstantSDNode>(Hi);
++  }
+   bool SelectARII(SDNode *Parent, SDValue N, SDValue &Imm, SDValue &Base,
+                   SDValue &Index);
+   bool SelectAL(SDNode *Parent, SDValue N, SDValue &Sym);
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index c7f10ff0c..35db0eb98 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -620,6 +620,29 @@ foreach S = [8, 16, 32] in {
+   def CMP#S#bi : MxCmp_BI<!cast<MxType>("MxType"#S#"d")>;
+ } // foreach
+ 
++// CMPA compares all 32 bits, the word form extends its operand.
++let Defs = [CCR] in {
++def CMP32aw : MxInst<(outs), (ins Mxi16imm:$imm, MxARD32:$reg),
++                     "cmpa.w\t$imm, $reg", []> {
++  let isCodeGenOnly = 1;
++  let Inst = (ascend
++    (descend 0b1011, (operand "$reg", 3), 0b011, MxEncAddrMode_i<"imm", 16>.EA),
++    MxEncAddrMode_i<"imm", 16>.Supplement);
++}
++def CMP32ai : MxInst<(outs), (ins Mxi32imm:$imm, MxARD32:$reg),
++                     "cmpa.l\t$imm, $reg", []> {
++  let isCodeGenOnly = 1;
++  let Inst = (ascend
++    (descend 0b1011, (operand "$reg", 3), 0b111, MxEncAddrMode_i<"imm", 32>.EA),
++    MxEncAddrMode_i<"imm", 32>.Supplement);
++}
++// The register allocator chooses between CMPI and CMPA.
++def CMP32xi : MxPseudo<(outs), (ins Mxi32imm:$imm, MxXRD32:$reg)>;
++}
++def Mxi32immNonZero : PatLeaf<(i32 imm), [{ return !N->isZero(); }]>;
++let AddedComplexity = 1 in
++def : Pat<(MxCmp Mxi32immNonZero:$imm, i32:$reg), (CMP32xi imm:$imm, $reg)>;
++
+ def CMP8dd : MxCmp_RR<MxType8d>;
+ foreach S = [16, 32] in {
+   def CMP#S#dr : MxCmp_RR<!cast<MxType>("MxType"#S#"r"),
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index ac99f9423..a651be0c7 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -307,6 +307,19 @@ def CALLp : MxCall<MxARID32, MxEncAddrMode_p<"dst">>;
+ def CALLb : MxCall<MxAL32,  MxEncAddrMode_abs<"dst", true>>;
+ def CALLj : MxCall<MxARI32, MxEncAddrMode_j<"dst">>;
+ 
++// The same as CALLb and JMP32b, but encoded relative to PC. The assembler backend
++// changes it to the absolute form if the destination is not within reach or not in
++// this section.
++let isCodeGenOnly = 1 in
++def CALLr : MxCall<MxAL32, MxEncAddrMode_q<"dst">>;
++let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1 in
++def JMP32r : MxInst<(outs), (ins MxAL32:$dst), "jmp\t$dst", []> {
++  let Inst = (ascend
++    (descend 0b0100, 0b1110, 0b11, MxEncAddrMode_q<"dst">.EA),
++    MxEncAddrMode_q<"dst">.Supplement
++  );
++}
++
+ multiclass CallPat<MxCall callOp, Predicate pred> {
+   let Predicates = [pred] in {
+     def : Pat<(MxCall (i32 tglobaladdr:$dst)),  (callOp tglobaladdr:$dst)>;
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index fda3253f4..53bde0372 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -776,6 +776,40 @@ def: Pat<(MxZExtLoadi32i16 MxCP_ARID:$src), (MOVZXd32p16 MxARID16:$src)>;
+ def: Pat<(MxZExtLoadi32i16 MxCP_ARII:$src), (MOVZXd32f16 MxARII16:$src)>;
+ def: Pat<(MxZExtLoadi32i16 MxCP_PCD :$src), (MOVZXd32q16 MxPCD16 :$src)>;
+ 
++// An OR into bits that are zero replaces the low part of the register.
++let AddedComplexity = 20 in {
++def: Pat<(or MxLowZero8i32:$hi, (MxZExtLoadi32i8 MxCP_ARI:$src)),
++          (INSERT_SUBREG $hi, (MOV8dj MxARI8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i32:$hi, (MxZExtLoadi32i8 MxCP_ARID:$src)),
++          (INSERT_SUBREG $hi, (MOV8dp MxARID8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i32:$hi, (MxZExtLoadi32i8 MxCP_ARII:$src)),
++          (INSERT_SUBREG $hi, (MOV8df MxARII8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i32:$hi, (MxZExtLoadi32i8 MxCP_AL:$src)),
++          (INSERT_SUBREG $hi, (MOV8db MxAL8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i32:$hi, (i32 (zext i8:$src))),
++          (INSERT_SUBREG $hi, MxDRD8:$src, MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i16:$hi, (MxZExtLoadi16i8 MxCP_ARI:$src)),
++          (INSERT_SUBREG $hi, (MOV8dj MxARI8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i16:$hi, (MxZExtLoadi16i8 MxCP_ARID:$src)),
++          (INSERT_SUBREG $hi, (MOV8dp MxARID8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i16:$hi, (MxZExtLoadi16i8 MxCP_ARII:$src)),
++          (INSERT_SUBREG $hi, (MOV8df MxARII8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i16:$hi, (MxZExtLoadi16i8 MxCP_AL:$src)),
++          (INSERT_SUBREG $hi, (MOV8db MxAL8:$src), MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero8i16:$hi, (i16 (zext i8:$src))),
++          (INSERT_SUBREG $hi, MxDRD8:$src, MxSubRegIndex8Lo)>;
++def: Pat<(or MxLowZero16i32:$hi, (MxZExtLoadi32i16 MxCP_ARI:$src)),
++          (INSERT_SUBREG $hi, (MOV16dj MxARI16:$src), MxSubRegIndex16Lo)>;
++def: Pat<(or MxLowZero16i32:$hi, (MxZExtLoadi32i16 MxCP_ARID:$src)),
++          (INSERT_SUBREG $hi, (MOV16dp MxARID16:$src), MxSubRegIndex16Lo)>;
++def: Pat<(or MxLowZero16i32:$hi, (MxZExtLoadi32i16 MxCP_ARII:$src)),
++          (INSERT_SUBREG $hi, (MOV16df MxARII16:$src), MxSubRegIndex16Lo)>;
++def: Pat<(or MxLowZero16i32:$hi, (MxZExtLoadi32i16 MxCP_AL:$src)),
++          (INSERT_SUBREG $hi, (MOV16db MxAL16:$src), MxSubRegIndex16Lo)>;
++def: Pat<(or MxLowZero16i32:$hi, (i32 (zext i16:$src))),
++          (INSERT_SUBREG $hi, MxDRD16:$src, MxSubRegIndex16Lo)>;
++}
++
+ // i16 <- anyext i8
+ def: Pat<(i16 (anyext i8:$src)), (MOVXd16d8 MxDRD8:$src)>;
+ def: Pat<(MxExtLoadi16i8 MxCP_ARI:$src),
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index b80b23e2f..0807d4a47 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -606,6 +606,12 @@ def MxSExtLoadi16i8  : PatFrag<(ops node:$ptr), (i16 (sextloadi8 node:$ptr))>;
+ def MxSExtLoadi32i8  : PatFrag<(ops node:$ptr), (i32 (sextloadi8 node:$ptr))>;
+ def MxSExtLoadi32i16 : PatFrag<(ops node:$ptr), (i32 (sextloadi16 node:$ptr))>;
+ 
++// A value with zeros in the low 8 or 16 bits. A mask that only clears these bits
++// is removed.
++def MxLowZero8i16  : ComplexPattern<i16, 1, "SelectLowZero<8>">;
++def MxLowZero8i32  : ComplexPattern<i32, 1, "SelectLowZero<8>">;
++def MxLowZero16i32 : ComplexPattern<i32, 1, "SelectLowZero<16>">;
++
+ def MxZExtLoadi8i1   : PatFrag<(ops node:$ptr), (i8  (zextloadi1 node:$ptr))>;
+ def MxZExtLoadi16i1  : PatFrag<(ops node:$ptr), (i16 (zextloadi1 node:$ptr))>;
+ def MxZExtLoadi32i1  : PatFrag<(ops node:$ptr), (i32 (zextloadi1 node:$ptr))>;
+diff --git a/llvm/lib/Target/M68k/M68kMCInstLower.cpp b/llvm/lib/Target/M68k/M68kMCInstLower.cpp
+index 21dc70bf8..d2ab7f0df 100644
+--- a/llvm/lib/Target/M68k/M68kMCInstLower.cpp
++++ b/llvm/lib/Target/M68k/M68kMCInstLower.cpp
+@@ -182,10 +182,15 @@ void M68kMCInstLower::Lower(const MachineInstr *MI, MCInst &OutMI) const {
+       // address can be used unless the code must be position independent.
+       Opcode = !MF.getSubtarget<M68kSubtarget>().atLeastM68020() &&
+                        !TM.isPositionIndependent()
+-                   ? M68k::JMP32b
++                   ? M68k::JMP32r
+                    : M68k::BRA8;
+       break;
+     }
+     OutMI.setOpcode(Opcode);
+   }
++
++  // The assembler backend decides if the absolute address is necessary.
++  if (Opcode == M68k::CALLb && !TM.isPositionIndependent() &&
++      OutMI.getOperand(0).isExpr())
++    OutMI.setOpcode(M68k::CALLr);
+ }
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index c621dfdc2..48e36b4b3 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -72,6 +72,7 @@ private:
+   bool changeBoolean(MachineInstr &MI) const;
+   bool changeLongImmediate(MachineInstr &MI) const;
+   bool changeShift(MachineInstr &MI) const;
++  bool changeSavedRegisters(MachineBasicBlock &MBB) const;
+ };
+ 
+ char M68kPeephole::ID = 0;
+@@ -537,6 +538,104 @@ bool M68kPeephole::changeShift(MachineInstr &MI) const {
+   return true;
+ }
+ 
++/// If \p MI adds a constant to %sp, return it.
++static std::optional<int64_t> getSPChange(const MachineInstr &MI) {
++  unsigned Opc = MI.getOpcode();
++  if ((Opc != M68k::ADD32ai && Opc != M68k::SUB32ai) ||
++      MI.getOperand(0).getReg() != M68k::SP || !MI.getOperand(2).isImm())
++    return std::nullopt;
++  int64_t Imm = MI.getOperand(2).getImm();
++  return Opc == M68k::SUB32ai ? -Imm : Imm;
++}
++
++/// Saved registers are at the end of the frame, so they can be pushed before the
++/// rest of it is allocated, and popped after this was released.
++bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
++  bool Changed = false;
++  for (auto I = MBB.begin(); I != MBB.end(); ++I) {
++    auto Next = std::next(I);
++    if (Next == MBB.end())
++      break;
++    bool IsSave = Next->getOpcode() == M68k::MOVM32pm;
++    if (!IsSave && I->getOpcode() != M68k::MOVM32mp)
++      continue;
++    MachineInstr &Move = IsSave ? *Next : *I, &Adjust = IsSave ? *I : *Next;
++    if (!Move.getFlag(IsSave ? MachineInstr::FrameSetup
++                             : MachineInstr::FrameDestroy))
++      continue;
++    std::optional<int64_t> Change = getSPChange(Adjust);
++    const MachineOperand &Disp = Move.getOperand(IsSave ? 0 : 1);
++    if (!Change || !Disp.isImm() ||
++        Move.getOperand(IsSave ? 1 : 2).getReg() != M68k::SP)
++      continue;
++    unsigned Mask = Move.getOperand(IsSave ? 2 : 0).getImm();
++    int64_t Rest = Disp.getImm();
++    if (Rest < 0 || Rest + 4 * popcount(Mask) != std::abs(*Change) ||
++        (*Change < 0) != IsSave)
++      continue;
++
++    // One or two registers are moved in less space, and not slower, by MOVE.
++    if (popcount(Mask) <= 2) {
++      SmallVector<MCRegister, 2> Regs;
++      for (unsigned N = 0; N != 16; ++N)
++        if (Mask & (1u << N))
++          Regs.push_back(M68k::SPILLRegClass.getRegister(N));
++      if (IsSave)
++        std::reverse(Regs.begin(), Regs.end());
++      auto At = IsSave ? I : std::next(Next);
++      for (MCRegister Reg : Regs) {
++        bool IsData = M68k::DR32RegClass.contains(Reg);
++        if (IsSave) {
++          BuildMI(MBB, At, Move.getDebugLoc(), TII->get(M68k::MOV32er))
++              .addReg(M68k::SP)
++              .addReg(Reg)
++              .setMIFlags(Move.getFlags());
++        } else {
++          BuildMI(MBB, At, Move.getDebugLoc(),
++                  TII->get(IsData ? M68k::MOV32do : M68k::MOV32ao), Reg)
++              .addReg(M68k::SP)
++              .setMIFlags(Move.getFlags());
++        }
++      }
++      if (Rest)
++        BuildMI(MBB, IsSave ? At : I, Adjust.getDebugLoc(),
++                TII->get(IsSave ? M68k::SUB32ai : M68k::ADD32ai), M68k::SP)
++            .addReg(M68k::SP)
++            .addImm(Rest)
++            .setMIFlags(Adjust.getFlags());
++      auto Last = std::prev(At);
++      Move.eraseFromParent();
++      Adjust.eraseFromParent();
++      I = Last;
++      Changed = true;
++      continue;
++    }
++
++    // The adjustment goes to the other side of the move.
++    auto Place = IsSave ? std::next(Next) : I;
++    auto New = BuildMI(MBB, IsSave ? I : std::next(Next), Move.getDebugLoc(),
++                       TII->get(IsSave ? M68k::MOVM32em : M68k::MOVM32mo));
++    if (IsSave)
++      New.addReg(M68k::SP).addImm(Mask);
++    else
++      New.addImm(Mask).addReg(M68k::SP);
++    for (const MachineOperand &MO : Move.implicit_operands())
++      New.add(MO);
++    New.cloneMemRefs(Move).setMIFlags(Move.getFlags());
++    if (Rest)
++      BuildMI(MBB, Place, Adjust.getDebugLoc(),
++              TII->get(IsSave ? M68k::SUB32ai : M68k::ADD32ai), M68k::SP)
++          .addReg(M68k::SP)
++          .addImm(Rest)
++          .setMIFlags(Adjust.getFlags());
++    Move.eraseFromParent();
++    Adjust.eraseFromParent();
++    I = New.getInstr()->getIterator();
++    Changed = true;
++  }
++  return Changed;
++}
++
+ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+   if (skipFunction(MF.getFunction()))
+     return false;
+@@ -545,6 +644,10 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+   TRI = STI.getRegisterInfo();
+ 
+   bool Changed = false;
++  // The CFI instructions describe the original order.
++  if (MF.getFrameInstructions().empty())
++    for (MachineBasicBlock &MBB : MF)
++      Changed |= changeSavedRegisters(MBB);
+   for (MachineBasicBlock &MBB : MF)
+     for (MachineInstr &MI : make_early_inc_range(MBB))
+       Changed |= changeAddSub(MI) || changeCompareWithZero(MI) ||
+diff --git a/llvm/lib/Target/M68k/M68kTargetMachine.cpp b/llvm/lib/Target/M68k/M68kTargetMachine.cpp
+index a9541db19..75d3b2c87 100644
+--- a/llvm/lib/Target/M68k/M68kTargetMachine.cpp
++++ b/llvm/lib/Target/M68k/M68kTargetMachine.cpp
+@@ -44,6 +44,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeM68kTarget() {
+   initializeM68kGlobalBaseRegPass(*PR);
+   initializeM68kCollapseMOVEMPass(*PR);
+   initializeM68kPeepholePass(*PR);
++  initializeM68kCCRCopiesPass(*PR);
+ }
+ 
+ namespace {
+@@ -129,6 +130,7 @@ public:
+   bool addRegBankSelect() override;
+   bool addGlobalInstructionSelect() override;
+   bool addInstSelector() override;
++  void addPreRegAlloc() override;
+   void addPreSched2() override;
+   void addPreEmitPass() override;
+ };
+@@ -170,6 +172,11 @@ bool M68kPassConfig::addGlobalInstructionSelect() {
+   return false;
+ }
+ 
++void M68kPassConfig::addPreRegAlloc() {
++  if (getOptLevel() != CodeGenOptLevel::None)
++    addPass(createM68kCCRCopiesPass());
++}
++
+ void M68kPassConfig::addPreSched2() { addPass(createM68kExpandPseudoPass()); }
+ 
+ void M68kPassConfig::addPreEmitPass() {
+diff --git a/llvm/lib/Target/M68k/M68kTargetTransformInfo.h b/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
+index aea0ac413..c844f8b88 100644
+--- a/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
++++ b/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
+@@ -42,9 +42,9 @@ public:
+                           OptimizationRemarkEmitter *ORE) const override {
+     BaseT::getUnrollingPreferences(L, SE, UP, ORE);
+     // A taken branch is cheap compared to the other instructions, and memory is
+-    // small. Unroll completely only if the code does not grow much; -O3 has a
++    // small. Unroll completely only if the code hardly grows; -O3 has a
+     // higher default threshold and gets more.
+-    UP.Threshold = UP.Threshold >= 300 ? 100 : 40;
++    UP.Threshold = UP.Threshold >= 300 ? 100 : 10;
+   }
+ };
+ 
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+index 55067f0f4..9ec83be8d 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -116,6 +116,12 @@ static unsigned getRelaxedOpcodeBranch(unsigned Op) {
+   default:
+     return Op;
+ 
++  // (d16,%pc) -> (xxx).l
++  case M68k::CALLr:
++    return M68k::CALLb;
++  case M68k::JMP32r:
++    return M68k::JMP32b;
++
+   // 8 -> 16
+   case M68k::BRA8:
+     return M68k::BRA16;
+@@ -192,6 +198,8 @@ bool M68kAsmBackend::mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand>,
+   unsigned Relaxed = getRelaxedOpcode(Opcode);
+   if (Relaxed == Opcode)
+     return false;
++  if (Opcode == M68k::CALLr || Opcode == M68k::JMP32r)
++    return true;
+ 
+   // A word branch can only become a long one if the CPU has long branches.
+   return Allows32BitBranch || getRelaxedOpcode(Relaxed) != Relaxed;
+diff --git a/llvm/test/CodeGen/M68k/Arith/add.ll b/llvm/test/CodeGen/M68k/Arith/add.ll
+index e9a050448..ea0218ace 100644
+--- a/llvm/test/CodeGen/M68k/Arith/add.ll
++++ b/llvm/test/CodeGen/M68k/Arith/add.ll
+@@ -40,8 +40,7 @@ define fastcc void @test2_fast(ptr inreg %a) nounwind {
+ define fastcc void @test3(ptr inreg %a) nounwind {
+ ; CHECK-LABEL: test3:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.l (%a0), %d0
+ ; CHECK-NEXT:    moveq #0, %d1
+ ; CHECK-NEXT:    move.l #-2147483648, %d2
+@@ -49,8 +48,7 @@ define fastcc void @test3(ptr inreg %a) nounwind {
+ ; CHECK-NEXT:    addx.l %d0, %d1
+ ; CHECK-NEXT:    move.l %d2, (4,%a0)
+ ; CHECK-NEXT:    move.l %d1, (%a0)
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+   %aa = load i64, ptr %a
+   %b = add i64 %aa, 2147483648
+@@ -61,8 +59,7 @@ define fastcc void @test3(ptr inreg %a) nounwind {
+ define fastcc void @test4(ptr inreg %a) nounwind {
+ ; CHECK-LABEL: test4:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.l (%a0), %d0
+ ; CHECK-NEXT:    moveq #0, %d1
+ ; CHECK-NEXT:    moveq #127, %d2
+@@ -71,8 +68,7 @@ define fastcc void @test4(ptr inreg %a) nounwind {
+ ; CHECK-NEXT:    addx.l %d0, %d1
+ ; CHECK-NEXT:    move.l %d2, (4,%a0)
+ ; CHECK-NEXT:    move.l %d1, (%a0)
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+   %aa = load i64, ptr %a
+   %b = add i64 %aa, 128
+diff --git a/llvm/test/CodeGen/M68k/Arith/bitwise.ll b/llvm/test/CodeGen/M68k/Arith/bitwise.ll
+index 6d14afa31..c5256cce5 100644
+--- a/llvm/test/CodeGen/M68k/Arith/bitwise.ll
++++ b/llvm/test/CodeGen/M68k/Arith/bitwise.ll
+@@ -204,8 +204,7 @@ define i32 @eoril(i32 %a) nounwind {
+ define i64 @lshr64(i64 %a, i64 %b) nounwind {
+ ; CHECK-LABEL: lshr64:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    movem.l %d2-%d4, (0,%sp) ; 16-byte Folded Spill
++; CHECK-NEXT:    movem.l %d2-%d4, -(%sp) ; 16-byte Folded Spill
+ ; CHECK-NEXT:    move.l (28,%sp), %d3
+ ; CHECK-NEXT:    move.l (16,%sp), %d2
+ ; CHECK-NEXT:    move.l %d3, %d1
+@@ -236,8 +235,7 @@ define i64 @lshr64(i64 %a, i64 %b) nounwind {
+ ; CHECK-NEXT:    lsr.l %d3, %d1
+ ; CHECK-NEXT:    or.l %d2, %d1
+ ; CHECK-NEXT:  .LBB18_6:
+-; CHECK-NEXT:    movem.l (0,%sp), %d2-%d4 ; 16-byte Folded Reload
+-; CHECK-NEXT:    lea (12,%sp), %sp
++; CHECK-NEXT:    movem.l (%sp)+, %d2-%d4 ; 16-byte Folded Reload
+ ; CHECK-NEXT:    rts
+   %1 = lshr i64 %a, %b
+   ret i64 %1
+@@ -246,8 +244,8 @@ define i64 @lshr64(i64 %a, i64 %b) nounwind {
+ define i64 @ashr64(i64 %a, i64 %b) nounwind {
+ ; CHECK-LABEL: ashr64:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    subq.l #8, %sp
+-; CHECK-NEXT:    movem.l %d2-%d3, (0,%sp) ; 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.l (24,%sp), %d2
+ ; CHECK-NEXT:    move.l (12,%sp), %d0
+ ; CHECK-NEXT:    move.l %d2, %d3
+@@ -278,8 +276,8 @@ define i64 @ashr64(i64 %a, i64 %b) nounwind {
+ ; CHECK-NEXT:    moveq #31, %d2
+ ; CHECK-NEXT:  .LBB19_5:
+ ; CHECK-NEXT:    asr.l %d2, %d0
+-; CHECK-NEXT:    movem.l (0,%sp), %d2-%d3 ; 12-byte Folded Reload
+-; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
+ ; CHECK-NEXT:    rts
+   %1 = ashr i64 %a, %b
+   ret i64 %1
+@@ -288,8 +286,7 @@ define i64 @ashr64(i64 %a, i64 %b) nounwind {
+ define i64 @shl64(i64 %a, i64 %b) nounwind {
+ ; CHECK-LABEL: shl64:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    movem.l %d2-%d4, (0,%sp) ; 16-byte Folded Spill
++; CHECK-NEXT:    movem.l %d2-%d4, -(%sp) ; 16-byte Folded Spill
+ ; CHECK-NEXT:    move.l (28,%sp), %d3
+ ; CHECK-NEXT:    move.l (20,%sp), %d2
+ ; CHECK-NEXT:    move.l %d3, %d0
+@@ -320,8 +317,7 @@ define i64 @shl64(i64 %a, i64 %b) nounwind {
+ ; CHECK-NEXT:    lsl.l %d3, %d0
+ ; CHECK-NEXT:    or.l %d2, %d0
+ ; CHECK-NEXT:  .LBB20_6:
+-; CHECK-NEXT:    movem.l (0,%sp), %d2-%d4 ; 16-byte Folded Reload
+-; CHECK-NEXT:    lea (12,%sp), %sp
++; CHECK-NEXT:    movem.l (%sp)+, %d2-%d4 ; 16-byte Folded Reload
+ ; CHECK-NEXT:    rts
+   %1 = shl i64 %a, %b
+   ret i64 %1
+diff --git a/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll b/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
+index 05436fdfd..fda283eeb 100644
+--- a/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
++++ b/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
+@@ -50,8 +50,7 @@ entry:
+ define signext i16 @test4(i16 signext %x) nounwind {
+ ; CHECK-LABEL: test4:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.w (10,%sp), %d0
+ ; CHECK-NEXT:    muls #1986, %d0
+ ; CHECK-NEXT:    swap %d0
+@@ -60,8 +59,7 @@ define signext i16 @test4(i16 signext %x) nounwind {
+ ; CHECK-NEXT:    lsr.w %d1, %d2
+ ; CHECK-NEXT:    add.w %d2, %d0
+ ; CHECK-NEXT:    ; kill: def $wd0 killed $wd0 killed $d0
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+ 	%div = sdiv i16 %x, 33		; <i32> [#uses=1]
+@@ -86,8 +84,7 @@ define i32 @test5(i32 %A) nounwind {
+ define signext i16 @test6(i16 signext %x) nounwind {
+ ; CHECK-LABEL: test6:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.w (10,%sp), %d0
+ ; CHECK-NEXT:    muls #26215, %d0
+ ; CHECK-NEXT:    swap %d0
+@@ -97,8 +94,7 @@ define signext i16 @test6(i16 signext %x) nounwind {
+ ; CHECK-NEXT:    asr.w #2, %d0
+ ; CHECK-NEXT:    add.w %d2, %d0
+ ; CHECK-NEXT:    ; kill: def $wd0 killed $wd0 killed $d0
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   %div = sdiv i16 %x, 10
+@@ -156,8 +152,7 @@ define i8 @test9(i8 %x) nounwind {
+ define i32 @testsize1(i32 %x) minsize nounwind {
+ ; CHECK-LABEL: testsize1:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    moveq #31, %d1
+ ; CHECK-NEXT:    move.l (8,%sp), %d2
+ ; CHECK-NEXT:    move.l %d2, %d0
+@@ -166,8 +161,7 @@ define i32 @testsize1(i32 %x) minsize nounwind {
+ ; CHECK-NEXT:    lsr.l %d1, %d0
+ ; CHECK-NEXT:    add.l %d2, %d0
+ ; CHECK-NEXT:    asr.l #5, %d0
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+ 	%div = sdiv i32 %x, 32
+diff --git a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+index a1d4a29c6..92a6c1d28 100644
+--- a/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/smul-with-overflow.ll
+@@ -61,8 +61,9 @@ declare {i32, i1} @llvm.smul.with.overflow.i32(i32, i32)
+ define fastcc i1 @test1(i32 %v1, i32 %v2) nounwind {
+ ; CHECK-LABEL: test1:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    lea (-28,%sp), %sp
+-; CHECK-NEXT:    movem.l %d2-%d3, (20,%sp) ; 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    lea (-20,%sp), %sp
+ ; CHECK-NEXT:    move.l %d1, %d2
+ ; CHECK-NEXT:    move.l %d0, %d3
+ ; CHECK-NEXT:    moveq #31, %d0
+@@ -89,8 +90,9 @@ define fastcc i1 @test1(i32 %v1, i32 %v2) nounwind {
+ ; CHECK-NEXT:    jsr printf
+ ; CHECK-NEXT:    moveq #1, %d0
+ ; CHECK-NEXT:  .LBB3_3: ; %overflow
+-; CHECK-NEXT:    movem.l (20,%sp), %d2-%d3 ; 12-byte Folded Reload
+-; CHECK-NEXT:    lea (28,%sp), %sp
++; CHECK-NEXT:    lea (20,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
+ ; CHECK-NEXT:    rts
+ entry:
+   %t = call {i32, i1} @llvm.smul.with.overflow.i32(i32 %v1, i32 %v2)
+@@ -110,8 +112,9 @@ overflow:
+ define fastcc i1 @test2(i32 %v1, i32 %v2) nounwind {
+ ; CHECK-LABEL: test2:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    lea (-28,%sp), %sp
+-; CHECK-NEXT:    movem.l %d2-%d3, (20,%sp) ; 12-byte Folded Spill
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    lea (-20,%sp), %sp
+ ; CHECK-NEXT:    move.l %d1, (12,%sp)
+ ; CHECK-NEXT:    moveq #31, %d2
+ ; CHECK-NEXT:    asr.l %d2, %d1
+@@ -139,8 +142,9 @@ define fastcc i1 @test2(i32 %v1, i32 %v2) nounwind {
+ ; CHECK-NEXT:    jsr printf
+ ; CHECK-NEXT:    moveq #1, %d0
+ ; CHECK-NEXT:  .LBB4_2: ; %overflow
+-; CHECK-NEXT:    movem.l (20,%sp), %d2-%d3 ; 12-byte Folded Reload
+-; CHECK-NEXT:    lea (28,%sp), %sp
++; CHECK-NEXT:    lea (20,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
+ ; CHECK-NEXT:    rts
+ entry:
+   %t = call {i32, i1} @llvm.smul.with.overflow.i32(i32 %v1, i32 %v2)
+diff --git a/llvm/test/CodeGen/M68k/Atomics/cmpxchg.ll b/llvm/test/CodeGen/M68k/Atomics/cmpxchg.ll
+index d99a9fbf5..7413f39a5 100644
+--- a/llvm/test/CodeGen/M68k/Atomics/cmpxchg.ll
++++ b/llvm/test/CodeGen/M68k/Atomics/cmpxchg.ll
+@@ -8,8 +8,8 @@
+ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; NO-ATOMIC-LABEL: cmpxchg_i8_monotonic_monotonic:
+ ; NO-ATOMIC:       ; %bb.0:
+-; NO-ATOMIC-NEXT:    lea (-20,%sp), %sp
+-; NO-ATOMIC-NEXT:    move.l %d2, (16,%sp) ; 8-byte Folded Spill
++; NO-ATOMIC-NEXT:    move.l %d2, -(%sp)
++; NO-ATOMIC-NEXT:    lea (-16,%sp), %sp
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.b (31,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (8,%sp)
+@@ -21,14 +21,13 @@ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; NO-ATOMIC-NEXT:    jsr __sync_val_compare_and_swap_1
+ ; NO-ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; NO-ATOMIC-NEXT:    seq %d0
+-; NO-ATOMIC-NEXT:    move.l (16,%sp), %d2 ; 8-byte Folded Reload
+-; NO-ATOMIC-NEXT:    lea (20,%sp), %sp
++; NO-ATOMIC-NEXT:    lea (16,%sp), %sp
++; NO-ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; NO-ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-LABEL: cmpxchg_i8_monotonic_monotonic:
+ ; ATOMIC:       ; %bb.0:
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d0
+ ; ATOMIC-NEXT:    move.b (11,%sp), %d1
+@@ -36,8 +35,7 @@ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; ATOMIC-NEXT:    cas.b %d2, %d0, (%a0)
+ ; ATOMIC-NEXT:    cmp.b %d1, %d2
+ ; ATOMIC-NEXT:    seq %d0
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+   %res = cmpxchg ptr %mem, i8 %cmp, i8 %new monotonic monotonic
+   %val = extractvalue {i8, i1} %res, 1
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll
+index 60439348a..87dd49754 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/cmpxchg.ll
+@@ -72,8 +72,8 @@ start:
+ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; NO-ATOMIC-LABEL: cmpxchg_i8_monotonic_monotonic:
+ ; NO-ATOMIC:       ; %bb.0:
+-; NO-ATOMIC-NEXT:    lea (-20,%sp), %sp
+-; NO-ATOMIC-NEXT:    move.l %d2, (16,%sp) ; 8-byte Folded Spill
++; NO-ATOMIC-NEXT:    move.l %d2, -(%sp)
++; NO-ATOMIC-NEXT:    lea (-16,%sp), %sp
+ ; NO-ATOMIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-NEXT:    move.b (31,%sp), %d0
+ ; NO-ATOMIC-NEXT:    move.l %d0, (8,%sp)
+@@ -85,14 +85,14 @@ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; NO-ATOMIC-NEXT:    jsr __sync_val_compare_and_swap_1
+ ; NO-ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; NO-ATOMIC-NEXT:    seq %d0
+-; NO-ATOMIC-NEXT:    move.l (16,%sp), %d2 ; 8-byte Folded Reload
+-; NO-ATOMIC-NEXT:    lea (20,%sp), %sp
++; NO-ATOMIC-NEXT:    lea (16,%sp), %sp
++; NO-ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; NO-ATOMIC-NEXT:    rts
+ ;
+ ; NO-ATOMIC-PIC-LABEL: cmpxchg_i8_monotonic_monotonic:
+ ; NO-ATOMIC-PIC:       ; %bb.0:
+-; NO-ATOMIC-PIC-NEXT:    lea (-20,%sp), %sp
+-; NO-ATOMIC-PIC-NEXT:    move.l %d2, (16,%sp) ; 8-byte Folded Spill
++; NO-ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
++; NO-ATOMIC-PIC-NEXT:    lea (-16,%sp), %sp
+ ; NO-ATOMIC-PIC-NEXT:    moveq #0, %d0
+ ; NO-ATOMIC-PIC-NEXT:    move.b (31,%sp), %d0
+ ; NO-ATOMIC-PIC-NEXT:    move.l %d0, (8,%sp)
+@@ -104,14 +104,13 @@ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; NO-ATOMIC-PIC-NEXT:    jsr (__sync_val_compare_and_swap_1@PLT,%pc)
+ ; NO-ATOMIC-PIC-NEXT:    cmp.b %d2, %d0
+ ; NO-ATOMIC-PIC-NEXT:    seq %d0
+-; NO-ATOMIC-PIC-NEXT:    move.l (16,%sp), %d2 ; 8-byte Folded Reload
+-; NO-ATOMIC-PIC-NEXT:    lea (20,%sp), %sp
++; NO-ATOMIC-PIC-NEXT:    lea (16,%sp), %sp
++; NO-ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+ ; NO-ATOMIC-PIC-NEXT:    rts
+ ;
+ ; ATOMIC-LABEL: cmpxchg_i8_monotonic_monotonic:
+ ; ATOMIC:       ; %bb.0:
+-; ATOMIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; ATOMIC-NEXT:    move.l %d2, -(%sp)
+ ; ATOMIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-NEXT:    move.b (15,%sp), %d0
+ ; ATOMIC-NEXT:    move.b (11,%sp), %d1
+@@ -119,14 +118,12 @@ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; ATOMIC-NEXT:    cas.b %d2, %d0, (%a0)
+ ; ATOMIC-NEXT:    cmp.b %d1, %d2
+ ; ATOMIC-NEXT:    seq %d0
+-; ATOMIC-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; ATOMIC-NEXT:    addq.l #4, %sp
++; ATOMIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-NEXT:    rts
+ ;
+ ; ATOMIC-PIC-LABEL: cmpxchg_i8_monotonic_monotonic:
+ ; ATOMIC-PIC:       ; %bb.0:
+-; ATOMIC-PIC-NEXT:    subq.l #4, %sp
+-; ATOMIC-PIC-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; ATOMIC-PIC-NEXT:    move.l %d2, -(%sp)
+ ; ATOMIC-PIC-NEXT:    move.l (16,%sp), %a0
+ ; ATOMIC-PIC-NEXT:    move.b (15,%sp), %d0
+ ; ATOMIC-PIC-NEXT:    move.b (11,%sp), %d1
+@@ -134,8 +131,7 @@ define i1 @cmpxchg_i8_monotonic_monotonic(i8 %cmp, i8 %new, ptr %mem) nounwind {
+ ; ATOMIC-PIC-NEXT:    cas.b %d2, %d0, (%a0)
+ ; ATOMIC-PIC-NEXT:    cmp.b %d1, %d2
+ ; ATOMIC-PIC-NEXT:    seq %d0
+-; ATOMIC-PIC-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; ATOMIC-PIC-NEXT:    addq.l #4, %sp
++; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+ ; ATOMIC-PIC-NEXT:    rts
+   %res = cmpxchg ptr %mem, i8 %cmp, i8 %new monotonic monotonic
+   %val = extractvalue {i8, i1} %res, 1
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll
+index 9dc9069dd..90fbcefcf 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll
+@@ -10,8 +10,7 @@
+ define void @test0() nounwind {
+ ; CHECK-LABEL: test0:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %a2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
+ ; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, %a1
+ ; CHECK-NEXT:    adda.l #dst@GOTOFF, %a1
+@@ -20,8 +19,7 @@ define void @test0() nounwind {
+ ; CHECK-NEXT:    lea src@GOTOFF, %a1
+ ; CHECK-NEXT:    lea dst@GOTOFF, %a2
+ ; CHECK-NEXT:    move.l (0,%a0,%a1), (0,%a0,%a2)
+-; CHECK-NEXT:    move.l (0,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ entry:
+     store ptr @dst, ptr @ptr
+@@ -37,8 +35,7 @@ entry:
+ define void @test1() nounwind {
+ ; CHECK-LABEL: test1:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %a2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
+ ; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, %a1
+ ; CHECK-NEXT:    adda.l #dst2@GOTOFF, %a1
+@@ -47,8 +44,7 @@ define void @test1() nounwind {
+ ; CHECK-NEXT:    lea src2@GOTOFF, %a1
+ ; CHECK-NEXT:    lea dst2@GOTOFF, %a2
+ ; CHECK-NEXT:    move.l (0,%a0,%a1), (0,%a0,%a2)
+-; CHECK-NEXT:    move.l (0,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ entry:
+     store ptr @dst2, ptr @ptr2
+@@ -78,15 +74,13 @@ declare ptr @afoo(...)
+ define void @test3() nounwind {
+ ; CHECK-LABEL: test3:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %a2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
+ ; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a2
+ ; CHECK-NEXT:    jsr (afoo@PLT,%pc)
+ ; CHECK-NEXT:    lea pfoo@GOTOFF, %a1
+ ; CHECK-NEXT:    move.l %a0, (0,%a2,%a1)
+ ; CHECK-NEXT:    jsr (%a0)
+-; CHECK-NEXT:    move.l (0,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ entry:
+     %tmp = call ptr(...) @afoo()
+@@ -117,8 +111,7 @@ entry:
+ define void @test5() nounwind {
+ ; CHECK-LABEL: test5:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %a2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
+ ; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, %a1
+ ; CHECK-NEXT:    adda.l #dst6@GOTOFF, %a1
+@@ -127,8 +120,7 @@ define void @test5() nounwind {
+ ; CHECK-NEXT:    lea src6@GOTOFF, %a1
+ ; CHECK-NEXT:    lea dst6@GOTOFF, %a2
+ ; CHECK-NEXT:    move.l (0,%a0,%a1), (0,%a0,%a2)
+-; CHECK-NEXT:    move.l (0,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ entry:
+     store ptr @dst6, ptr @ptr6
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll
+index d3eda1fee..1af4ae127 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll
+@@ -100,8 +100,7 @@ entry:
+ define void @test5() nounwind {
+ ; CHECK-LABEL: test5:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %a2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
+ ; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+ ; CHECK-NEXT:    move.l %a0, %a1
+ ; CHECK-NEXT:    adda.l #dst6@GOTOFF, %a1
+@@ -110,8 +109,7 @@ define void @test5() nounwind {
+ ; CHECK-NEXT:    lea src6@GOTOFF, %a1
+ ; CHECK-NEXT:    lea dst6@GOTOFF, %a2
+ ; CHECK-NEXT:    move.l (0,%a0,%a1), (0,%a0,%a2)
+-; CHECK-NEXT:    move.l (0,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ entry:
+     store ptr @dst6, ptr @ptr6
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll b/llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll
+index 278abf7a3..33d3f2f20 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/frame-index-plus-index.ll
+@@ -8,15 +8,15 @@ declare void @use(ptr)
+ define i32 @load_idx(i32 %i) nounwind {
+ ; CHECK-LABEL: load_idx:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    lea (-36,%sp), %sp
+-; CHECK-NEXT:    move.l %a2, (32,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
++; CHECK-NEXT:    lea (-32,%sp), %sp
+ ; CHECK-NEXT:    lea (4,%sp), %a2
+ ; CHECK-NEXT:    move.l %a2, (%sp)
+ ; CHECK-NEXT:    jsr use
+ ; CHECK-NEXT:    move.l (40,%sp), %d0
+ ; CHECK-NEXT:    move.l (0,%a2,%d0), %d0
+-; CHECK-NEXT:    move.l (32,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    lea (36,%sp), %sp
++; CHECK-NEXT:    lea (32,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+   %v = alloca [7 x i32], align 4
+   call void @use(ptr %v)
+@@ -47,16 +47,16 @@ define void @store_idx(i32 %i, i32 %x) nounwind {
+ define ptr @addr_idx(i32 %i) nounwind {
+ ; CHECK-LABEL: addr_idx:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    lea (-1612,%sp), %sp
+-; CHECK-NEXT:    move.l %a2, (1608,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
++; CHECK-NEXT:    lea (-1608,%sp), %sp
+ ; CHECK-NEXT:    lea (8,%sp), %a2
+ ; CHECK-NEXT:    move.l %a2, (%sp)
+ ; CHECK-NEXT:    jsr use
+ ; CHECK-NEXT:    move.l %a2, %d0
+ ; CHECK-NEXT:    add.l (1616,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, %a0
+-; CHECK-NEXT:    move.l (1608,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    lea (1612,%sp), %sp
++; CHECK-NEXT:    lea (1608,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+   %v = alloca [400 x i32], align 4
+   call void @use(ptr %v)
+diff --git a/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll b/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
+index e56cd2935..23a84f34b 100644
+--- a/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
++++ b/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
+@@ -9,8 +9,8 @@ declare i32 @get(ptr)
+ define i32 @sum(ptr %p, i32 %n) nounwind {
+ ; M68000-LABEL: sum:
+ ; M68000:       ; %bb.0: ; %entry
+-; M68000-NEXT:    lea (-20,%sp), %sp
+-; M68000-NEXT:    movem.l %d2-%d4, (8,%sp) ; 16-byte Folded Spill
++; M68000-NEXT:    movem.l %d2-%d4, -(%sp) ; 16-byte Folded Spill
++; M68000-NEXT:    subq.l #8, %sp
+ ; M68000-NEXT:    moveq #0, %d2
+ ; M68000-NEXT:    move.l (28,%sp), %d3
+ ; M68000-NEXT:    move.l (24,%sp), %d4
+@@ -24,14 +24,14 @@ define i32 @sum(ptr %p, i32 %n) nounwind {
+ ; M68000-NEXT:    bne .LBB0_1
+ ; M68000-NEXT:  ; %bb.2: ; %exit
+ ; M68000-NEXT:    move.l %d2, %d0
+-; M68000-NEXT:    movem.l (8,%sp), %d2-%d4 ; 16-byte Folded Reload
+-; M68000-NEXT:    lea (20,%sp), %sp
++; M68000-NEXT:    addq.l #8, %sp
++; M68000-NEXT:    movem.l (%sp)+, %d2-%d4 ; 16-byte Folded Reload
+ ; M68000-NEXT:    rts
+ ;
+ ; M68020-LABEL: sum:
+ ; M68020:       ; %bb.0: ; %entry
+-; M68020-NEXT:    lea (-20,%sp), %sp
+-; M68020-NEXT:    movem.l %d2-%d4, (8,%sp) ; 16-byte Folded Spill
++; M68020-NEXT:    movem.l %d2-%d4, -(%sp) ; 16-byte Folded Spill
++; M68020-NEXT:    subq.l #8, %sp
+ ; M68020-NEXT:    moveq #0, %d2
+ ; M68020-NEXT:    move.l (28,%sp), %d3
+ ; M68020-NEXT:    move.l (24,%sp), %d4
+@@ -45,8 +45,8 @@ define i32 @sum(ptr %p, i32 %n) nounwind {
+ ; M68020-NEXT:    bne .LBB0_1
+ ; M68020-NEXT:  ; %bb.2: ; %exit
+ ; M68020-NEXT:    move.l %d2, %d0
+-; M68020-NEXT:    movem.l (8,%sp), %d2-%d4 ; 16-byte Folded Reload
+-; M68020-NEXT:    lea (20,%sp), %sp
++; M68020-NEXT:    addq.l #8, %sp
++; M68020-NEXT:    movem.l (%sp)+, %d2-%d4 ; 16-byte Folded Reload
+ ; M68020-NEXT:    rts
+ entry:
+   br label %loop
+diff --git a/llvm/test/CodeGen/M68k/Control/cmp.ll b/llvm/test/CodeGen/M68k/Control/cmp.ll
+index ed7495a6a..bcf211662 100644
+--- a/llvm/test/CodeGen/M68k/Control/cmp.ll
++++ b/llvm/test/CodeGen/M68k/Control/cmp.ll
+@@ -93,8 +93,7 @@ define i64 @test3(i64 %x) nounwind {
+ define i64 @test4(i64 %x) nounwind {
+ ; CHECK-LABEL: test4:
+ ; CHECK:       ; %bb.0:
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.l (8,%sp), %d1
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.l (12,%sp), %d2
+@@ -103,8 +102,7 @@ define i64 @test4(i64 %x) nounwind {
+ ; CHECK-NEXT:    slt %d1
+ ; CHECK-NEXT:    moveq #1, %d0
+ ; CHECK-NEXT:    and.l %d0, %d1
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+   %t = icmp slt i64 %x, 1
+   %r = zext i1 %t to i64
+diff --git a/llvm/test/CodeGen/M68k/Control/setcc.ll b/llvm/test/CodeGen/M68k/Control/setcc.ll
+index b7f272d0a..b9f2f8aeb 100644
+--- a/llvm/test/CodeGen/M68k/Control/setcc.ll
++++ b/llvm/test/CodeGen/M68k/Control/setcc.ll
+@@ -34,8 +34,7 @@ entry:
+ define fastcc i64 @t3(i64 %x) nounwind readnone ssp {
+ ; CHECK-LABEL: t3:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    moveq #0, %d2
+ ; CHECK-NEXT:    sub.l #18, %d1
+ ; CHECK-NEXT:    subx.l %d2, %d0
+@@ -45,8 +44,7 @@ define fastcc i64 @t3(i64 %x) nounwind readnone ssp {
+ ; CHECK-NEXT:    and.l %d0, %d1
+ ; CHECK-NEXT:    lsl.l #6, %d1
+ ; CHECK-NEXT:    move.l %d2, %d0
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   %0 = icmp ult i64 %x, 18                        ; <i1> [#uses=1]
+diff --git a/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll b/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll
+index d1a95742a..1d79e8a17 100644
+--- a/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll
++++ b/llvm/test/CodeGen/M68k/Data/address-reg-extend.ll
+@@ -8,8 +8,7 @@
+ define void @index(i16 %a, i16 %n, ptr %o) nounwind {
+ ; CHECK-LABEL: index:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.l (16,%sp), %a0
+ ; CHECK-NEXT:    move.w (14,%sp), %d0
+ ; CHECK-NEXT:    move.w (10,%sp), %d1
+@@ -24,8 +23,7 @@ define void @index(i16 %a, i16 %n, ptr %o) nounwind {
+ ; CHECK-NEXT:    subq.w #1, %d0
+ ; CHECK-NEXT:    bne .LBB0_1
+ ; CHECK-NEXT:  ; %bb.2: ; %exit
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   br label %loop
+diff --git a/llvm/test/CodeGen/M68k/Regression/146213.ll b/llvm/test/CodeGen/M68k/Regression/146213.ll
+index 04dd22721..c4ff671f5 100644
+--- a/llvm/test/CodeGen/M68k/Regression/146213.ll
++++ b/llvm/test/CodeGen/M68k/Regression/146213.ll
+@@ -16,8 +16,8 @@ declare float @double_arg(double)
+ define float @float_arg_test(ptr %inout) nounwind {
+ ; CHECK-LABEL: float_arg_test:
+ ; CHECK:       ; %bb.0: ; %start
+-; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    move.l %a2, (8,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
++; CHECK-NEXT:    subq.l #8, %sp
+ ; CHECK-NEXT:    clr.l (%sp)
+ ; CHECK-NEXT:    jsr float_arg
+ ; CHECK-NEXT:    move.l (16,%sp), %a2
+@@ -27,8 +27,8 @@ define float @float_arg_test(ptr %inout) nounwind {
+ ; CHECK-NEXT:    jsr __mulsf3
+ ; CHECK-NEXT:    move.l %d0, (%a2)
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.l (8,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    lea (12,%sp), %sp
++; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ start:
+   %_58 = call float @float_arg(float 0.000000e+00)
+@@ -42,8 +42,8 @@ start:
+ define float @double_arg_test(ptr %inout) nounwind {
+ ; CHECK-LABEL: double_arg_test:
+ ; CHECK:       ; %bb.0: ; %start
+-; CHECK-NEXT:    lea (-12,%sp), %sp
+-; CHECK-NEXT:    move.l %a2, (8,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %a2, -(%sp)
++; CHECK-NEXT:    subq.l #8, %sp
+ ; CHECK-NEXT:    clr.l (4,%sp)
+ ; CHECK-NEXT:    clr.l (%sp)
+ ; CHECK-NEXT:    jsr double_arg
+@@ -54,8 +54,8 @@ define float @double_arg_test(ptr %inout) nounwind {
+ ; CHECK-NEXT:    jsr __mulsf3
+ ; CHECK-NEXT:    move.l %d0, (%a2)
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.l (8,%sp), %a2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    lea (12,%sp), %sp
++; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+ start:
+   %_58 = call float @double_arg(double 0.000000e+00)
+diff --git a/llvm/test/CodeGen/M68k/call-pcrel.ll b/llvm/test/CodeGen/M68k/call-pcrel.ll
+new file mode 100644
+index 000000000..7caee6c68
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/call-pcrel.ll
+@@ -0,0 +1,31 @@
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -relocation-model=static -filetype=obj -o - | llvm-readobj -x .text -r - | FileCheck %s
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -relocation-model=static -function-sections -filetype=obj -o - | llvm-readobj -r - | FileCheck %s --check-prefix=SECTIONS
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -relocation-model=static -filetype=obj -o - | llvm-objdump -d - | FileCheck %s --check-prefix=DIS
++
++; Calls and jumps to functions of the same section are relative to PC, others are
++; absolute.
++; CHECK:      Relocations [
++; CHECK-NEXT:   Section {{.*}} .rela.text {
++; CHECK-NEXT:     0x12 R_68K_32 far 0x0
++; CHECK-NEXT:   }
++; CHECK:      0x00000000 13fc0001 00000400 4e75598f 4ebafff2
++; CHECK-NEXT: 0x00000010 4eb90000 0000588f 4efaffe6
++
++; SECTIONS:      R_68K_32 .text.near
++; SECTIONS-NEXT: R_68K_32 far
++; SECTIONS-NEXT: R_68K_32 .text.near
++
++; The disassembler does not read behind the end of the section.
++; DIS: jsr
++define internal void @near() noinline nounwind {
++  store volatile i8 1, ptr inttoptr (i32 1024 to ptr)
++  ret void
++}
++
++declare void @far()
++define void @caller() nounwind {
++  call void @near()
++  call void @far()
++  tail call void @near()
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/code-size.ll b/llvm/test/CodeGen/M68k/code-size.ll
+new file mode 100644
+index 000000000..0d4d52516
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/code-size.ll
+@@ -0,0 +1,137 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++@g = external global i8
++
++; An OR into bits that are zero replaces the low part of the register.
++define i32 @insert_bytes(ptr %p) nounwind {
++; CHECK-LABEL: insert_bytes:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.b (5,%a0), %d1
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.b (%a0), %d0
++; CHECK-NEXT:    lsl.l #8, %d0
++; CHECK-NEXT:    move.b %d1, %d0
++; CHECK-NEXT:    rts
++  %q = getelementptr i8, ptr %p, i32 5
++  %a = load i8, ptr %p
++  %b = load i8, ptr %q
++  %ax = zext i8 %a to i32
++  %bx = zext i8 %b to i32
++  %s = shl i32 %ax, 8
++  %r = or i32 %s, %bx
++  ret i32 %r
++}
++
++define i32 @insert_masked(i32 %x, i8 %y) nounwind {
++; CHECK-LABEL: insert_masked:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.b (11,%sp), %d1
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    move.b %d1, %d0
++; CHECK-NEXT:    rts
++  %a = and i32 %x, -256
++  %b = zext i8 %y to i32
++  %r = or i32 %b, %a
++  ret i32 %r
++}
++
++; The low bits are not known to be zero.
++define i32 @no_insert(i32 %x, i8 %y) nounwind {
++; CHECK-LABEL: no_insert:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.b (11,%sp), %d0
++; CHECK-NEXT:    or.l (4,%sp), %d0
++; CHECK-NEXT:    rts
++  %b = zext i8 %y to i32
++  %r = or i32 %b, %x
++  ret i32 %r
++}
++
++; Two registers are saved with MOVE, more with MOVEM.
++declare void @use(i32, i32)
++define void @save(i32 %a, i32 %b, i32 %n) nounwind {
++; CHECK-LABEL: save:
++; CHECK:       ; %bb.0: ; %entry
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    lea (-12,%sp), %sp
++; CHECK-NEXT:    move.l (32,%sp), %d2
++; CHECK-NEXT:    move.l (24,%sp), %d3
++; CHECK-NEXT:  .LBB3_1: ; %loop
++; CHECK-NEXT:    ; =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.l %d3, (%sp)
++; CHECK-NEXT:    move.l %d2, (4,%sp)
++; CHECK-NEXT:    jsr use
++; CHECK-NEXT:    subq.l #1, %d2
++; CHECK-NEXT:    bne .LBB3_1
++; CHECK-NEXT:  ; %bb.2: ; %exit
++; CHECK-NEXT:    lea (12,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
++; CHECK-NEXT:    rts
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ %n, %entry ], [ %j, %loop ]
++  call void @use(i32 %a, i32 %i)
++  %j = add i32 %i, -1
++  %c = icmp eq i32 %j, 0
++  br i1 %c, label %exit, label %loop
++exit:
++  ret void
++}
++
++; The bit test does not need a copy.
++define i8 @bit(i8 %x, ptr %p) nounwind {
++; CHECK-LABEL: bit:
++; CHECK:       ; %bb.0:
++; CHECK-NEXT:    move.b (7,%sp), %d0
++; CHECK-NEXT:    btst #2, %d0
++; CHECK-NEXT:    beq .LBB4_2
++; CHECK-NEXT:  ; %bb.1: ; %store
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.b #1, (%a0)
++; CHECK-NEXT:  .LBB4_2: ; %exit
++; CHECK-NEXT:    ; kill: def $bd0 killed $bd0 killed $d0
++; CHECK-NEXT:    rts
++  %a = and i8 %x, 4
++  %c = icmp eq i8 %a, 0
++  br i1 %c, label %exit, label %store
++store:
++  store i8 1, ptr %p
++  br label %exit
++exit:
++  ret i8 %x
++}
++
++; CCR is not saved for the branch.
++define i8 @retest(i8 %x, ptr %p) nounwind {
++; CHECK-LABEL: retest:
++; CHECK:       ; %bb.0: ; %entry
++; CHECK-NEXT:    moveq #-1, %d0
++; CHECK-NEXT:    add.b (7,%sp), %d0
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.b %d0, (%a0)
++; CHECK-NEXT:    lea (g,%pc), %a1
++; CHECK-NEXT:    move.b %d0, (%a1)
++; CHECK-NEXT:    tst.b %d0
++; CHECK-NEXT:    beq .LBB5_2
++; CHECK-NEXT:  ; %bb.1: ; %store
++; CHECK-NEXT:    move.b #5, (%a0)
++; CHECK-NEXT:  .LBB5_2: ; %exit
++; CHECK-NEXT:    rts
++entry:
++  %a = add i8 %x, -1
++  %c = icmp eq i8 %a, 0
++  store i8 %a, ptr %p
++  store i8 %a, ptr @g
++  br i1 %c, label %exit, label %store
++store:
++  store i8 5, ptr %p
++  br label %exit
++exit:
++  ret i8 %a
++}
+diff --git a/llvm/test/CodeGen/M68k/late-peephole.ll b/llvm/test/CodeGen/M68k/late-peephole.ll
+index 6c685fc82..fb5c2d1e8 100644
+--- a/llvm/test/CodeGen/M68k/late-peephole.ll
++++ b/llvm/test/CodeGen/M68k/late-peephole.ll
+@@ -122,8 +122,7 @@ define zeroext i1 @narrow_compare(i32 %x) nounwind {
+ define i16 @copy_in_loop(ptr %p, i32 %n) nounwind {
+ ; CHECK-LABEL: copy_in_loop:
+ ; CHECK:       ; %bb.0: ; %entry
+-; CHECK-NEXT:    subq.l #4, %sp
+-; CHECK-NEXT:    move.l %d2, (0,%sp) ; 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.l (12,%sp), %d1
+ ; CHECK-NEXT:    move.l %d1, %d2
+@@ -138,8 +137,7 @@ define i16 @copy_in_loop(ptr %p, i32 %n) nounwind {
+ ; CHECK-NEXT:    subq.l #1, %d1
+ ; CHECK-NEXT:    bne .LBB10_1
+ ; CHECK-NEXT:  ; %bb.2: ; %exit
+-; CHECK-NEXT:    move.l (0,%sp), %d2 ; 8-byte Folded Reload
+-; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ entry:
+   br label %loop
+diff --git a/llvm/test/CodeGen/M68k/pipeline.ll b/llvm/test/CodeGen/M68k/pipeline.ll
+index f5319d71b..13f925c74 100644
+--- a/llvm/test/CodeGen/M68k/pipeline.ll
++++ b/llvm/test/CodeGen/M68k/pipeline.ll
+@@ -76,6 +76,7 @@
+ ; CHECK-NEXT:      Machine code sinking
+ ; CHECK-NEXT:      Peephole Optimizations
+ ; CHECK-NEXT:      Remove dead machine instructions
++; CHECK-NEXT:      M68k CCR copy elimination
+ ; CHECK-NEXT:      Detect Dead Lanes
+ ; CHECK-NEXT:      Init Undef Pass
+ ; CHECK-NEXT:      Process Implicit Definitions
+-- 
+2.53.0
+
