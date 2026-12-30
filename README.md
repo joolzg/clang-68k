@@ -61,7 +61,7 @@ Plain `-g` works as well, but GNU objdump then reports a harmless "DWARF error".
 
 Two Atari ST games in C and assembly, built by gcc 16.2 and by this clang with the
 same assembler files at -O2, on a cycle-counting 68000 emulator (`bench/`). Both
-builds have the same game state after 1500 frames, and both clang builds also run
+builds have the same game state after 1500 and 8000 frames, and both clang builds also run
 in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
@@ -128,17 +128,18 @@ for calls in loops.
 | 0023 | Slow loops that count down but are continued or left in the middle; the condition codes were saved, and registers copied through the stack, where the comparison can be done later |
 | 0024 | Interrupt handlers (`__attribute__((interrupt))`) changed `%d0`, `%d1`, `%a0` and `%a1`, and returned with `rts` if they ended with a call; gcc's name `interrupt_handler` was ignored. A function with an aligned and a variable-length array changed its caller's `%a4` |
 | 0025 | Shared libraries and position-independent programs with C++ exceptions needed text relocations. Backport of [#235347](https://github.com/llvm/llvm-project/pull/235347) |
+| 0026 | Wrong addresses if a 16-bit value was combined with a high word, for example in the index of an array with elements of 73728 bytes. A bug in 0010; Phoenix crashed when the mothership appeared |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024 and 0026 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 212 of 212 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 213 of 213 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040: 160 of 160 pass. One of them tests C++ exceptions.
+  68020 and 68040: 170 of 170 pass. One of them tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
@@ -148,7 +149,7 @@ been submitted upstream.
   GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
-  than 32 KB, accesses to globals, loops and interrupt handlers on the 68000: 24 of 24 pass.
+  than 32 KB, accesses to globals, loops, combined words and interrupt handlers on the 68000: 28 of 28 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 

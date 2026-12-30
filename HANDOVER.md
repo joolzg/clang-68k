@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 30 December 2026: patches 0001 to 0025 for LLVM 23.1.8, all tests in the
+State of 30 December 2026: patches 0001 to 0026 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -59,10 +59,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 212 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 213 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040 | `tests/run.sh` | 160 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 24 pass |
+| Programs, 68020 and 68040 | `tests/run.sh` | 170 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 28 pass |
 | GCC's test suite, 68000 | `tests/m68000/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | GCC's test suite, 68020 | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | Same code with and without `-g` | compile the suite twice and compare | only `builtin-prefetch-2` differs |
@@ -97,7 +97,9 @@ supports `-m68000` from `REFGCC`, and qemu from `QEMU`.
 They are not in the repository and must not be added: they contain data of the original
 arcade games. `bench/build_game.py` builds one with gcc or clang outside its own folder,
 `bench/run_game.c` counts cycles per frame, and `bench/compare_state.py` compares the
-memory of two builds. The numbers in the README belong to one version of the game sources.
+memory of two builds. Compare at least 8000 frames as well: Phoenix only gets to the mothership after
+3000 to 7000, and a crash there (patch 0026) was not seen in 1500 frames for many patches. Run both
+games in Hatari too, for 12000 VBLs, and look for "Address Error" in its log. The numbers in the README belong to one version of the game sources.
 Newer sources give other numbers, with the same compiler too.
 
 ## Things that are easy to get wrong
@@ -107,6 +109,8 @@ Newer sources give other numbers, with the same compiler too.
   `tests/m68000/torture.sh`); it had its own bugs.
 - **Condition codes.** `move` changes them on this CPU. Anything that inserts, moves or
   removes a register copy must check whether CCR is live. Several bugs were of this kind.
+- **Address registers.** Writing a word to one changes all 32 bits. An instruction that must keep the
+  high word needs a data register. `finalizeLowering` sees to that for `INSERT_SUBREG`.
 - **Interrupt handlers.** They preserve all registers, so `%d0`, `%d1`, `%a0` and `%a1` are only free
   there if they are saved. `LiveRegUnits` knows that; code that looks for a free register in
   another way must check it, also in the prologue.
