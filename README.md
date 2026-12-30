@@ -66,14 +66,14 @@ in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
 |---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 22016 | -19.7% |
-| Galaga, C code only (bytes) | 64328 | 51800 | -19.5% |
-| Phoenix, code and constants (bytes) | 74548 | 69656 | -6.6% |
-| Galaga, code and constants (bytes) | 106728 | 95208 | -10.8% |
-| Phoenix, cycles per frame without key presses | 56340 | 57137 | +1.4% |
-| Galaga, cycles per frame without key presses | 116570 | 116931 | +0.3% |
-| Phoenix, cycles per frame, whole run with key presses | 86151 | 89823 | +4.3% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 167018 | +2.6% |
+| Phoenix, C code only (bytes) | 27424 | 21302 | -22.3% |
+| Galaga, C code only (bytes) | 64328 | 51776 | -19.5% |
+| Phoenix, code and constants (bytes) | 74548 | 68936 | -7.5% |
+| Galaga, code and constants (bytes) | 106728 | 95188 | -10.8% |
+| Phoenix, cycles per frame without key presses | 56340 | 56994 | +1.2% |
+| Galaga, cycles per frame without key presses | 116570 | 116896 | +0.3% |
+| Phoenix, cycles per frame, whole run with key presses | 86151 | 89613 | +4.0% |
+| Galaga, cycles per frame, whole run with key presses | 162820 | 166974 | +2.6% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
@@ -124,13 +124,14 @@ for calls in loops.
 | 0019 | "branch target out of range" in functions over 32 KB on the 68000, which has no long branches; they use `jmp` now. The same for `dbra` on all CPUs |
 | 0020 | **Wrong results:** a function could overwrite its result in `%d0` with a constant that it used afterwards, or change an address that it returned in `%a0`. Possible since 0009 and more likely since 0017, so compile again what those versions built |
 | 0021 | The full address of a global was repeated in every instruction; now it is loaded once into a free register, also for hardware registers |
+| 0022 | Constant addresses such as `$ffff8240` always took 4 bytes; now 2 if they fit, as with GNU as. The disassembler did not know this form |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0021 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0022 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 207 of 207 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 208 of 208 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
@@ -140,7 +141,8 @@ been submitted upstream.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
   addressing modes. All but two are accepted, `sub.b` and `subq.b` with an address
   register, which do not exist. The bytes are the same, or a longer form of the same
-  instruction. GNU as accepts the `-S` output of the GCC programs below for the 68000
+  instruction. For 2912 more with absolute addresses the bytes are the same as well.
+  GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
   than 32 KB and accesses to globals on the 68000: 16 of 16 pass.

@@ -1,0 +1,789 @@
+From 5faae105fb0005ca7cc16cf3aaef22848a5e348d Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:23:42 +0100
+Subject: [PATCH] [M68k] Use short absolute addresses for constants
+
+An address that is a constant and fits in 16 bits with a sign takes 2 bytes
+instead of 4, like with GNU as. The hardware registers of the Atari ST are such
+addresses. An explicit .l in assembly keeps the long form.
+
+The disassembler knows the short form as well.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../Target/M68k/AsmParser/M68kAsmParser.cpp   |  7 +-
+ .../M68k/Disassembler/M68kDisassembler.cpp    | 95 +++++++++++++++++++
+ llvm/lib/Target/M68k/M68kGlobalAddress.cpp    | 21 +++-
+ llvm/lib/Target/M68k/M68kInstrControl.td      |  6 +-
+ llvm/lib/Target/M68k/M68kInstrFormats.td      |  5 +-
+ .../M68k/MCTargetDesc/M68kInstPrinter.cpp     |  6 +-
+ .../M68k/MCTargetDesc/M68kMCCodeEmitter.cpp   | 69 +++++++++++++-
+ llvm/test/CodeGen/M68k/call-pcrel.ll          |  6 +-
+ .../CodeGen/M68k/global-address-register.ll   | 12 +--
+ llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s    | 18 ++--
+ llvm/test/MC/M68k/Atomics/cas.s               | 12 +--
+ llvm/test/MC/M68k/Control/Classes/MxCALL.s    |  6 +-
+ llvm/test/MC/M68k/Data/Classes/MxMove_MM.s    | 10 +-
+ llvm/test/MC/M68k/Data/Classes/MxMove_RM.s    |  6 +-
+ llvm/test/MC/M68k/Relaxations/PIC/bsr.s       | 48 +++++-----
+ llvm/test/MC/M68k/Relaxations/branch.s        | 50 +++++-----
+ llvm/test/MC/M68k/Relaxations/bsr.s           | 48 +++++-----
+ llvm/test/MC/M68k/absolute-short.s            | 39 ++++++++
+ 18 files changed, 339 insertions(+), 125 deletions(-)
+ create mode 100644 llvm/test/MC/M68k/absolute-short.s
+
+diff --git a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+index 382b42b99..f9caa9748 100644
+--- a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
++++ b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+@@ -538,8 +538,11 @@ void M68kOperand::addMoveMaskOperands(MCInst &Inst, unsigned N) const {
+ 
+ // Addr
+ bool M68kOperand::isAddr() const {
+-  // M68kEncoder handles the short form.
+-  return isMemOp() && MemOp.Op == M68kMemOp::Kind::Addr && MemOp.AbsSize != 2;
++  // M68kEncoder handles the short form, and constants that must be long.
++  if (!isMemOp() || MemOp.Op != M68kMemOp::Kind::Addr || MemOp.AbsSize == 2)
++    return false;
++  int64_t Value;
++  return MemOp.AbsSize != 4 || !MemOp.OuterDisp->evaluateAsAbsolute(Value);
+ }
+ // TODO: Maybe we can also store the size of OuterDisp
+ // in Size?
+diff --git a/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp b/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
+index c77b456ff..a9f72c95d 100644
+--- a/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
++++ b/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
+@@ -161,12 +161,107 @@ struct M68kDisassembler : public MCDisassembler {
+   DecodeStatus getInstruction(MCInst &Instr, uint64_t &Size,
+                               ArrayRef<uint8_t> Bytes, uint64_t Address,
+                               raw_ostream &CStream) const override;
++
++private:
++  DecodeStatus decode(MCInst &Instr, uint64_t &Size, ArrayRef<uint8_t> Bytes,
++                      uint64_t Address) const;
+ };
+ 
++/// The number of extension bytes of the source of a MOVE.
++static unsigned getSourceLength(uint16_t Opcode) {
++  switch (Opcode >> 3 & 7) {
++  case 5:
++  case 6:
++    return 2;
++  case 7:
++    switch (Opcode & 7) {
++    case 1:
++      return 4;
++    case 4:
++      return Opcode >> 12 == 2 ? 4 : 2;
++    default:
++      return 2;
++    }
++  default:
++    return 0;
++  }
++}
++
++/// Where the address of the operand that is not the destination of a MOVE
++/// starts, or 0 if the instruction has no such operand.
++static unsigned getAddressOffset(uint16_t Opcode) {
++  unsigned Size = Opcode >> 6 & 3;
++  switch (Opcode >> 12) {
++  case 0:
++    if (Opcode & 0x100)
++      return 2; // Bit number in a register
++    if ((Opcode & 0xe00) == 0x800 || Size == 3)
++      return 4; // Constant bit number, CAS and CMP2
++    return Size == 2 ? 6 : 4;
++  case 4:
++    // MOVEM, MULx.L and DIVx.L
++    return (Opcode & 0xfb80) == 0x4880 || (Opcode & 0xff80) == 0x4c00 ? 4 : 2;
++  case 6:
++  case 7:
++  case 10:
++    return 0;
++  case 14:
++    // Shifts of memory and bit fields
++    return Size != 3 ? 0 : Opcode & 0x800 ? 4 : 2;
++  case 15:
++    return 4;
++  default:
++    return 2;
++  }
++}
++
++/// The instructions only have (xxx).L. Change (xxx).W to that, and return the
++/// number of bytes that were added.
++static unsigned expandShortAddresses(SmallVectorImpl<uint8_t> &Bytes) {
++  uint16_t Opcode = support::endian::read16be(Bytes.data());
++  unsigned Added = 0;
++  auto Expand = [&](unsigned Offset, unsigned Bit) {
++    if (Offset + 2 > Bytes.size())
++      return;
++    uint8_t Sign = Bytes[Offset] & 0x80 ? 0xff : 0;
++    Bytes.insert(Bytes.begin() + Offset, 2, Sign);
++    Opcode |= Bit;
++    Added += 2;
++  };
++  unsigned Kind = Opcode >> 12;
++  bool IsMove = Kind >= 1 && Kind <= 3;
++  if ((Opcode & 0x3f) == 0x38)
++    if (unsigned Offset = getAddressOffset(Opcode))
++      Expand(Offset, 1);
++  if (IsMove && (Opcode & 0xfc0) == 0x1c0)
++    Expand(2 + getSourceLength(Opcode), 0x200);
++  support::endian::write16be(Bytes.data(), Opcode);
++  return Added;
++}
++
+ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
+                                               ArrayRef<uint8_t> Bytes,
+                                               uint64_t Address,
+                                               raw_ostream &CStream) const {
++  DecodeStatus Result = decode(Instr, Size, Bytes, Address);
++  if (Result != MCDisassembler::Fail || Bytes.size() < 4)
++    return Result;
++  SmallVector<uint8_t, 32> Long(Bytes.take_front(24));
++  unsigned Added = expandShortAddresses(Long);
++  if (!Added)
++    return Result;
++  MCInst LongInstr;
++  uint64_t LongSize;
++  if (decode(LongInstr, LongSize, Long, Address) != MCDisassembler::Success)
++    return Result;
++  Instr = LongInstr;
++  Size = LongSize - Added;
++  return MCDisassembler::Success;
++}
++
++DecodeStatus M68kDisassembler::decode(MCInst &Instr, uint64_t &Size,
++                                      ArrayRef<uint8_t> Bytes,
++                                      uint64_t Address) const {
+   DecodeStatus Result;
+   if (Bytes.size() < 2) {
+     Size = Bytes.size();
+diff --git a/llvm/lib/Target/M68k/M68kGlobalAddress.cpp b/llvm/lib/Target/M68k/M68kGlobalAddress.cpp
+index 22fd6dc97..df361ad11 100644
+--- a/llvm/lib/Target/M68k/M68kGlobalAddress.cpp
++++ b/llvm/lib/Target/M68k/M68kGlobalAddress.cpp
+@@ -7,7 +7,8 @@
+ //===----------------------------------------------------------------------===//
+ ///
+ /// \file
+-/// Every use of an absolute address takes 4 bytes. If instructions of a block
++/// Every use of an absolute address takes 4 bytes, or 2 if it is a constant that
++/// fits. If instructions of a block
+ /// access the same global several times and an address register is free there,
+ /// load the address once:
+ ///
+@@ -157,6 +158,11 @@ getAddress(const MachineOperand &MO) {
+   return std::pair(Symbol(MO.getGlobal(), MO.getTargetFlags()), MO.getOffset());
+ }
+ 
++/// The assembler uses 2 bytes for a constant that fits.
++static int getAddressSize(const GlobalValue *GV, int64_t Offset) {
++  return !GV && isInt<16>(Offset) ? 2 : 4;
++}
++
+ static ArrayRef<const Form *> getForms(unsigned Opcode) {
+   static const DenseMap<unsigned, SmallVector<const Form *, 2>> Table = [] {
+     DenseMap<unsigned, SmallVector<const Form *, 2>> T;
+@@ -221,6 +227,8 @@ bool M68kGlobalAddress::useLoadedAddresses(MachineBasicBlock &MBB) const {
+           auto V = Values.find(Reg);
+           if (V != Values.end() && V->second.Sym == Address->first &&
+               isInt<16>(Address->second - V->second.Offset) &&
++              (V->second.Offset == Address->second ||
++               getAddressSize(Address->first.first, Address->second) == 4) &&
+               (!Best || V->second.Offset == Address->second))
+             Best = Reg;
+         }
+@@ -276,11 +284,14 @@ static void selectBase(Group &G) {
+       if (Start >= 64)
+         break;
+     }
+-    int Gain = -6; // LEA
+-    for (unsigned I = 0; I != Fit.size(); ++I)
+-      Gain += I >= IncStart || (Fit[I].Offset == Base && Fit[I].F->Indirect)
+-                  ? 4
++    const GlobalValue *GV = G.Sym.first;
++    int Gain = -2 - getAddressSize(GV, Base); // LEA
++    for (unsigned I = 0; I != Fit.size(); ++I) {
++      Gain += getAddressSize(GV, Fit[I].Offset);
++      Gain -= I >= IncStart || (Fit[I].Offset == Base && Fit[I].F->Indirect)
++                  ? 0
+                   : 2;
++    }
+     if (Gain > G.Gain) {
+       G.Gain = Gain;
+       G.Base = Base;
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index 3e5918d2c..138890a44 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -272,7 +272,8 @@ class MxBccFar<string cc, string opposite>
+   let Inst = (ascend
+     (descend 0b0110, !cast<MxEncCondOp>("MxCC"#opposite).Value, 0b00000110),
+     (descend 0b0100111011, MxEncAddrMode_abs<"dst", true>.EA),
+-    MxEncAddrMode_abs<"dst", true>.Supplement
++    (operand "$dst", 32, (encoder "encodeRelocImm<32>"),
++                        (decoder "DecodeImm32"))
+   );
+ }
+ 
+@@ -292,7 +293,8 @@ def DBRAFar : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxAL32:$target),
+     (descend 0b0101, MxCCf.Value, 0b11001, (operand "$dst", 3)),
+     0b0000000000000100, 0b0110000000000110,
+     (descend 0b0100111011, MxEncAddrMode_abs<"target", true>.EA),
+-    MxEncAddrMode_abs<"target", true>.Supplement
++    (operand "$target", 32, (encoder "encodeRelocImm<32>"),
++                        (decoder "DecodeImm32"))
+   );
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrFormats.td b/llvm/lib/Target/M68k/M68kInstrFormats.td
+index b8936ceec..4577bc5a7 100644
+--- a/llvm/lib/Target/M68k/M68kInstrFormats.td
++++ b/llvm/lib/Target/M68k/M68kInstrFormats.td
+@@ -199,7 +199,8 @@ class MxEncAddrMode_i<string opnd_name, int size> : MxEncMemOp {
+ }
+ 
+ // abs.W -> size_w_l = false
+-// abs.L -> size_w_l = true
++// abs.L -> size_w_l = true. The code emitter changes it to abs.W for constants
++//          that fit.
+ class MxEncAddrMode_abs<string opnd_name, bit size_w_l = false> : MxEncMemOp {
+   let EA = (descend /*MODE*/0b111,
+                     // Wrap the REGISTER part in another dag to make sure
+@@ -211,7 +212,7 @@ class MxEncAddrMode_abs<string opnd_name, bit size_w_l = false> : MxEncMemOp {
+   // Absolute address
+   let Supplement = !if(size_w_l,
+     // abs.L
+-    (operand "$"#opnd_name, 32, (encoder "encodeRelocImm<32>"),
++    (operand "$"#opnd_name, 32, (encoder "encodeAbs32"),
+                                 (decoder "DecodeImm32")),
+     // abs.W
+     (operand "$"#opnd_name, 16, (encoder "encodeRelocImm<16>"))
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
+index 502563b83..2476c7073 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
+@@ -171,5 +171,9 @@ void M68kInstPrinter::printAbsMem(const MCInst *MI, unsigned opNum,
+   }
+ 
+   assert(MO.isImm() && "absolute memory addressing needs an immediate");
+-  O << format("$%0" PRIx64, (uint64_t)MO.getImm());
++  // Codegen has sign-extended addresses.
++  int64_t Address = MO.getImm();
++  if (isInt<32>(Address))
++    Address = static_cast<uint32_t>(Address);
++  O << format("$%0" PRIx64, (uint64_t)Address);
+ }
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+index ec37ba099..3cbf107b0 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+@@ -59,6 +59,14 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
+                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                       const MCSubtargetInfo &STI) const;
+ 
++  void encodeAbs32(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
++                   APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
++                   const MCSubtargetInfo &STI) const;
++
++  void shortenAddresses(SmallVectorImpl<uint16_t> &Words,
++                        SmallVectorImpl<MCFixup> &Fixups,
++                        unsigned FirstFixup) const;
++
+   void encodeFPSYSSelect(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
+                          APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                          const MCSubtargetInfo &STI) const;
+@@ -156,6 +164,55 @@ void M68kMCCodeEmitter::encodeRelocImm(const MCInst &MI, unsigned OpIdx,
+   }
+ }
+ 
++/// Marks an absolute address that fits in 16 bits. Never leaves the emitter.
++static constexpr unsigned ShortAddress = FirstTargetFixupKind;
++
++void M68kMCCodeEmitter::encodeAbs32(const MCInst &MI, unsigned OpIdx,
++                                    unsigned InsertPos, APInt &Value,
++                                    SmallVectorImpl<MCFixup> &Fixups,
++                                    const MCSubtargetInfo &STI) const {
++  encodeRelocImm<32>(MI, OpIdx, InsertPos, Value, Fixups, STI);
++  const MCOperand &MCO = MI.getOperand(OpIdx);
++  int64_t Addr;
++  if (MCO.isImm())
++    Addr = MCO.getImm();
++  else if (!MCO.isExpr() || !MCO.getExpr()->evaluateAsAbsolute(Addr))
++    return;
++  if ((isInt<32>(Addr) || isUInt<32>(Addr)) &&
++      isInt<16>(static_cast<int32_t>(Addr)))
++    addFixup(Fixups, getBytePosition<32>(InsertPos),
++             MCConstantExpr::create(0, Ctx), ShortAddress);
++}
++
++/// Change the marked addresses from (xxx).L to (xxx).W, like GNU as.
++void M68kMCCodeEmitter::shortenAddresses(SmallVectorImpl<uint16_t> &Words,
++                                         SmallVectorImpl<MCFixup> &Fixups,
++                                         unsigned FirstFixup) const {
++  SmallVector<unsigned, 2> Offsets;
++  for (unsigned I = FirstFixup; I != Fixups.size();) {
++    if (Fixups[I].getKind() != ShortAddress) {
++      ++I;
++      continue;
++    }
++    Offsets.push_back(Fixups[I].getOffset());
++    Fixups.erase(Fixups.begin() + I);
++  }
++  llvm::sort(Offsets, std::greater<>());
++  for (unsigned Offset : Offsets) {
++    // Only MOVE has two addresses. The words of the source are the first ones.
++    bool IsMove = Words[0] >> 12 >= 1 && Words[0] >> 12 <= 3;
++    bool IsSource = (Words[0] & 0x3f) == 0x39 && (!IsMove || Offset == 2);
++    assert((IsSource || (IsMove && (Words[0] & 0xfc0) == 0x3c0)) &&
++           "Where is the address mode?");
++    Words[0] &= IsSource ? ~1 : ~0x200;
++    // Remove the high word.
++    Words.erase(Words.begin() + Offset / 2);
++    for (MCFixup &Fixup : MutableArrayRef(Fixups).drop_front(FirstFixup))
++      if (Fixup.getOffset() > Offset)
++        Fixup.setOffset(Fixup.getOffset() - 2);
++  }
++}
++
+ template <unsigned Size>
+ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
+                                        unsigned InsertPos, APInt &Value,
+@@ -323,13 +380,15 @@ void M68kMCCodeEmitter::encodeInstruction(const MCInst &MI,
+   // Try using the new method first.
+   APInt EncodedInst(16, 0U);
+   APInt Scratch(64, 0U); // One APInt word is enough.
++  unsigned FirstFixup = Fixups.size();
+   getBinaryCodeForInstr(MI, Fixups, EncodedInst, Scratch, STI);
+ 
+-  unsigned InstSize = EncodedInst.getBitWidth();
+-  for (unsigned i = 0; i != InstSize; i += 16)
+-    support::endian::write<uint16_t>(
+-        CB, static_cast<uint16_t>(EncodedInst.extractBitsAsZExtValue(16, i)),
+-        llvm::endianness::big);
++  SmallVector<uint16_t, 8> Words;
++  for (unsigned I = 0, E = EncodedInst.getBitWidth(); I != E; I += 16)
++    Words.push_back(EncodedInst.extractBitsAsZExtValue(16, I));
++  shortenAddresses(Words, Fixups, FirstFixup);
++  for (uint16_t Word : Words)
++    support::endian::write<uint16_t>(CB, Word, llvm::endianness::big);
+ }
+ 
+ MCCodeEmitter *llvm::createM68kMCCodeEmitter(const MCInstrInfo &MCII,
+diff --git a/llvm/test/CodeGen/M68k/call-pcrel.ll b/llvm/test/CodeGen/M68k/call-pcrel.ll
+index de7b1a33b..57acc2b72 100644
+--- a/llvm/test/CodeGen/M68k/call-pcrel.ll
++++ b/llvm/test/CodeGen/M68k/call-pcrel.ll
+@@ -6,10 +6,10 @@
+ ; absolute.
+ ; CHECK:      Relocations [
+ ; CHECK-NEXT:   Section {{.*}} .rela.text {
+-; CHECK-NEXT:     0x10 R_68K_32 far 0x0
++; CHECK-NEXT:     0xE R_68K_32 far 0x0
+ ; CHECK-NEXT:   }
+-; CHECK:      0x00000000 13fc0001 00000400 4e754eba fff44eb9
+-; CHECK-NEXT: 0x00000010 00000000 4efaffea
++; CHECK:      0x00000000 11fc0001 04004e75 4ebafff6 4eb90000
++; CHECK-NEXT: 0x00000010 00004efa ffec
+ 
+ ; SECTIONS:      R_68K_32 .text.near
+ ; SECTIONS-NEXT: R_68K_32 far
+diff --git a/llvm/test/CodeGen/M68k/global-address-register.ll b/llvm/test/CodeGen/M68k/global-address-register.ll
+index 9e10199d3..9cbe77591 100644
+--- a/llvm/test/CodeGen/M68k/global-address-register.ll
++++ b/llvm/test/CodeGen/M68k/global-address-register.ll
+@@ -61,18 +61,18 @@ define void @distant() nounwind {
+   ret void
+ }
+ 
+-; Hardware registers have constant addresses. The order stays.
++; Hardware registers have constant addresses, which take only 2 bytes.
+ define void @hardware() nounwind {
+ ; CHECK-LABEL: hardware:
+ ; CHECK:       | %bb.0:
+-; CHECK-NEXT:    lea $ffffffffffff8240, %a0
+-; CHECK-NEXT:    move.w #1, (%a0)
+-; CHECK-NEXT:    move.w #2, (2,%a0)
+-; CHECK-NEXT:    move.w #3, (%a0)
++; CHECK-NEXT:    lea $ffff8240, %a0
++; CHECK-NEXT:    move.w #1, (%a0)+
++; CHECK-NEXT:    move.w #2, (%a0)+
++; CHECK-NEXT:    move.w #3, (%a0)+
+ ; CHECK-NEXT:    rts
+   store volatile i16 1, ptr inttoptr (i32 -32192 to ptr), align 2
+   store volatile i16 2, ptr inttoptr (i32 -32190 to ptr), align 2
+-  store volatile i16 3, ptr inttoptr (i32 -32192 to ptr), align 2
++  store volatile i16 3, ptr inttoptr (i32 -32188 to ptr), align 2
+   ret void
+ }
+ 
+diff --git a/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s b/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s
+index 5a78789ea..05c8033c6 100644
+--- a/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s
++++ b/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s
+@@ -1,20 +1,20 @@
+ | RUN: llvm-mc -triple=m68k -motorola-integers -show-encoding %s | FileCheck %s
+ 
+-| CHECK:      cmpi.b  #0, $ffffffffffffffff
+-| CHECK-SAME: encoding: [0x0c,0x39,0x00,0x00,0xff,0xff,0xff,0xff]
++| CHECK:      cmpi.b  #0, $ffffffff
++| CHECK-SAME: encoding: [0x0c,0x38,0x00,0x00,0xff,0xff]
+ cmpi.b	#0, $ffffffffffffffff
+ | CHECK:      cmpi.b  #-1, $0
+-| CHECK-SAME: encoding: [0x0c,0x39,0x00,0xff,0x00,0x00,0x00,0x00]
++| CHECK-SAME: encoding: [0x0c,0x38,0x00,0xff,0x00,0x00]
+ cmpi.b	#-1, $0
+ | CHECK:      cmpi.w  #0, $0
+-| CHECK-SAME: encoding: [0x0c,0x79,0x00,0x00,0x00,0x00,0x00,0x00]
++| CHECK-SAME: encoding: [0x0c,0x78,0x00,0x00,0x00,0x00]
+ cmpi.w	#0, $0
+-| CHECK:      cmpi.w  #37, $ffffffffffffffff
+-| CHECK-SAME: encoding: [0x0c,0x79,0x00,0x25,0xff,0xff,0xff,0xff]
++| CHECK:      cmpi.w  #37, $ffffffff
++| CHECK-SAME: encoding: [0x0c,0x78,0x00,0x25,0xff,0xff]
+ cmpi.w	#37, $ffffffffffffffff
+ | CHECK:      cmpi.l  #-1, $0
+-| CHECK-SAME: encoding: [0x0c,0xb9,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00]
++| CHECK-SAME: encoding: [0x0c,0xb8,0xff,0xff,0xff,0xff,0x00,0x00]
+ cmpi.l	#-1, $0
+-| CHECK:      cmpi.l  #42, $ffffffffffffffff
+-| CHECK-SAME: encoding: [0x0c,0xb9,0x00,0x00,0x00,0x2a,0xff,0xff,0xff,0xff]
++| CHECK:      cmpi.l  #42, $ffffffff
++| CHECK-SAME: encoding: [0x0c,0xb8,0x00,0x00,0x00,0x2a,0xff,0xff]
+ cmpi.l	#42, $ffffffffffffffff
+diff --git a/llvm/test/MC/M68k/Atomics/cas.s b/llvm/test/MC/M68k/Atomics/cas.s
+index 79b39708c..587d09c2d 100644
+--- a/llvm/test/MC/M68k/Atomics/cas.s
++++ b/llvm/test/MC/M68k/Atomics/cas.s
+@@ -40,14 +40,14 @@ cas.w %d4, %d5, (6, %a3, %d1)
+ cas.l %d6, %d7, (7, %a4, %d1)
+ 
+ | Absolute Long Address
+-| CHECK: cas.b %d3, %d2, $ffffffffffffffff
+-| CHECK-SAME: | encoding: [0x0a,0xf9,0x00,0x83,0xff,0xff,0xff,0xff]
++| CHECK: cas.b %d3, %d2, $ffffffff
++| CHECK-SAME: | encoding: [0x0a,0xf8,0x00,0x83,0xff,0xff]
+ cas.b %d3, %d2, $ffffffffffffffff
+ 
+-| CHECK: cas.w %d4, %d5, $ffffffffffffffff
+-| CHECK-SAME: | encoding: [0x0c,0xf9,0x01,0x44,0xff,0xff,0xff,0xff]
++| CHECK: cas.w %d4, %d5, $ffffffff
++| CHECK-SAME: | encoding: [0x0c,0xf8,0x01,0x44,0xff,0xff]
+ cas.w %d4, %d5, $ffffffffffffffff
+ 
+-| CHECK: cas.l %d6, %d7, $ffffffffffffffff
+-| CHECK-SAME: | encoding: [0x0e,0xf9,0x01,0xc6,0xff,0xff,0xff,0xff]
++| CHECK: cas.l %d6, %d7, $ffffffff
++| CHECK-SAME: | encoding: [0x0e,0xf8,0x01,0xc6,0xff,0xff]
+ cas.l %d6, %d7, $ffffffffffffffff
+diff --git a/llvm/test/MC/M68k/Control/Classes/MxCALL.s b/llvm/test/MC/M68k/Control/Classes/MxCALL.s
+index 34384e1fa..df4170a4b 100644
+--- a/llvm/test/MC/M68k/Control/Classes/MxCALL.s
++++ b/llvm/test/MC/M68k/Control/Classes/MxCALL.s
+@@ -18,10 +18,10 @@ jsr	(0,%pc)
+ jsr	(32767,%pc)
+ 
+ | CHECK:      jsr  $2a
+-| CHECK-SAME: encoding: [0x4e,0xb9,0x00,0x00,0x00,0x2a]
++| CHECK-SAME: encoding: [0x4e,0xb8,0x00,0x2a]
+ jsr	$2a
+-| CHECK:      jsr  $ffffffffffffffff
+-| CHECK-SAME: encoding: [0x4e,0xb9,0xff,0xff,0xff,0xff]
++| CHECK:      jsr  $ffffffff
++| CHECK-SAME: encoding: [0x4e,0xb8,0xff,0xff]
+ jsr	$ffffffffffffffff
+ 
+ | CHECK:      jsr  (%a0)
+diff --git a/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s b/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s
+index e90c517b7..daad2c69c 100644
+--- a/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s
++++ b/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s
+@@ -48,12 +48,12 @@ move.l	(42,%a1), (-1,%a1)
+ 
+ | FIXME: Currently we don't have the 'B' encoding
+ | (i.e. abs.W) so we're always using 32-bit absolute address.
+-| CHECK:      move.b  $ffffffffffffffff, $0
+-| CHECK-SAME: encoding: [0x13,0xf9,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00]
++| CHECK:      move.b  $ffffffff, $0
++| CHECK-SAME: encoding: [0x11,0xf8,0xff,0xff,0x00,0x00]
+ move.b	$ffffffffffffffff, $0
+-| CHECK:      move.l  $0, $ffffffffffffffff
+-| CHECK-SAME: encoding: [0x23,0xf9,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff]
++| CHECK:      move.l  $0, $ffffffff
++| CHECK-SAME: encoding: [0x21,0xf8,0x00,0x00,0xff,0xff]
+ move.l	$0, $ffffffffffffffff
+ | CHECK:      move.l  $7fffffff, $0
+-| CHECK-SAME: encoding: [0x23,0xf9,0x7f,0xff,0xff,0xff,0x00,0x00,0x00,0x00]
++| CHECK-SAME: encoding: [0x21,0xf9,0x7f,0xff,0xff,0xff,0x00,0x00]
+ move.l	$7fffffff, $0
+diff --git a/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s b/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s
+index 16f1e6e3a..fe15b91b5 100644
+--- a/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s
++++ b/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s
+@@ -49,11 +49,11 @@ move.l	(-1,%a1), %a0
+ | FIXME: Currently we don't have the 'B' encoding
+ | (i.e. abs.W) so we're always using 32-bit absolute address.
+ | CHECK:      move.b  $0, %d0
+-| CHECK-SAME: encoding: [0x10,0x39,0x00,0x00,0x00,0x00]
++| CHECK-SAME: encoding: [0x10,0x38,0x00,0x00]
+ move.b	$0, %d0
+ | CHECK:      move.l  $0, %d3
+-| CHECK-SAME: encoding: [0x26,0x39,0x00,0x00,0x00,0x00]
++| CHECK-SAME: encoding: [0x26,0x38,0x00,0x00]
+ move.l	$0, %d3
+ | CHECK:      move.l  $0, %a4
+-| CHECK-SAME: encoding: [0x28,0x79,0x00,0x00,0x00,0x00]
++| CHECK-SAME: encoding: [0x28,0x78,0x00,0x00]
+ move.l	$0, %a4
+diff --git a/llvm/test/MC/M68k/Relaxations/PIC/bsr.s b/llvm/test/MC/M68k/Relaxations/PIC/bsr.s
+index 9f26c2de6..0f3966d69 100644
+--- a/llvm/test/MC/M68k/Relaxations/PIC/bsr.s
++++ b/llvm/test/MC/M68k/Relaxations/PIC/bsr.s
+@@ -5,18 +5,18 @@
+ TIGHT:
+   | CHECK: bsr.w   $7a
+ 	bsr.w	.LBB0_2
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
+ .LBB0_2:
+ 	add.l	#0, %d0
+ 	rts
+@@ -25,18 +25,18 @@ TIGHT:
+ SHORT:
+   | CHECK: bsr.b   $78
+ 	bsr.b	.LBB1_2
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
+ .LBB1_2:
+ 	add.l	#0, %d0
+ 	rts
+diff --git a/llvm/test/MC/M68k/Relaxations/branch.s b/llvm/test/MC/M68k/Relaxations/branch.s
+index e765b7fcf..e3e2f5558 100644
+--- a/llvm/test/MC/M68k/Relaxations/branch.s
++++ b/llvm/test/MC/M68k/Relaxations/branch.s
+@@ -5,18 +5,18 @@
+ TIGHT:
+         | CHECK: bra  $78
+ 	bra	.LBB0_2
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
+ .LBB0_2:
+ 	add.l	#0, %d0
+ 	rts
+@@ -25,19 +25,19 @@ TIGHT:
+ RELAXED:
+         | CHECK: bra  $84
+ 	bra	.LBB1_2
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
+ .LBB1_2:
+ 	add.l	#0, %d0
+ 	rts
+diff --git a/llvm/test/MC/M68k/Relaxations/bsr.s b/llvm/test/MC/M68k/Relaxations/bsr.s
+index fdddee4f1..ad10cbc66 100644
+--- a/llvm/test/MC/M68k/Relaxations/bsr.s
++++ b/llvm/test/MC/M68k/Relaxations/bsr.s
+@@ -5,18 +5,18 @@
+ TIGHT:
+   | CHECK: bsr.w   $7a
+ 	bsr.w	.LBB0_2
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
+ .LBB0_2:
+ 	add.l	#0, %d0
+ 	rts
+@@ -25,18 +25,18 @@ TIGHT:
+ SHORT:
+   | CHECK: bsr.b   $78
+ 	bsr.b	.LBB1_2
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
+-	move.l	$0, $0
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
++	move.l	$0.l, $0.l
+ .LBB1_2:
+ 	add.l	#0, %d0
+ 	rts
+diff --git a/llvm/test/MC/M68k/absolute-short.s b/llvm/test/MC/M68k/absolute-short.s
+new file mode 100644
+index 000000000..73436348c
+--- /dev/null
++++ b/llvm/test/MC/M68k/absolute-short.s
+@@ -0,0 +1,39 @@
++| RUN: llvm-mc -triple=m68k -mcpu=M68000 -show-encoding %s | FileCheck %s
++| RUN: llvm-mc -triple=m68k -mcpu=M68000 -filetype=obj %s | llvm-objdump -d - \
++| RUN:   | FileCheck -check-prefix=DIS %s
++
++| An address that is a constant and fits in 16 bits is short, unless it has a size.
++
++| DIS:   30 38 82 40  move.w $ffff8240, %d0
++	move.w	0xffff8240, %d0
++| CHECK: encoding: [0x31,0xc0,0x01,0x00]
++| DIS:   31 c0 01 00  move.w %d0, $100
++	move.w	%d0, 0x100
++| CHECK: encoding: [0x23,0xf8,0x01,0x00,0x12,0x34,0x56,0x78]
++| DIS:   23 f8 01 00 12 34 56 78  move.l $100, $12345678
++	move.l	0x100, 0x12345678
++| CHECK: encoding: [0x21,0xf9,0x12,0x34,0x56,0x78,0x01,0x00]
++| DIS:   21 f9 12 34 56 78 01 00  move.l $12345678, $100
++	move.l	0x12345678, 0x100
++| DIS:   31 f8 82 40 01 00  move.w $ffff8240, $100
++	move.w	0xffff8240, 0x100
++| CHECK: encoding: [0x21,0xfc,0x12,0x34,0x56,0x78,0x01,0x00]
++| DIS:   21 fc 12 34 56 78 01 00  move.l #305419896, $100
++	move.l	#0x12345678, 0x100
++| DIS:   08 f8 00 03 fa 07  bset #3, $fffffa07
++	bset	#3, 0xfffffa07
++| CHECK: encoding: [0x4e,0xb8,0x01,0x00]
++| DIS:   4e b8 01 00  jsr $100
++	jsr	0x100
++| 0x8000 would be 0xffff8000.
++| DIS:   30 39 00 00 80 00  move.w $8000, %d0
++	move.w	0x8000, %d0
++| DIS:   30 39 00 00 01 00  move.w $100, %d0
++	move.w	0x100.l, %d0
++| DIS:   30 38 01 00  move.w $100, %d0
++	move.w	0x100.w, %d0
++
++| The other operand has a relocation behind the short address.
++| CHECK: encoding: [0x23,0xf8,0x01,0x00,A,A,A,A]
++| CHECK: fixup A - offset: 4, value: sym
++	move.l	0x100, sym
+-- 
+2.53.0
+
