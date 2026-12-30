@@ -66,14 +66,14 @@ in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
 |---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 22670 | -17.3% |
-| Galaga, C code only (bytes) | 64328 | 53494 | -16.8% |
-| Phoenix, code and constants (bytes) | 74548 | 70308 | -5.7% |
-| Galaga, code and constants (bytes) | 106728 | 96904 | -9.2% |
-| Phoenix, cycles per frame without key presses | 56340 | 57205 | +1.5% |
-| Galaga, cycles per frame without key presses | 116570 | 117550 | +0.8% |
-| Phoenix, cycles per frame, whole run with key presses | 86151 | 89949 | +4.4% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 167742 | +3.0% |
+| Phoenix, C code only (bytes) | 27424 | 22016 | -19.7% |
+| Galaga, C code only (bytes) | 64328 | 51800 | -19.5% |
+| Phoenix, code and constants (bytes) | 74548 | 69656 | -6.6% |
+| Galaga, code and constants (bytes) | 106728 | 95208 | -10.8% |
+| Phoenix, cycles per frame without key presses | 56340 | 57137 | +1.4% |
+| Galaga, cycles per frame without key presses | 116570 | 116931 | +0.3% |
+| Phoenix, cycles per frame, whole run with key presses | 86151 | 89823 | +4.3% |
+| Galaga, cycles per frame, whole run with key presses | 162820 | 167018 | +2.6% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
@@ -89,13 +89,13 @@ accept, for the 68000:
 
 | Size with gcc | -O2, clang compared with gcc |
 |---|---|
-| under 100 bytes | -0.2% |
-| 100 to 299 | -3.4% |
-| 300 to 999 | -15.2% |
-| 1000 and more | -17.8% |
-| All together | -13.6% |
+| under 100 bytes | -1.5% |
+| 100 to 299 | -5.6% |
+| 300 to 999 | -16.9% |
+| 1000 and more | -20.2% |
+| All together | -15.8% |
 
-At -Os clang is 5.0% smaller in total. It pushes the arguments of calls like gcc, or
+At -Os clang is 6.8% smaller in total. It pushes the arguments of calls like gcc, or
 reserves space for them in the prologue where that is estimated to be faster, for example
 for calls in loops.
 
@@ -122,17 +122,19 @@ for calls in loops.
 | 0017 | Arguments were never pushed, so small functions were larger than with gcc, and stack space was reserved even on a path without a call; the stack was assumed to be aligned to 8 bytes, which gcc does not guarantee |
 | 0018 | From LLVM's list of issues: wrong bytes in some vector comparisons ([#244587](https://github.com/llvm/llvm-project/issues/244587)); the assembler did not stop at `.p2align` after data with an odd size ([#205842](https://github.com/llvm/llvm-project/issues/205842)); `llvm-dwarfdump` did not know the M68k relocations |
 | 0019 | "branch target out of range" in functions over 32 KB on the 68000, which has no long branches; they use `jmp` now. The same for `dbra` on all CPUs |
+| 0020 | **Wrong results:** a function could overwrite its result in `%d0` with a constant that it used afterwards, or change an address that it returned in `%a0`. Possible since 0009 and more likely since 0017, so compile again what those versions built |
+| 0021 | The full address of a global was repeated in every instruction; now it is loaded once into a free register, also for hardware registers |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0019 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0021 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 205 of 205 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 207 of 207 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040: 140 of 140 pass. One of them tests C++ exceptions.
+  68020 and 68040: 150 of 150 pass. One of them tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
@@ -140,8 +142,8 @@ been submitted upstream.
   register, which do not exist. The bytes are the same, or a longer form of the same
   instruction. GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
-- `tests/m68000/abi.sh`, calls between files from gcc and clang, and branches over
-  more than 32 KB on the 68000: 12 of 12 pass.
+- `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
+  than 32 KB and accesses to globals on the 68000: 16 of 16 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 

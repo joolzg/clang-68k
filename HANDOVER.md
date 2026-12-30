@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 30 December 2026: patches 0001 to 0019 for LLVM 23.1.8, all tests in the
+State of 30 December 2026: patches 0001 to 0021 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -43,6 +43,7 @@ All paths are in `llvm-project/llvm/lib/Target/M68k`.
 | `M68kCCRCopies.cpp` | New. Tests a value again instead of saving the condition codes |
 | `M68kPushArguments.cpp` | New. Before register allocation: pushes the arguments of calls, or leaves them in reserved space |
 | `M68kAutoIncrement.cpp` | New. `(a0)+` and `-(a0)`, after register allocation; `M68kPointerSteps` prepares it |
+| `M68kGlobalAddress.cpp` | New. After register allocation: loads the address of a global once for several accesses |
 | `M68kPeephole.cpp` | New. Last pass: shorter instructions, `dbra`, saving registers with `-(sp)`, reusing the space of arguments, and the unwind information for pushes |
 | `M68kFrameLowering.cpp` | Stack frames, saved registers, unwind information |
 | `MCTargetDesc/M68kAsmBackend.cpp` | Sizes of branches; `jmp` for long ones on the 68000 |
@@ -58,10 +59,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 205 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 207 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040 | `tests/run.sh` | 140 pass |
-| Calls between gcc and clang, long branches | `tests/m68000/abi.sh` | 12 pass |
+| Programs, 68020 and 68040 | `tests/run.sh` | 150 pass |
+| Calls between gcc and clang, long branches, globals | `tests/m68000/abi.sh` | 16 pass |
 | GCC's test suite, 68000 | `tests/m68000/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | GCC's test suite, 68020 | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | Same code with and without `-g` | compile the suite twice and compare | only `builtin-prefetch-2` differs |
@@ -72,7 +73,8 @@ an accepted run and compare the next one with them. Compare which programs fail,
 how many.
 
 If the expected output of LLVM tests changes, regenerate it with
-`utils/update_llc_test_checks.py` and read the difference. A new test should fail with the
+`utils/update_llc_test_checks.py` and read the difference. Regenerated output can contain a
+bug: two tests had the wrong code that patch 0020 fixes. A new test should fail with the
 previous compiler.
 
 ### Emulators
@@ -119,8 +121,8 @@ Newer sources give other numbers, with the same compiler too.
 
 ## What is next
 
-1. **Copies between global variables.** Small ones use `move.l abs,abs` with 10 bytes
-   each. Address registers would be shorter.
+1. **Short absolute addresses.** `$ffff8240` and other addresses in the first or last 32 KB
+   need 2 bytes instead of 4. gcc uses this for the hardware registers of the ST.
 2. **`long double`** has 8 bytes instead of gcc's 12.
 3. **`dbra`** for loops that test the counter somewhere else than at the end.
 4. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite

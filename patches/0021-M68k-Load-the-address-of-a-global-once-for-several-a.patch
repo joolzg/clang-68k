@@ -1,0 +1,626 @@
+From 50683687f0151e5e1e8458f69897e32062a79872 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:06:35 +0100
+Subject: [PATCH] [M68k] Load the address of a global once for several accesses
+
+Every absolute address takes 4 bytes. A new pass after register allocation
+loads it into a free address register if that is shorter, and the
+auto-increment pass makes (An)+ of consecutive accesses. This is also done for
+constant addresses, such as those of hardware registers.
+
+Stores to consecutive parts of a global are now in ascending order.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/M68k/CMakeLists.txt           |   1 +
+ llvm/lib/Target/M68k/M68k.h                   |   4 +
+ llvm/lib/Target/M68k/M68kGlobalAddress.cpp    | 386 ++++++++++++++++++
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     |  11 +-
+ llvm/lib/Target/M68k/M68kTargetMachine.cpp    |   2 +
+ .../CodeGen/M68k/global-address-register.ll   |  98 +++++
+ llvm/test/CodeGen/M68k/pipeline.ll            |   1 +
+ 7 files changed, 502 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/lib/Target/M68k/M68kGlobalAddress.cpp
+ create mode 100644 llvm/test/CodeGen/M68k/global-address-register.ll
+
+diff --git a/llvm/lib/Target/M68k/CMakeLists.txt b/llvm/lib/Target/M68k/CMakeLists.txt
+index d590ca97c..590bd09fb 100644
+--- a/llvm/lib/Target/M68k/CMakeLists.txt
++++ b/llvm/lib/Target/M68k/CMakeLists.txt
+@@ -29,6 +29,7 @@ add_llvm_target(M68kCodeGen
+   M68kCollapseMOVEMPass.cpp
+   M68kExpandPseudo.cpp
+   M68kFrameLowering.cpp
++  M68kGlobalAddress.cpp
+   M68kInstrInfo.cpp
+   M68kISelLowering.cpp
+   M68kISelDAGToDAG.cpp
+diff --git a/llvm/lib/Target/M68k/M68k.h b/llvm/lib/Target/M68k/M68k.h
+index 007b1bd87..e765f939f 100644
+--- a/llvm/lib/Target/M68k/M68k.h
++++ b/llvm/lib/Target/M68k/M68k.h
+@@ -54,6 +54,9 @@ FunctionPass *createM68kPointerStepsPass();
+ /// Use the addressing modes (An)+ and -(An).
+ FunctionPass *createM68kAutoIncrementPass();
+ 
++/// Load the address of a global once if several instructions use it.
++FunctionPass *createM68kGlobalAddressPass();
++
+ /// Test a result again instead of saving CCR.
+ FunctionPass *createM68kCCRCopiesPass();
+ 
+@@ -75,6 +78,7 @@ void initializeM68kCCRCopiesPass(PassRegistry &);
+ void initializeM68kPushArgumentsPass(PassRegistry &);
+ void initializeM68kLoopCounterPass(PassRegistry &);
+ void initializeM68kAutoIncrementPass(PassRegistry &);
++void initializeM68kGlobalAddressPass(PassRegistry &);
+ void initializeM68kPointerStepsPass(PassRegistry &);
+ 
+ } // namespace llvm
+diff --git a/llvm/lib/Target/M68k/M68kGlobalAddress.cpp b/llvm/lib/Target/M68k/M68kGlobalAddress.cpp
+new file mode 100644
+index 000000000..22fd6dc97
+--- /dev/null
++++ b/llvm/lib/Target/M68k/M68kGlobalAddress.cpp
+@@ -0,0 +1,386 @@
++//===-- M68kGlobalAddress.cpp - Shorter access to globals -------*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// Every use of an absolute address takes 4 bytes. If instructions of a block
++/// access the same global several times and an address register is free there,
++/// load the address once:
++///
++///   move.l b,a ; move.l b+4,a+4   ->  lea a,%a0 ; lea b,%a1
++///                                     move.l (%a1),(%a0)
++///                                     move.l (4,%a1),(4,%a0)
++///
++/// M68kAutoIncrement runs next and makes (An)+ of consecutive accesses. This is
++/// done after register allocation, so that it never causes a spill. Constant
++/// addresses, such as those of hardware registers, are handled in the same way.
++///
++//===----------------------------------------------------------------------===//
++
++#include "M68k.h"
++#include "M68kInstrInfo.h"
++#include "M68kSubtarget.h"
++
++#include "llvm/ADT/DenseMap.h"
++#include "llvm/ADT/MapVector.h"
++#include "llvm/CodeGen/LiveRegUnits.h"
++#include "llvm/CodeGen/MachineFunctionPass.h"
++#include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineRegisterInfo.h"
++
++#include <optional>
++
++using namespace llvm;
++
++#define DEBUG_TYPE "m68k-global-address"
++#define PASS_NAME "M68k global addresses in registers"
++
++namespace {
++
++/// An absolute memory operand of an instruction.
++struct Form {
++  unsigned Opcode;
++  unsigned Operand;
++  unsigned Indirect; // The same instruction with (An), 0 if there is none
++  unsigned WithDisp; // and with (d16,An)
++  unsigned Size;     // In bytes, 0 if there is none with (An)+
++};
++
++/// A global or null for a constant address, and the target flags.
++using Symbol = std::pair<const GlobalValue *, unsigned>;
++
++struct Access {
++  unsigned Index; // Of the instruction
++  const Form *F;
++  int64_t Offset;
++};
++
++struct Group {
++  SmallVector<Access, 8> Accesses;
++  Symbol Sym;
++  int64_t Base = 0;
++  int Gain = 0; // In bytes
++};
++
++class M68kGlobalAddress : public MachineFunctionPass {
++public:
++  static char ID;
++  M68kGlobalAddress() : MachineFunctionPass(ID) {}
++  bool runOnMachineFunction(MachineFunction &MF) override;
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.setPreservesCFG();
++    MachineFunctionPass::getAnalysisUsage(AU);
++  }
++
++private:
++  const M68kInstrInfo *TII;
++  const M68kRegisterInfo *TRI;
++  SmallVector<MCRegister, 7> Regs;
++  SmallVector<MachineInstr *, 32> Instrs;
++
++  void use(const Access &A, MCRegister Reg, int64_t Base) const;
++  bool useLoadedAddresses(MachineBasicBlock &MBB) const;
++  Group findBest(unsigned First, unsigned End) const;
++  bool loadAddresses(MachineBasicBlock &MBB);
++};
++
++char M68kGlobalAddress::ID = 0;
++} // end anonymous namespace
++
++INITIALIZE_PASS(M68kGlobalAddress, DEBUG_TYPE, PASS_NAME, false, false)
++
++FunctionPass *llvm::createM68kGlobalAddressPass() {
++  return new M68kGlobalAddress();
++}
++
++#define FORM(PRE, POST, OP, SIZE)                                              \
++  {M68k::PRE##b##POST, OP, M68k::PRE##j##POST, M68k::PRE##p##POST, SIZE}
++
++static const Form Forms[] = {
++#define FOR_SIZE(N)                                                            \
++  /* Register <- memory */                                                     \
++  FORM(MOV##N##d, , 1, N / 8), FORM(ADD##N##d, , 2, N / 8),                    \
++      FORM(SUB##N##d, , 2, N / 8), FORM(AND##N##d, , 2, N / 8),                \
++      FORM(OR##N##d, , 2, N / 8), FORM(CMP##N##d, , 1, N / 8),                 \
++      /* Memory <- */                                                          \
++      FORM(MOV##N, d, 0, N / 8), FORM(MOV##N, i, 0, N / 8),                    \
++      FORM(MOV##N, j, 0, N / 8), FORM(MOV##N, p, 0, N / 8),                    \
++      FORM(MOV##N, o, 0, N / 8), FORM(MOV##N, e, 0, N / 8),                    \
++      FORM(MOV##N, f, 0, N / 8), FORM(MOV##N, b, 0, N / 8),                    \
++      FORM(MOV##N, k, 0, N / 8), FORM(MOV##N, q, 0, N / 8),                    \
++      /* Memory <- memory, the source */                                       \
++      FORM(MOV##N##j, , 1, N / 8), FORM(MOV##N##o, , 1, N / 8),                \
++      FORM(MOV##N##e, , 1, N / 8), FORM(MOV##N##b, , 1, N / 8),                \
++      FORM(MOV##N##p, , 2, N / 8), FORM(MOV##N##f, , 3, N / 8),                \
++      FORM(CMP##N, i, 1, N / 8), /* Change memory */                           \
++      FORM(ADD##N, d, 0, 0), FORM(ADD##N, i, 0, 0), FORM(SUB##N, d, 0, 0),     \
++      FORM(SUB##N, i, 0, 0), FORM(AND##N, d, 0, 0), FORM(AND##N, i, 0, 0),     \
++      FORM(OR##N, d, 0, 0), FORM(OR##N, i, 0, 0), FORM(XOR##N, d, 0, 0),       \
++      FORM(XOR##N, i, 0, 0)
++    FOR_SIZE(8),
++    FOR_SIZE(16),
++    FOR_SIZE(32),
++#undef FOR_SIZE
++#define FOR_ADDRESS(N)                                                         \
++  FORM(MOV##N##r, , 1, N / 8), FORM(MOV##N##a, , 1, N / 8),                    \
++      FORM(MOV##N, r, 0, N / 8), FORM(MOV##N, a, 0, N / 8)
++    FOR_ADDRESS(16),
++    FOR_ADDRESS(32),
++#undef FOR_ADDRESS
++    FORM(ADD32a, , 2, 0),
++    FORM(BTST8, d, 0, 0),
++    FORM(BTST8, i, 0, 0),
++    FORM(BSET8, d, 0, 0),
++    FORM(BSET8, i, 0, 0),
++    FORM(BCLR8, d, 0, 0),
++    FORM(BCLR8, i, 0, 0),
++    FORM(BCHG8, d, 0, 0),
++    FORM(BCHG8, i, 0, 0),
++    FORM(SUB32a, , 2, 0),
++    {M68k::LEA32b, 1, 0, M68k::LEA32p, 0},
++    {M68k::PEA32b, 0, 0, M68k::PEA32p, 0},
++};
++#undef FORM
++
++/// The symbol and offset of an absolute address.
++static std::optional<std::pair<Symbol, int64_t>>
++getAddress(const MachineOperand &MO) {
++  if (MO.isImm())
++    return std::pair(Symbol(nullptr, 0), SignExtend64<32>(MO.getImm()));
++  if (!MO.isGlobal() || (MO.getTargetFlags() != M68kII::MO_NO_FLAG &&
++                         MO.getTargetFlags() != M68kII::MO_ABSOLUTE_ADDRESS))
++    return std::nullopt;
++  return std::pair(Symbol(MO.getGlobal(), MO.getTargetFlags()), MO.getOffset());
++}
++
++static ArrayRef<const Form *> getForms(unsigned Opcode) {
++  static const DenseMap<unsigned, SmallVector<const Form *, 2>> Table = [] {
++    DenseMap<unsigned, SmallVector<const Form *, 2>> T;
++    for (const Form &F : Forms)
++      T[F.Opcode].push_back(&F);
++    return T;
++  }();
++  auto Found = Table.find(Opcode);
++  if (Found == Table.end())
++    return {};
++  return Found->second;
++}
++
++/// Use \p Reg, which contains the address \p Base of the same symbol.
++void M68kGlobalAddress::use(const Access &A, MCRegister Reg,
++                            int64_t Base) const {
++  MachineInstr &MI = *Instrs[A.Index];
++  // The other operand may have changed already.
++  const Form *F = nullptr;
++  for (const Form *Now : getForms(MI.getOpcode())) {
++    auto Address = getAddress(MI.getOperand(Now->Operand));
++    auto Kind = [](const Form *X) { return X->Operand != 0; };
++    if (Address && Address->second == A.Offset && Kind(Now) == Kind(A.F))
++      F = Now;
++  }
++  assert(F && "The access is gone");
++  int64_t Disp = A.Offset - Base;
++  bool HasDisp = Disp || !F->Indirect;
++  SmallVector<MachineOperand, 8> Operands(MI.operands());
++  while (MI.getNumOperands())
++    MI.removeOperand(MI.getNumOperands() - 1);
++  MI.setDesc(TII->get(HasDisp ? F->WithDisp : F->Indirect));
++  for (auto [Number, MO] : enumerate(Operands)) {
++    if (Number != F->Operand) {
++      MI.addOperand(MO);
++      continue;
++    }
++    if (HasDisp)
++      MI.addOperand(MachineOperand::CreateImm(Disp));
++    MI.addOperand(MachineOperand::CreateReg(Reg, /*isDef=*/false));
++  }
++}
++
++/// Use an address that is in a register anyway.
++bool M68kGlobalAddress::useLoadedAddresses(MachineBasicBlock &MBB) const {
++  struct Value {
++    Symbol Sym;
++    int64_t Offset;
++    unsigned Index;
++  };
++  DenseMap<MCRegister, Value> Values;
++  bool Changed = false;
++  for (unsigned I = 0, E = Instrs.size(); I != E; ++I) {
++    MachineInstr &MI = *Instrs[I];
++    for (unsigned Tries = 0; Tries != 2 && !Values.empty(); ++Tries)
++      for (const Form *F : getForms(MI.getOpcode())) {
++        auto Address = getAddress(MI.getOperand(F->Operand));
++        if (!Address)
++          continue;
++        MCRegister Best;
++        for (MCRegister Reg : Regs) {
++          auto V = Values.find(Reg);
++          if (V != Values.end() && V->second.Sym == Address->first &&
++              isInt<16>(Address->second - V->second.Offset) &&
++              (!Best || V->second.Offset == Address->second))
++            Best = Reg;
++        }
++        if (!Best)
++          continue;
++        const Value &V = Values[Best];
++        for (unsigned K = V.Index; K != I; ++K)
++          Instrs[K]->clearRegisterKills(Best, TRI);
++        use({I, F, Address->second}, Best, V.Offset);
++        Changed = true;
++        break; // The opcode is a different one now.
++      }
++    for (MCRegister Reg : Regs)
++      if (MI.modifiesRegister(Reg, TRI))
++        Values.erase(Reg);
++    if (MI.getOpcode() == M68k::LEA32b)
++      if (auto Address = getAddress(MI.getOperand(1)))
++        if (is_contained(Regs, MI.getOperand(0).getReg().asMCReg()))
++          Values[MI.getOperand(0).getReg().asMCReg()] = {Address->first,
++                                                         Address->second, I};
++  }
++  return Changed;
++}
++
++/// Select the base address for all accesses of one symbol.
++static void selectBase(Group &G) {
++  SmallVector<Access, 8> All;
++  std::swap(All, G.Accesses);
++  SmallVector<int64_t, 16> Bases;
++  for (const Access &A : All)
++    if (!is_contained(Bases, A.Offset) && Bases.size() < 16)
++      Bases.push_back(A.Offset);
++  for (int64_t Base : Bases) {
++    SmallVector<Access, 8> Fit;
++    for (const Access &A : All)
++      if (isInt<16>(A.Offset - Base))
++        Fit.push_back(A);
++    // The last accesses can use (An)+ if they are consecutive.
++    unsigned IncStart = Fit.size();
++    for (unsigned Start = 0; Start != Fit.size(); ++Start) {
++      int64_t Next = Base;
++      bool Fits = true;
++      for (unsigned I = Start; I != Fit.size() && Fits; ++I) {
++        // An instruction can not use the register twice.
++        Fits = Fit[I].F->Size && Fit[I].Offset == Next &&
++               (I == Start || Fit[I].Index != Fit[I - 1].Index);
++        Next += Fit[I].F->Size;
++      }
++      if (Fits) {
++        IncStart = Start;
++        break;
++      }
++      if (Start >= 64)
++        break;
++    }
++    int Gain = -6; // LEA
++    for (unsigned I = 0; I != Fit.size(); ++I)
++      Gain += I >= IncStart || (Fit[I].Offset == Base && Fit[I].F->Indirect)
++                  ? 4
++                  : 2;
++    if (Gain > G.Gain) {
++      G.Gain = Gain;
++      G.Base = Base;
++      G.Accesses = std::move(Fit);
++    }
++  }
++}
++
++/// The symbol with the largest gain between two instructions.
++Group M68kGlobalAddress::findBest(unsigned First, unsigned End) const {
++  MapVector<Symbol, Group> Groups;
++  for (unsigned I = First; I != End; ++I)
++    for (const Form *F : getForms(Instrs[I]->getOpcode()))
++      if (auto Address = getAddress(Instrs[I]->getOperand(F->Operand)))
++        Groups[Address->first].Accesses.push_back({I, F, Address->second});
++  Group Best;
++  for (auto &[Sym, G] : Groups) {
++    if (G.Accesses.size() < 2)
++      continue;
++    G.Sym = Sym;
++    selectBase(G);
++    if (G.Gain > Best.Gain)
++      Best = std::move(G);
++  }
++  return Best;
++}
++
++bool M68kGlobalAddress::loadAddresses(MachineBasicBlock &MBB) {
++  // Where each register is free.
++  SmallVector<uint8_t, 32> Free(Instrs.size());
++  LiveRegUnits Live(*TRI);
++  Live.addLiveOuts(MBB);
++  for (unsigned I = Instrs.size(); I-- != 0;) {
++    const MachineInstr &MI = *Instrs[I];
++    Live.stepBackward(MI);
++    for (auto [Bit, Reg] : enumerate(Regs))
++      if (Live.available(Reg) && !MI.readsRegister(Reg, TRI) &&
++          !MI.modifiesRegister(Reg, TRI))
++        Free[I] |= 1 << Bit;
++  }
++
++  bool Changed = false;
++  for (auto [Bit, Reg] : enumerate(Regs)) {
++    SmallVector<std::pair<unsigned, unsigned>, 8> Ranges;
++    for (unsigned I = 0, E = Instrs.size(); I != E; ++I) {
++      if (!(Free[I] >> Bit & 1))
++        continue;
++      unsigned First = I;
++      while (I + 1 != E && Free[I + 1] >> Bit & 1)
++        ++I;
++      Ranges.push_back({First, I + 1});
++    }
++    while (!Ranges.empty()) {
++      auto [First, End] = Ranges.pop_back_val();
++      Group G = findBest(First, End);
++      if (G.Gain <= 0)
++        continue;
++      unsigned From = G.Accesses.front().Index, To = G.Accesses.back().Index;
++      MachineInstr &Start = *Instrs[From];
++      auto LEA =
++          BuildMI(MBB, Start, Start.getDebugLoc(), TII->get(M68k::LEA32b), Reg);
++      if (G.Sym.first)
++        LEA.addGlobalAddress(G.Sym.first, G.Base, G.Sym.second);
++      else
++        LEA.addImm(G.Base);
++      for (const Access &A : G.Accesses)
++        use(A, Reg, G.Base);
++      Changed = true;
++      Ranges.push_back({First, From});
++      Ranges.push_back({To + 1, End});
++    }
++  }
++  return Changed;
++}
++
++bool M68kGlobalAddress::runOnMachineFunction(MachineFunction &MF) {
++  if (skipFunction(MF.getFunction()))
++    return false;
++  const M68kSubtarget &STI = MF.getSubtarget<M68kSubtarget>();
++  TII = STI.getInstrInfo();
++  TRI = STI.getRegisterInfo();
++  Regs.clear();
++  for (MCRegister Reg :
++       {M68k::A0, M68k::A1, M68k::A2, M68k::A3, M68k::A4, M68k::A5, M68k::A6})
++    if (!MF.getRegInfo().isReserved(Reg))
++      Regs.push_back(Reg);
++
++  bool Changed = false;
++  for (MachineBasicBlock &MBB : MF) {
++    Instrs.clear();
++    bool HasForm = false;
++    for (MachineInstr &MI : MBB)
++      if (!MI.isDebugInstr()) {
++        Instrs.push_back(&MI);
++        HasForm |= !getForms(MI.getOpcode()).empty();
++      }
++    if (!HasForm)
++      continue;
++    Changed |= useLoadedAddresses(MBB);
++    Changed |= loadAddresses(MBB);
++  }
++  return Changed;
++}
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 8e87643dd..354a24e7c 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -808,6 +808,7 @@ static void sortStores(SDNode *Factor, SelectionDAG &DAG) {
+   // The loads of a memcpy are between its stores, but become a part of them.
+   SmallVector<SDValue, 16> Ops, Others;
+   SDValue LastBase;
++  const GlobalValue *LastGlobal = nullptr;
+   int64_t LastOffset = 0;
+   unsigned GroupStart = 0;
+   auto EndGroup = [&] {
+@@ -826,14 +827,22 @@ static void sortStores(SDNode *Factor, SelectionDAG &DAG) {
+       Offset = cast<ConstantSDNode>(Base.getOperand(1))->getSExtValue();
+       Base = Base.getOperand(0);
+     }
++    const GlobalValue *Global = nullptr;
++    if (Base.getOpcode() == M68kISD::Wrapper)
++      if (auto *Address = dyn_cast<GlobalAddressSDNode>(Base.getOperand(0))) {
++        Global = Address->getGlobal();
++        Offset += Address->getOffset();
++      }
+     // The address of the stack does not change.
+     bool IsStack =
+         Base.getOpcode() == ISD::FrameIndex ||
+         (Base.getOpcode() == ISD::CopyFromReg &&
+          cast<RegisterSDNode>(Base.getOperand(1))->getReg() == M68k::SP);
+-    if (IsStack || Base != LastBase || Offset <= LastOffset)
++    bool IsSame = Global ? Global == LastGlobal : Base == LastBase;
++    if (IsStack || !IsSame || Offset <= LastOffset)
+       EndGroup();
+     LastBase = Base;
++    LastGlobal = Global;
+     LastOffset = Offset;
+     Ops.push_back(Op);
+   }
+diff --git a/llvm/lib/Target/M68k/M68kTargetMachine.cpp b/llvm/lib/Target/M68k/M68kTargetMachine.cpp
+index 39bd782bc..4b437ad3b 100644
+--- a/llvm/lib/Target/M68k/M68kTargetMachine.cpp
++++ b/llvm/lib/Target/M68k/M68kTargetMachine.cpp
+@@ -48,6 +48,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeM68kTarget() {
+   initializeM68kPushArgumentsPass(*PR);
+   initializeM68kLoopCounterPass(*PR);
+   initializeM68kAutoIncrementPass(*PR);
++  initializeM68kGlobalAddressPass(*PR);
+   initializeM68kPointerStepsPass(*PR);
+ }
+ 
+@@ -196,6 +197,7 @@ void M68kPassConfig::addPreSched2() { addPass(createM68kExpandPseudoPass()); }
+ void M68kPassConfig::addPreEmitPass() {
+   addPass(createM68kCollapseMOVEMPass());
+   if (getOptLevel() != CodeGenOptLevel::None) {
++    addPass(createM68kGlobalAddressPass());
+     addPass(createM68kAutoIncrementPass());
+     addPass(createM68kPeepholePass());
+   }
+diff --git a/llvm/test/CodeGen/M68k/global-address-register.ll b/llvm/test/CodeGen/M68k/global-address-register.ll
+new file mode 100644
+index 000000000..9e10199d3
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/global-address-register.ll
+@@ -0,0 +1,98 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc -mtriple=m68k -mcpu=M68000 -code-model=large -verify-machineinstrs %s -o - \
++; RUN:   | FileCheck %s
++
++; An address that is used several times is loaded once, if a register is free.
++
++@a = external global [100000 x i8], align 2
++@b = external global [16 x i8], align 2
++
++define void @copy() nounwind {
++; CHECK-LABEL: copy:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    lea a, %a0
++; CHECK-NEXT:    lea b, %a1
++; CHECK-NEXT:    move.l (%a1)+, (%a0)+
++; CHECK-NEXT:    move.l (%a1)+, (%a0)+
++; CHECK-NEXT:    move.l (%a1)+, (%a0)+
++; CHECK-NEXT:    rts
++  call void @llvm.memcpy.p0.p0.i32(ptr align 2 @a, ptr align 2 @b, i32 12, i1 false)
++  ret void
++}
++
++define void @fill() nounwind {
++; CHECK-LABEL: fill:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    lea a, %a0
++; CHECK-NEXT:    move.l #1000, (%a0)+
++; CHECK-NEXT:    move.l #2000, (%a0)+
++; CHECK-NEXT:    move.l #3000, (%a0)+
++; CHECK-NEXT:    rts
++  store i32 1000, ptr @a, align 2
++  store i32 2000, ptr getelementptr (i8, ptr @a, i32 4), align 2
++  store i32 3000, ptr getelementptr (i8, ptr @a, i32 8), align 2
++  ret void
++}
++
++; Two uses that are not consecutive are not worth it.
++define void @two() nounwind {
++; CHECK-LABEL: two:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l #1000, a
++; CHECK-NEXT:    move.l #2000, a+8
++; CHECK-NEXT:    rts
++  store i32 1000, ptr @a, align 2
++  store i32 2000, ptr getelementptr (i8, ptr @a, i32 8), align 2
++  ret void
++}
++
++; The displacement has 16 bits.
++define void @distant() nounwind {
++; CHECK-LABEL: distant:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    lea a, %a0
++; CHECK-NEXT:    move.w #1000, (%a0)+
++; CHECK-NEXT:    move.w #2000, (%a0)+
++; CHECK-NEXT:    move.w #3000, a+80000
++; CHECK-NEXT:    rts
++  store volatile i16 1000, ptr @a, align 2
++  store volatile i16 2000, ptr getelementptr (i8, ptr @a, i32 2), align 2
++  store volatile i16 3000, ptr getelementptr (i8, ptr @a, i32 80000), align 2
++  ret void
++}
++
++; Hardware registers have constant addresses. The order stays.
++define void @hardware() nounwind {
++; CHECK-LABEL: hardware:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    lea $ffffffffffff8240, %a0
++; CHECK-NEXT:    move.w #1, (%a0)
++; CHECK-NEXT:    move.w #2, (2,%a0)
++; CHECK-NEXT:    move.w #3, (%a0)
++; CHECK-NEXT:    rts
++  store volatile i16 1, ptr inttoptr (i32 -32192 to ptr), align 2
++  store volatile i16 2, ptr inttoptr (i32 -32190 to ptr), align 2
++  store volatile i16 3, ptr inttoptr (i32 -32192 to ptr), align 2
++  ret void
++}
++
++; A call changes %a0 and %a1.
++define void @calls() nounwind {
++; CHECK-LABEL: calls:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l #1000, a
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    move.l #2000, a+4
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    move.l #3000, a+8
++; CHECK-NEXT:    rts
++  store i32 1000, ptr @a, align 2
++  call void @g()
++  store i32 2000, ptr getelementptr (i8, ptr @a, i32 4), align 2
++  call void @g()
++  store i32 3000, ptr getelementptr (i8, ptr @a, i32 8), align 2
++  ret void
++}
++
++declare void @g()
++declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)
+diff --git a/llvm/test/CodeGen/M68k/pipeline.ll b/llvm/test/CodeGen/M68k/pipeline.ll
+index ef0ede8ba..4ee5f1a04 100644
+--- a/llvm/test/CodeGen/M68k/pipeline.ll
++++ b/llvm/test/CodeGen/M68k/pipeline.ll
+@@ -137,6 +137,7 @@
+ ; CHECK-NEXT:      Insert XRay ops
+ ; CHECK-NEXT:      Implement the 'patchable-function' attribute
+ ; CHECK-NEXT:      M68k MOVEM collapser pass
++; CHECK-NEXT:      M68k global addresses in registers
+ ; CHECK-NEXT:      M68k auto-increment addressing
+ ; CHECK-NEXT:      M68k late peephole optimizations
+ ; CHECK-NEXT:      Contiguously Lay Out Funclets
+-- 
+2.53.0
+
