@@ -66,18 +66,18 @@ in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
 |---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 21302 | -22.3% |
-| Galaga, C code only (bytes) | 64328 | 51776 | -19.5% |
-| Phoenix, code and constants (bytes) | 74548 | 68936 | -7.5% |
-| Galaga, code and constants (bytes) | 106728 | 95188 | -10.8% |
-| Phoenix, cycles per frame without key presses | 56340 | 56994 | +1.2% |
-| Galaga, cycles per frame without key presses | 116570 | 116896 | +0.3% |
-| Phoenix, cycles per frame, whole run with key presses | 86151 | 89613 | +4.0% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 166974 | +2.6% |
+| Phoenix, C code only (bytes) | 27424 | 21406 | -21.9% |
+| Galaga, C code only (bytes) | 64328 | 51854 | -19.4% |
+| Phoenix, code and constants (bytes) | 74548 | 69040 | -7.4% |
+| Galaga, code and constants (bytes) | 106728 | 95264 | -10.7% |
+| Phoenix, cycles per frame without key presses | 56340 | 56974 | +1.1% |
+| Galaga, cycles per frame without key presses | 116570 | 115754 | -0.7% |
+| Phoenix, cycles per frame, whole run with key presses | 86151 | 89418 | +3.8% |
+| Galaga, cycles per frame, whole run with key presses | 162820 | 166221 | +2.1% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
-where possible, but `dbra` only if the counter is tested at the end of the loop.
+where possible.
 
 At -O1 and -O2 this clang inlines less than on other targets, and unrolls loops only
 if the code hardly grows. `-O3`, or `inline` on a function, gives speed priority.
@@ -90,7 +90,7 @@ accept, for the 68000:
 | Size with gcc | -O2, clang compared with gcc |
 |---|---|
 | under 100 bytes | -1.5% |
-| 100 to 299 | -5.6% |
+| 100 to 299 | -5.5% |
 | 300 to 999 | -16.9% |
 | 1000 and more | -20.2% |
 | All together | -15.8% |
@@ -125,17 +125,18 @@ for calls in loops.
 | 0020 | **Wrong results:** a function could overwrite its result in `%d0` with a constant that it used afterwards, or change an address that it returned in `%a0`. Possible since 0009 and more likely since 0017, so compile again what those versions built |
 | 0021 | The full address of a global was repeated in every instruction; now it is loaded once into a free register, also for hardware registers |
 | 0022 | Constant addresses such as `$ffff8240` always took 4 bytes; now 2 if they fit, as with GNU as. The disassembler did not know this form |
+| 0023 | Slow loops that count down but are continued or left in the middle; the condition codes were saved, and registers copied through the stack, where the comparison can be done later |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0022 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0023 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 208 of 208 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 210 of 210 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040: 150 of 150 pass. One of them tests C++ exceptions.
+  68020 and 68040: 160 of 160 pass. One of them tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
@@ -145,7 +146,7 @@ been submitted upstream.
   GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
-  than 32 KB and accesses to globals on the 68000: 16 of 16 pass.
+  than 32 KB, accesses to globals and loops on the 68000: 20 of 20 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 

@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 30 December 2026: patches 0001 to 0022 for LLVM 23.1.8, all tests in the
+State of 30 December 2026: patches 0001 to 0023 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -59,10 +59,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 208 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 210 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040 | `tests/run.sh` | 150 pass |
-| Calls between gcc and clang, long branches, globals | `tests/m68000/abi.sh` | 16 pass |
+| Programs, 68020 and 68040 | `tests/run.sh` | 160 pass |
+| Calls between gcc and clang, long branches, globals, loops | `tests/m68000/abi.sh` | 20 pass |
 | GCC's test suite, 68000 | `tests/m68000/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | GCC's test suite, 68020 | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | Same code with and without `-g` | compile the suite twice and compare | only `builtin-prefetch-2` differs |
@@ -122,7 +122,8 @@ Newer sources give other numbers, with the same compiler too.
 ## What is next
 
 1. **`long double`** has 8 bytes instead of gcc's 12.
-2. **`dbra`** for loops that test the counter somewhere else than at the end.
+2. **Speed of the games.** What is left is spread over many functions. `main` and
+   `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
 3. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
    compiler uses, such as `clr`, `tst`, `addq` and `pea` with an absolute address.
 4. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite

@@ -1,0 +1,1187 @@
+From 97de5949a2fdadbcd8efd3be834c89256dd8abc1 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:40:38 +0100
+Subject: [PATCH] [M68k] Use DBRA for more loops, save the condition codes less
+ often
+
+- A loop that is left with BCS before a BRA back uses DBRA.
+- A block that jumps back to the test of a counter gets a copy of it, which
+  becomes a DBRA. Not with -Os.
+- A comparison is repeated or moved to where its result is needed, instead of
+  saving CCR, or copying a register through the stack to preserve it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/M68k/M68kCCRCopies.cpp        |  99 +++++++++++
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        |  99 ++++++++++-
+ llvm/lib/Target/M68k/M68kPeephole.cpp         | 109 ++++++++++++-
+ llvm/test/CodeGen/M68k/Atomics/rmw.ll         |  55 +++----
+ .../M68k/CodeModel/Large/Atomics/rmw.ll       | 110 +++++--------
+ .../CodeGen/M68k/Control/non-cmov-switch.ll   |  30 ++--
+ llvm/test/CodeGen/M68k/ccr-copies.mir         |  50 ++++++
+ llvm/test/CodeGen/M68k/loop-exits.ll          | 154 ++++++++++++++++++
+ 8 files changed, 578 insertions(+), 128 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/ccr-copies.mir
+ create mode 100644 llvm/test/CodeGen/M68k/loop-exits.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kCCRCopies.cpp b/llvm/lib/Target/M68k/M68kCCRCopies.cpp
+index 21fb1b654..e349703ad 100644
+--- a/llvm/lib/Target/M68k/M68kCCRCopies.cpp
++++ b/llvm/lib/Target/M68k/M68kCCRCopies.cpp
+@@ -15,6 +15,8 @@
+ ///   sub.b #1,%d0 ; move.w %sr,%d1 ; move.b %d0,x ; move.w %d1,%ccr ; beq y
+ ///   sub.b #1,%d0 ; move.b %d0,x ; tst.b %d0 ; beq y
+ ///
++/// Comparisons are repeated, with a copy of what they read from memory.
++///
+ /// Runs before register allocation, while virtual registers have one definition.
+ ///
+ //===----------------------------------------------------------------------===//
+@@ -50,6 +52,8 @@ private:
+ 
+   bool needsOnly(MachineInstr &Restore, bool AlsoN) const;
+   bool replace(MachineInstr &Restore) const;
++  bool repeatCompare(MachineInstr &Restore, MachineInstr &Save,
++                     MachineInstr &Compare) const;
+   bool changeAndToBtst(MachineInstr &Cmp) const;
+ };
+ 
+@@ -87,6 +91,98 @@ bool M68kCCRCopies::needsOnly(MachineInstr &Restore, bool AlsoN) const {
+   });
+ }
+ 
++/// The registers of \p Compare have only one definition, so it has the same
++/// result later.
++bool M68kCCRCopies::repeatCompare(MachineInstr &Restore, MachineInstr &Save,
++                                  MachineInstr &Compare) const {
++  unsigned Load = 0, New = 0;
++  const TargetRegisterClass *RC = nullptr;
++  switch (Compare.getOpcode()) {
++  default:
++    return false;
++  case M68k::BTST32di:
++  case M68k::BTST32dd:
++  case M68k::CMP8di:
++  case M68k::CMP8dd:
++  case M68k::CMP16di:
++  case M68k::CMP16dr:
++  case M68k::CMP32di:
++  case M68k::CMP32dr:
++    break;
++#define FORM(N, MODE, R)                                                       \
++  case M68k::CMP##N##MODE##i:                                                  \
++    Load = M68k::MOV##N##d##MODE;                                              \
++    New = M68k::CMP##N##di;                                                    \
++    RC = &M68k::DR##N##RegClass;                                               \
++    break;                                                                     \
++  case M68k::CMP##N##d##MODE:                                                  \
++    Load = M68k::MOV##N##d##MODE;                                              \
++    New = M68k::CMP##N##d##R;                                                  \
++    RC = &M68k::DR##N##RegClass;                                               \
++    break;
++#define SIZE(N, R) FORM(N, j, R) FORM(N, p, R) FORM(N, f, R) FORM(N, b, R)
++    SIZE(8, d)
++    SIZE(16, r)
++    SIZE(32, r)
++#undef SIZE
++#undef FORM
++  }
++  for (const MachineOperand &MO : Compare.explicit_operands())
++    if (MO.isReg() && MO.getReg() &&
++        (Load && MO.getOperandNo() != 0
++             ? false
++             : !MO.getReg().isVirtual() || !MRI->hasOneDef(MO.getReg())))
++      return false;
++
++  MachineBasicBlock &MBB = *Compare.getParent();
++  MachineFunction &MF = *MBB.getParent();
++  MachineInstr *Source = &Compare;
++  if (Load) {
++    Register Value = MRI->createVirtualRegister(RC);
++    MachineInstrBuilder MIB =
++        BuildMI(MBB, Compare, Compare.getDebugLoc(), TII->get(Load), Value);
++    for (const MachineOperand &MO : drop_begin(Compare.explicit_operands()))
++      MIB.add(MO);
++    MIB.cloneMemRefs(Compare);
++    MIB->addRegisterDead(M68k::CCR, TRI);
++    // CMP with a register or immediate as the source has that first, CMP with
++    // memory has its destination first.
++    MIB = BuildMI(MBB, Compare, Compare.getDebugLoc(), TII->get(New));
++    if (Compare.getOperand(0).isReg())
++      MIB.addReg(Value).add(Compare.getOperand(0));
++    else
++      MIB.add(Compare.getOperand(0)).addReg(Value);
++    Source = MIB;
++    Compare.eraseFromParent();
++  }
++  for (const MachineOperand &MO : Source->explicit_operands())
++    if (MO.isReg())
++      MRI->clearKillFlags(MO.getReg());
++  MachineInstr *Copy = MF.CloneMachineInstr(Source);
++  Copy->setDebugLoc(Restore.getDebugLoc());
++  Restore.getParent()->insert(Restore, Copy);
++
++  Register Saved = Restore.getOperand(1).getReg();
++  Restore.eraseFromParent();
++  if (!MRI->use_nodbg_empty(Saved))
++    return true;
++  Save.eraseFromParent();
++  // Is the first one still used?
++  for (auto I = std::next(Source->getIterator()); I != MBB.end(); ++I) {
++    if (I->readsRegister(M68k::CCR, TRI))
++      return true;
++    if (I->modifiesRegister(M68k::CCR, TRI)) {
++      Source->eraseFromParent();
++      return true;
++    }
++  }
++  if (none_of(MBB.successors(), [](const MachineBasicBlock *Succ) {
++        return Succ->isLiveIn(M68k::CCR);
++      }))
++    Source->eraseFromParent();
++  return true;
++}
++
+ bool M68kCCRCopies::replace(MachineInstr &Restore) const {
+   if (!Restore.isCopy() || Restore.getOperand(0).getReg() != M68k::CCR ||
+       !Restore.getOperand(1).getReg().isVirtual())
+@@ -103,6 +199,9 @@ bool M68kCCRCopies::replace(MachineInstr &Restore) const {
+     --I;
+   } while (!I->modifiesRegister(M68k::CCR, TRI));
+ 
++  if (repeatCompare(Restore, *Save, *I))
++    return true;
++
+   unsigned Compare;
+   switch (I->getOpcode()) {
+   default:
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 7f8e69a5e..eb81482be 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -788,12 +788,12 @@ bool M68kInstrInfo::isPCRelRegisterOperandLegal(
+   return false;
+ }
+ 
+-/// Emit a register to register move \p Opc that preserves CCR.
+-///
+ /// Generic passes (e.g. PHI elimination) may insert a COPY between an
+ /// instruction that sets CCR and the branch that uses it. Except for moves to
+ /// address registers every M68k MOVE overwrites CCR, so when CCR is live across
+-/// the copy we have to save and restore it.
++/// the copy we have to save and restore it, unless the instructions can change
++/// places.
++///
+ /// Find a place before \p MI, but in the same block, where CCR is not live and
+ /// where \p DstReg can already get the value of \p SrcReg: before the
+ /// instruction that sets CCR.
+@@ -815,6 +815,94 @@ findCopyPlaceWithoutCCR(const M68kRegisterInfo &RI, MachineBasicBlock &MBB,
+   return MBB.end();
+ }
+ 
++/// If a comparison of registers sets CCR before the copy at \p MI, move it
++/// behind the copy. If the copy overwrites one of its registers, it uses the
++/// free data register \p Scratch instead. \p Live is what is live behind the
++/// copy.
++static bool moveCompareBehind(const M68kInstrInfo &TII,
++                              const M68kRegisterInfo &RI,
++                              MachineBasicBlock &MBB,
++                              MachineBasicBlock::iterator MI,
++                              const DebugLoc &DL, Register DstReg,
++                              const LiveRegUnits &Live) {
++  MachineBasicBlock::iterator Compare = MI;
++  do {
++    if (Compare == MBB.begin())
++      return false;
++    --Compare;
++    if (!Compare->isDebugInstr() &&
++        (Compare->readsRegister(M68k::CCR, &RI) || Compare->isInlineAsm() ||
++         Compare->isPosition() || Compare->isCall()))
++      return false;
++  } while (!Compare->modifiesRegister(M68k::CCR, &RI));
++  unsigned Move;
++  switch (Compare->getOpcode()) {
++  default:
++    return false;
++  case M68k::CMP8di:
++  case M68k::CMP8dd:
++    Move = M68k::MOV8dd;
++    break;
++  case M68k::CMP16di:
++  case M68k::CMP16dr:
++    Move = M68k::MOV16rr;
++    break;
++  case M68k::CMP32di:
++  case M68k::CMP32dr:
++  case M68k::BTST32di:
++  case M68k::BTST32dd:
++    Move = M68k::MOV32rr;
++    break;
++  }
++  Register Overwritten;
++  for (const MachineOperand &MO : Compare->explicit_operands()) {
++    if (!MO.isReg())
++      continue;
++    for (auto I = std::next(Compare); I != MI; ++I)
++      if (!I->isDebugInstr() && I->modifiesRegister(MO.getReg(), &RI))
++        return false;
++    if (!RI.regsOverlap(MO.getReg(), DstReg))
++      continue;
++    if (Overwritten && Overwritten != MO.getReg())
++      return false;
++    Overwritten = MO.getReg();
++  }
++
++  if (Overwritten) {
++    MachineFunction &MF = *MBB.getParent();
++    const TargetRegisterClass *RC = Move == M68k::MOV8dd ? &M68k::DR8RegClass
++                                    : Move == M68k::MOV16rr
++                                        ? &M68k::DR16RegClass
++                                        : &M68k::DR32RegClass;
++    Register Scratch;
++    if (RC->contains(Overwritten))
++      for (unsigned Reg : RI.getAllocatableSet(MF, RC).set_bits()) {
++        bool IsFree = Live.available(Reg) && !RI.regsOverlap(Reg, DstReg);
++        for (auto I = Compare; IsFree && I != std::next(MI); ++I)
++          IsFree = I->isDebugInstr() || (!I->readsRegister(Reg, &RI) &&
++                                         !I->modifiesRegister(Reg, &RI));
++        if (IsFree) {
++          Scratch = Reg;
++          break;
++        }
++      }
++    if (!Scratch)
++      return false;
++    BuildMI(MBB, MI, DL, TII.get(Move), Scratch).addReg(Overwritten);
++    for (MachineOperand &MO : Compare->explicit_operands())
++      if (MO.isReg() && MO.getReg() == Overwritten)
++        MO.setReg(Scratch);
++  }
++  // What these instructions use is still needed behind them.
++  for (MachineOperand &MO : Compare->explicit_operands())
++    if (MO.isReg())
++      for (auto I = std::next(Compare); I != MI; ++I)
++        I->clearRegisterKills(MO.getReg(), &RI);
++  MBB.splice(std::next(MI), &MBB, Compare);
++  return true;
++}
++
++/// Emit a register to register move \p Opc that preserves CCR.
+ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+                                   const M68kRegisterInfo &RI,
+                                   MachineBasicBlock &MBB,
+@@ -865,6 +953,11 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+     return;
+   }
+ 
++  if (moveCompareBehind(TII, RI, MBB, MI, DL, DstReg, Live)) {
++    BuildMI(MBB, MI, DL, TII.get(Opc), DstReg).addReg(SrcReg);
++    return;
++  }
++
+   // The 68000 has no MOVE from CCR, and its MOVE from SR is privileged on all
+   // later CPUs. MOVEM does not affect CCR and works everywhere. It always writes
+   // the whole register, so it can't be used if the copy has to preserve the
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index 8c6ea124b..ccb73aa01 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -20,6 +20,7 @@
+ ///   andi.l  #15,%d0         ->  moveq   #15,%d1 ; and.l %d1,%d0
+ ///   seq %d0; andi.b #1,%d0  ->  seq %d0; neg.b %d0
+ ///   subq.w #1,%d0; bcc x    ->  dbra    %d0,x
++///   subq.w #1,%d0; bcs y; bra x               ->  dbra %d0,x; bra y
+ ///   lea (60,%sp),%a0; move.l (0,%a0,%d0),%d1  ->  move.l (60,%sp,%d0),%d1
+ ///   move.l #5,-(%sp)        ->  pea     5.w
+ ///   move.l (0,%sp),%d0      ->  move.l  (%sp),%d0
+@@ -82,6 +83,7 @@ private:
+   bool changeShift(MachineInstr &MI) const;
+   bool isZeroExtendedByte(MachineInstr &MI, MCRegister Reg) const;
+   bool changeLoopBranch(MachineInstr &MI) const;
++  bool copyLoopTest(MachineBasicBlock &MBB) const;
+   bool mergeAddress(MachineInstr &MI) const;
+   bool changeSavedRegisters(MachineBasicBlock &MBB) const;
+   bool isFreeAfter(MachineInstr &MI, MCRegister Reg) const;
+@@ -1160,32 +1162,120 @@ bool M68kPeephole::mergeAddress(MachineInstr &MI) const {
+ 
+ /// SUB sets the carry if the counter was 0 and is -1 now.
+ bool M68kPeephole::changeLoopBranch(MachineInstr &MI) const {
+-  if (MI.getOpcode() != M68k::Bcc8 || getCCRUse(MI).Any)
+-    return false;
+   MachineBasicBlock &MBB = *MI.getParent();
+-  MachineBasicBlock::iterator Sub = MI;
++  auto Previous = [&](MachineBasicBlock::iterator I) -> MachineInstr * {
++    while (I != MBB.begin())
++      if (!(--I)->isDebugInstr())
++        return &*I;
++    return nullptr;
++  };
++  // Leaving the loop with BCS is as good if BRA continues it.
++  MachineInstr *Branch = &MI;
++  if (MI.getOpcode() == M68k::BRA8 && MI.getOperand(0).isMBB()) {
++    Branch = Previous(MI);
++    if (!Branch || Branch->getOpcode() != M68k::Bcs8)
++      return false;
++  } else if (MI.getOpcode() != M68k::Bcc8) {
++    return false;
++  }
++  if (getCCRUse(*Branch).Any)
++    return false;
++  MachineInstr *Sub = Branch;
+   do {
+-    if (Sub == MBB.begin())
++    Sub = Previous(Sub);
++    if (!Sub)
+       return false;
+-    --Sub;
+-  } while (Sub->isDebugInstr() || !changesCCR(*Sub, TRI));
++  } while (!changesCCR(*Sub, TRI));
+   if ((Sub->getOpcode() != M68k::SUB16di &&
+        Sub->getOpcode() != M68k::SUBQ16di) ||
+       !Sub->getOperand(2).isImm() || Sub->getOperand(2).getImm() != 1)
+     return false;
+   Register Counter = Sub->getOperand(0).getReg();
+-  for (auto I = std::next(Sub); I != MI.getIterator(); ++I)
++  for (auto I = std::next(Sub->getIterator()); I != Branch->getIterator(); ++I)
+     if (!I->isDebugInstr() &&
+         (I->readsRegister(Counter, TRI) || I->modifiesRegister(Counter, TRI)))
+       return false;
+-  BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(M68k::DBRA), Counter)
++  BuildMI(MBB, Branch, Branch->getDebugLoc(), TII->get(M68k::DBRA), Counter)
+       .addReg(Counter)
+       .add(MI.getOperand(0));
+   Sub->eraseFromParent();
++  if (Branch != &MI) {
++    MachineBasicBlock *Exit = Branch->getOperand(0).getMBB();
++    Branch->eraseFromParent();
++    if (!MBB.isLayoutSuccessor(Exit)) {
++      MI.getOperand(0).setMBB(Exit);
++      return true;
++    }
++  }
+   MI.eraseFromParent();
+   return true;
+ }
+ 
++/// If \p MBB jumps back to a short block that counts and leaves the loop at the
++/// end, do that here, so that it becomes DBRA:
++///
++///   loop: subq.w #1,%d0 ; bcs exit ; ... ; bra loop
++///   loop: subq.w #1,%d0 ; bcs exit ; next: ... ; dbra %d0,next ; bra exit
++bool M68kPeephole::copyLoopTest(MachineBasicBlock &MBB) const {
++  auto Last = MBB.getLastNonDebugInstr();
++  if (Last == MBB.end() || Last->getOpcode() != M68k::BRA8 ||
++      !Last->getOperand(0).isMBB())
++    return false;
++  MachineBasicBlock *Test = Last->getOperand(0).getMBB();
++  MachineBasicBlock *Next = Test->getNextNode();
++  if (Test == &MBB || !Next || Test->isEHPad() || Test->hasAddressTaken() ||
++      Test->succ_size() != 2 || !Test->isSuccessor(Next))
++    return false;
++  // Only backwards
++  bool IsBefore = false;
++  for (MachineBasicBlock *I = MBB.getPrevNode(); I; I = I->getPrevNode())
++    if (I == Test) {
++      IsBefore = true;
++      break;
++    }
++  if (!IsBefore)
++    return false;
++
++  SmallVector<MachineInstr *, 8> Instrs;
++  for (MachineInstr &MI : *Test) {
++    if (MI.isDebugInstr())
++      continue;
++    if (MI.isCFIInstruction() || MI.isLabel() || MI.isInlineAsm() ||
++        MI.isNotDuplicable() || MI.isCall() || Instrs.size() == 5)
++      return false;
++    Instrs.push_back(&MI);
++  }
++  if (Instrs.size() < 2 || Instrs.back()->getOpcode() != M68k::Bcs8 ||
++      !Instrs.back()->getOperand(0).isMBB() || getCCRUse(*Instrs.back()).Any)
++    return false;
++  const MachineInstr &Sub = *Instrs[Instrs.size() - 2];
++  if (Sub.getOpcode() != M68k::SUB16di || !Sub.getOperand(2).isImm() ||
++      Sub.getOperand(2).getImm() != 1)
++    return false;
++  MachineBasicBlock *Exit = Instrs.back()->getOperand(0).getMBB();
++  if (Exit == Next)
++    return false;
++
++  bool HasTest = MBB.isSuccessor(Test);
++  assert(HasTest && "BRA to a block that is not a successor");
++  (void)HasTest;
++  MachineFunction &MF = *MBB.getParent();
++  for (MachineInstr *MI : Instrs)
++    MBB.insert(Last, MF.CloneMachineInstr(MI));
++  Last->getOperand(0).setMBB(Next);
++  // Another branch of this block can go to the test, too.
++  bool StillUsed = false;
++  for (const MachineInstr &MI : MBB.terminators())
++    for (const MachineOperand &MO : MI.operands())
++      StillUsed |= MO.isMBB() && MO.getMBB() == Test;
++  if (!StillUsed)
++    MBB.removeSuccessor(Test, /*NormalizeSuccProbs=*/true);
++  for (MachineBasicBlock *Succ : {Next, Exit})
++    if (!MBB.isSuccessor(Succ))
++      MBB.addSuccessorWithoutProb(Succ);
++  return true;
++}
++
+ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+   if (skipFunction(MF.getFunction()))
+     return false;
+@@ -1196,6 +1286,9 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+   bool Changed = false;
+   for (MachineBasicBlock &MBB : MF)
+     Changed |= changeSavedRegisters(MBB);
++  if (!MF.getFunction().hasOptSize())
++    for (MachineBasicBlock &MBB : MF)
++      Changed |= copyLoopTest(MBB);
+   if (MF.getInfo<M68kMachineFunctionInfo>()->getHasPushSequences())
+     for (MachineBasicBlock &MBB : MF)
+       for (auto I = MBB.begin(); I != MBB.end();) {
+diff --git a/llvm/test/CodeGen/M68k/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+index aff631830..fc2c47292 100644
+--- a/llvm/test/CodeGen/M68k/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/Atomics/rmw.ll
+@@ -41,10 +41,9 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB0_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -90,10 +89,9 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.w %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.w %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB1_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -137,10 +135,9 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.l %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.l %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB2_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -222,10 +219,9 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB4_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -277,10 +273,9 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.w %d2, %d1
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.w %d1, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB5_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -323,10 +318,9 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.l %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.l %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    bne .LBB6_4
+ ; ATOMIC-NEXT:  .LBB6_1: | %atomicrmw.start
+ ; ATOMIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -560,10 +554,9 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    bne .LBB8_4
+ ; ATOMIC-NEXT:  .LBB8_1: | %atomicrmw.start
+ ; ATOMIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -617,10 +610,9 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.w %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.w %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    bne .LBB9_4
+ ; ATOMIC-NEXT:  .LBB9_1: | %atomicrmw.start
+ ; ATOMIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -759,10 +751,9 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    cmp.b %d1, %d0
+ ; ATOMIC-NEXT:    seq %d1
+ ; ATOMIC-NEXT:    neg.b %d1
+-; ATOMIC-NEXT:    tst.b %d1
+-; ATOMIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-NEXT:    move.b %d0, %d1
+-; ATOMIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-NEXT:    tst.b %d2
+ ; ATOMIC-NEXT:    beq .LBB12_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -808,10 +799,9 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    cmp.w %d1, %d0
+ ; ATOMIC-NEXT:    seq %d1
+ ; ATOMIC-NEXT:    neg.b %d1
+-; ATOMIC-NEXT:    tst.b %d1
+-; ATOMIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-NEXT:    move.w %d0, %d1
+-; ATOMIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-NEXT:    tst.b %d2
+ ; ATOMIC-NEXT:    beq .LBB13_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -857,10 +847,9 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    cmp.l %d1, %d0
+ ; ATOMIC-NEXT:    seq %d1
+ ; ATOMIC-NEXT:    neg.b %d1
+-; ATOMIC-NEXT:    tst.b %d1
+-; ATOMIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-NEXT:    move.l %d0, %d1
+-; ATOMIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-NEXT:    tst.b %d2
+ ; ATOMIC-NEXT:    beq .LBB14_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+index 6aa09bad8..adc58dcf8 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/Atomics/rmw.ll
+@@ -88,10 +88,9 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB0_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -119,10 +118,9 @@ define i8 @atomicrmw_add_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    beq .LBB0_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+@@ -223,10 +221,9 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.w %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.w %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB1_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -254,10 +251,9 @@ define i16 @atomicrmw_sub_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.w %d2, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.w %d0, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    beq .LBB1_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+@@ -350,10 +346,9 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.l %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.l %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB2_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -381,10 +376,9 @@ define i32 @atomicrmw_and_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.l %d2, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.l %d0, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    beq .LBB2_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+@@ -599,10 +593,9 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB4_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -630,10 +623,9 @@ define i8 @atomicrmw_or_i8(i8 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    beq .LBB4_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+@@ -755,10 +747,9 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.w %d2, %d1
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.w %d1, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    beq .LBB5_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -787,10 +778,9 @@ define i16 @atmoicrmw_nand_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.w %d2, %d1
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.w %d1, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    beq .LBB5_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+@@ -886,10 +876,9 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.l %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.l %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    bne .LBB6_4
+ ; ATOMIC-NEXT:  .LBB6_1: | %atomicrmw.start
+ ; ATOMIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -925,10 +914,9 @@ define i32 @atomicrmw_min_i32(i32 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.l %d2, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.l %d0, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    bne .LBB6_4
+ ; ATOMIC-PIC-NEXT:  .LBB6_1: | %atomicrmw.start
+ ; ATOMIC-PIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -1440,10 +1428,9 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    bne .LBB8_4
+ ; ATOMIC-NEXT:  .LBB8_1: | %atomicrmw.start
+ ; ATOMIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -1479,10 +1466,9 @@ define i8 @atomicrmw_i8_umin(i8 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.b %d2, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.b %d0, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    bne .LBB8_4
+ ; ATOMIC-PIC-NEXT:  .LBB8_1: | %atomicrmw.start
+ ; ATOMIC-PIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -1591,10 +1577,9 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-NEXT:    cmp.w %d2, %d0
+ ; ATOMIC-NEXT:    seq %d2
+ ; ATOMIC-NEXT:    neg.b %d2
+-; ATOMIC-NEXT:    tst.b %d2
+-; ATOMIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-NEXT:    move.w %d0, %d2
+-; ATOMIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-NEXT:    tst.b %d3
+ ; ATOMIC-NEXT:    bne .LBB9_4
+ ; ATOMIC-NEXT:  .LBB9_1: | %atomicrmw.start
+ ; ATOMIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -1630,10 +1615,9 @@ define i16 @atomicrmw_umax_i16(i16 %val, ptr %ptr) {
+ ; ATOMIC-PIC-NEXT:    cmp.w %d2, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d2
+ ; ATOMIC-PIC-NEXT:    neg.b %d2
+-; ATOMIC-PIC-NEXT:    tst.b %d2
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d3
++; ATOMIC-PIC-NEXT:    move.b %d2, %d3
+ ; ATOMIC-PIC-NEXT:    move.w %d0, %d2
+-; ATOMIC-PIC-NEXT:    move.w %d3, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d3
+ ; ATOMIC-PIC-NEXT:    bne .LBB9_4
+ ; ATOMIC-PIC-NEXT:  .LBB9_1: | %atomicrmw.start
+ ; ATOMIC-PIC-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -1983,10 +1967,9 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    cmp.b %d1, %d0
+ ; ATOMIC-NEXT:    seq %d1
+ ; ATOMIC-NEXT:    neg.b %d1
+-; ATOMIC-NEXT:    tst.b %d1
+-; ATOMIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-NEXT:    move.b %d0, %d1
+-; ATOMIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-NEXT:    tst.b %d2
+ ; ATOMIC-NEXT:    beq .LBB12_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -2010,10 +1993,9 @@ define i8 @atomicrmw_sub_i8_arid(ptr align 2 %self) {
+ ; ATOMIC-PIC-NEXT:    cmp.b %d1, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d1
+ ; ATOMIC-PIC-NEXT:    neg.b %d1
+-; ATOMIC-PIC-NEXT:    tst.b %d1
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-PIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-PIC-NEXT:    move.b %d0, %d1
+-; ATOMIC-PIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d2
+ ; ATOMIC-PIC-NEXT:    beq .LBB12_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+@@ -2117,10 +2099,9 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    cmp.w %d1, %d0
+ ; ATOMIC-NEXT:    seq %d1
+ ; ATOMIC-NEXT:    neg.b %d1
+-; ATOMIC-NEXT:    tst.b %d1
+-; ATOMIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-NEXT:    move.w %d0, %d1
+-; ATOMIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-NEXT:    tst.b %d2
+ ; ATOMIC-NEXT:    beq .LBB13_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -2144,10 +2125,9 @@ define i16 @atomicrmw_sub_i16_arid(ptr align 2 %self) {
+ ; ATOMIC-PIC-NEXT:    cmp.w %d1, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d1
+ ; ATOMIC-PIC-NEXT:    neg.b %d1
+-; ATOMIC-PIC-NEXT:    tst.b %d1
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-PIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-PIC-NEXT:    move.w %d0, %d1
+-; ATOMIC-PIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d2
+ ; ATOMIC-PIC-NEXT:    beq .LBB13_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+@@ -2251,10 +2231,9 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-NEXT:    cmp.l %d1, %d0
+ ; ATOMIC-NEXT:    seq %d1
+ ; ATOMIC-NEXT:    neg.b %d1
+-; ATOMIC-NEXT:    tst.b %d1
+-; ATOMIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-NEXT:    move.l %d0, %d1
+-; ATOMIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-NEXT:    tst.b %d2
+ ; ATOMIC-NEXT:    beq .LBB14_1
+ ; ATOMIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-NEXT:    move.l (%sp)+, %d2
+@@ -2278,10 +2257,9 @@ define i32 @atomicrmw_sub_i32_arid(ptr align 2 %self) {
+ ; ATOMIC-PIC-NEXT:    cmp.l %d1, %d0
+ ; ATOMIC-PIC-NEXT:    seq %d1
+ ; ATOMIC-PIC-NEXT:    neg.b %d1
+-; ATOMIC-PIC-NEXT:    tst.b %d1
+-; ATOMIC-PIC-NEXT:    move.w %ccr, %d2
++; ATOMIC-PIC-NEXT:    move.b %d1, %d2
+ ; ATOMIC-PIC-NEXT:    move.l %d0, %d1
+-; ATOMIC-PIC-NEXT:    move.w %d2, %ccr
++; ATOMIC-PIC-NEXT:    tst.b %d2
+ ; ATOMIC-PIC-NEXT:    beq .LBB14_1
+ ; ATOMIC-PIC-NEXT:  | %bb.2: | %atomicrmw.end
+ ; ATOMIC-PIC-NEXT:    move.l (%sp)+, %d2
+diff --git a/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll b/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll
+index 24b6858df..cba407246 100644
+--- a/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll
++++ b/llvm/test/CodeGen/M68k/Control/non-cmov-switch.ll
+@@ -9,11 +9,10 @@ define internal void @select_i32(i32 %self, ptr nonnull %value) {
+ ; M68000-NEXT:    move.l %d2, -(%sp)
+ ; M68000-NEXT:    .cfi_def_cfa_offset 8
+ ; M68000-NEXT:    .cfi_offset %d2, -8
+-; M68000-NEXT:    tst.l (8,%sp)
+-; M68000-NEXT:    move.w %sr, %d2
++; M68000-NEXT:    move.l (8,%sp), %d2
+ ; M68000-NEXT:    sne %d1
+ ; M68000-NEXT:    move.l (12,%sp), %d0
+-; M68000-NEXT:    move.w %d2, %ccr
++; M68000-NEXT:    tst.l %d2
+ ; M68000-NEXT:    bne .LBB0_2
+ ; M68000-NEXT:  | %bb.1: | %start
+ ; M68000-NEXT:    moveq #1, %d2
+@@ -33,11 +32,10 @@ define internal void @select_i32(i32 %self, ptr nonnull %value) {
+ ; M68020-NEXT:    move.l %d2, -(%sp)
+ ; M68020-NEXT:    .cfi_def_cfa_offset 8
+ ; M68020-NEXT:    .cfi_offset %d2, -8
+-; M68020-NEXT:    tst.l (8,%sp)
+-; M68020-NEXT:    move.w %ccr, %d2
++; M68020-NEXT:    move.l (8,%sp), %d2
+ ; M68020-NEXT:    sne %d1
+ ; M68020-NEXT:    move.l (12,%sp), %d0
+-; M68020-NEXT:    move.w %d2, %ccr
++; M68020-NEXT:    tst.l %d2
+ ; M68020-NEXT:    bne .LBB0_2
+ ; M68020-NEXT:  | %bb.1: | %start
+ ; M68020-NEXT:    moveq #1, %d2
+@@ -77,11 +75,10 @@ define internal void @select_i16(i16 %self, ptr nonnull %value) {
+ ; M68000-NEXT:    move.l %d2, -(%sp)
+ ; M68000-NEXT:    .cfi_def_cfa_offset 8
+ ; M68000-NEXT:    .cfi_offset %d2, -8
+-; M68000-NEXT:    tst.w (10,%sp)
+-; M68000-NEXT:    move.w %sr, %d2
++; M68000-NEXT:    move.w (10,%sp), %d2
+ ; M68000-NEXT:    sne %d1
+ ; M68000-NEXT:    move.l (12,%sp), %d0
+-; M68000-NEXT:    move.w %d2, %ccr
++; M68000-NEXT:    tst.w %d2
+ ; M68000-NEXT:    bne .LBB1_2
+ ; M68000-NEXT:  | %bb.1: | %start
+ ; M68000-NEXT:    and.w #1, %d1
+@@ -100,11 +97,10 @@ define internal void @select_i16(i16 %self, ptr nonnull %value) {
+ ; M68020-NEXT:    move.l %d2, -(%sp)
+ ; M68020-NEXT:    .cfi_def_cfa_offset 8
+ ; M68020-NEXT:    .cfi_offset %d2, -8
+-; M68020-NEXT:    tst.w (10,%sp)
+-; M68020-NEXT:    move.w %ccr, %d2
++; M68020-NEXT:    move.w (10,%sp), %d2
+ ; M68020-NEXT:    sne %d1
+ ; M68020-NEXT:    move.l (12,%sp), %d0
+-; M68020-NEXT:    move.w %d2, %ccr
++; M68020-NEXT:    tst.w %d2
+ ; M68020-NEXT:    bne .LBB1_2
+ ; M68020-NEXT:  | %bb.1: | %start
+ ; M68020-NEXT:    and.w #1, %d1
+@@ -143,11 +139,10 @@ define internal void @select_i8(i8 %self, ptr nonnull %value) {
+ ; M68000-NEXT:    move.l %d2, -(%sp)
+ ; M68000-NEXT:    .cfi_def_cfa_offset 8
+ ; M68000-NEXT:    .cfi_offset %d2, -8
+-; M68000-NEXT:    tst.b (11,%sp)
+-; M68000-NEXT:    move.w %sr, %d2
++; M68000-NEXT:    move.b (11,%sp), %d2
+ ; M68000-NEXT:    sne %d1
+ ; M68000-NEXT:    move.l (12,%sp), %d0
+-; M68000-NEXT:    move.w %d2, %ccr
++; M68000-NEXT:    tst.b %d2
+ ; M68000-NEXT:    bne .LBB2_2
+ ; M68000-NEXT:  | %bb.1: | %start
+ ; M68000-NEXT:    and.b #1, %d1
+@@ -165,11 +160,10 @@ define internal void @select_i8(i8 %self, ptr nonnull %value) {
+ ; M68020-NEXT:    move.l %d2, -(%sp)
+ ; M68020-NEXT:    .cfi_def_cfa_offset 8
+ ; M68020-NEXT:    .cfi_offset %d2, -8
+-; M68020-NEXT:    tst.b (11,%sp)
+-; M68020-NEXT:    move.w %ccr, %d2
++; M68020-NEXT:    move.b (11,%sp), %d2
+ ; M68020-NEXT:    sne %d1
+ ; M68020-NEXT:    move.l (12,%sp), %d0
+-; M68020-NEXT:    move.w %d2, %ccr
++; M68020-NEXT:    tst.b %d2
+ ; M68020-NEXT:    bne .LBB2_2
+ ; M68020-NEXT:  | %bb.1: | %start
+ ; M68020-NEXT:    and.b #1, %d1
+diff --git a/llvm/test/CodeGen/M68k/ccr-copies.mir b/llvm/test/CodeGen/M68k/ccr-copies.mir
+new file mode 100644
+index 000000000..0705e73a1
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/ccr-copies.mir
+@@ -0,0 +1,50 @@
++# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=m68k-ccr-copies -verify-machineinstrs %s -o - | FileCheck %s
++
++# A comparison is repeated where its result is needed, instead of saving CCR.
++---
++name:            memory_register
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: memory_register
++  ; CHECK:         [[VALUE:%[0-9]+]]:dr32 = MOV32dj
++  ; CHECK-NOT:     COPY $ccr
++  ; CHECK:         MOV32ji %0, 0
++  ; CHECK-NEXT:    CMP32dr [[VALUE]], %1, implicit-def $ccr
++  ; CHECK-NEXT:    Blt8
++  bb.0:
++    liveins: $a0, $d0
++    %0:ar32 = COPY $a0
++    %1:dr32 = COPY $d0
++    CMP32dj %1, %0, implicit-def $ccr :: (volatile load (s32), align 2)
++    %2:dr16 = COPY $ccr
++    MOV32ji %0, 0, implicit-def dead $ccr :: (volatile store (s32), align 2)
++    $ccr = COPY %2
++    Blt8 %bb.1, implicit $ccr
++  bb.2:
++    RET 0
++  bb.1:
++    RET 0
++...
++---
++name:            memory_immediate
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: memory_immediate
++  ; CHECK:         [[VALUE:%[0-9]+]]:dr8 = MOV8dj
++  ; CHECK-NOT:     COPY $ccr
++  ; CHECK:         MOV8ji %0, 0
++  ; CHECK-NEXT:    CMP8di 5, [[VALUE]], implicit-def $ccr
++  ; CHECK-NEXT:    Bcs8
++  bb.0:
++    liveins: $a0
++    %0:ar32 = COPY $a0
++    CMP8ji 5, %0, implicit-def $ccr :: (volatile load (s8))
++    %2:dr16 = COPY $ccr
++    MOV8ji %0, 0, implicit-def dead $ccr :: (volatile store (s8))
++    $ccr = COPY %2
++    Bcs8 %bb.1, implicit $ccr
++  bb.2:
++    RET 0
++  bb.1:
++    RET 0
++...
+diff --git a/llvm/test/CodeGen/M68k/loop-exits.ll b/llvm/test/CodeGen/M68k/loop-exits.ll
+new file mode 100644
+index 000000000..135a23636
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/loop-exits.ll
+@@ -0,0 +1,154 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc -mtriple=m68k -mcpu=M68000 -verify-machineinstrs %s -o - | FileCheck %s
++
++; The loop continues at several places. The one that jumps back to the test of the
++; counter gets its own DBRA, unless the size is more important.
++
++define i32 @skip(ptr nofree noundef readonly %p, i16 noundef zeroext %n) nounwind {
++; CHECK-LABEL: skip:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.w (14,%sp), %d1
++; CHECK-NEXT:    beq .LBB0_1
++; CHECK-NEXT:  | %bb.2: | %while.body.preheader
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    subq.w #1, %d1
++; CHECK-NEXT:    bra .LBB0_3
++; CHECK-NEXT:  .LBB0_5: | %if.then4
++; CHECK-NEXT:    | in Loop: Header=BB0_3 Depth=1
++; CHECK-NEXT:    moveq #100, %d2
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:  .LBB0_7: | %cleanup
++; CHECK-NEXT:    | in Loop: Header=BB0_3 Depth=1
++; CHECK-NEXT:    addq.l #1, %a0
++; CHECK-NEXT:    subq.w #1, %d1
++; CHECK-NEXT:    bcs .LBB0_8
++; CHECK-NEXT:  .LBB0_3: | %while.body
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    moveq #0, %d2
++; CHECK-NEXT:    move.b (%a0), %d2
++; CHECK-NEXT:    cmpi.b #3, %d2
++; CHECK-NEXT:    beq .LBB0_7
++; CHECK-NEXT:  | %bb.4: | %while.body
++; CHECK-NEXT:    | in Loop: Header=BB0_3 Depth=1
++; CHECK-NEXT:    cmpi.b #5, %d2
++; CHECK-NEXT:    beq .LBB0_5
++; CHECK-NEXT:  | %bb.6: | %if.end5
++; CHECK-NEXT:    | in Loop: Header=BB0_3 Depth=1
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    addq.l #1, %a0
++; CHECK-NEXT:    dbra %d1, .LBB0_3
++; CHECK-NEXT:    bra .LBB0_8
++; CHECK-NEXT:  .LBB0_1:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:  .LBB0_8: | %while.end
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++entry:
++  %tobool.not13 = icmp eq i16 %n, 0
++  br i1 %tobool.not13, label %while.end, label %while.body
++
++while.body:                                       ; preds = %entry, %cleanup
++  %dec16.in = phi i16 [ %dec16, %cleanup ], [ %n, %entry ]
++  %p.addr.015 = phi ptr [ %incdec.ptr, %cleanup ], [ %p, %entry ]
++  %sum.014 = phi i32 [ %sum.1, %cleanup ], [ 0, %entry ]
++  %dec16 = add i16 %dec16.in, -1
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.015, i32 1
++  %0 = load i8, ptr %p.addr.015, align 1
++  switch i8 %0, label %if.end5 [
++    i8 3, label %cleanup
++    i8 5, label %if.then4
++  ]
++
++if.then4:                                         ; preds = %while.body
++  %add = add nsw i32 %sum.014, 100
++  br label %cleanup
++
++if.end5:                                          ; preds = %while.body
++  %conv = zext i8 %0 to i32
++  %add6 = add nsw i32 %sum.014, %conv
++  br label %cleanup
++
++cleanup:                                          ; preds = %while.body, %if.end5, %if.then4
++  %sum.1 = phi i32 [ %add6, %if.end5 ], [ %add, %if.then4 ], [ %sum.014, %while.body ]
++  %tobool.not = icmp eq i16 %dec16, 0
++  br i1 %tobool.not, label %while.end, label %while.body
++
++while.end:                                        ; preds = %cleanup, %entry
++  %sum.0.lcssa = phi i32 [ 0, %entry ], [ %sum.1, %cleanup ]
++  ret i32 %sum.0.lcssa
++}
++
++define i32 @skip_size(ptr nofree noundef readonly %p, i16 noundef zeroext %n) nounwind optsize {
++; CHECK-LABEL: skip_size:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.w (14,%sp), %d1
++; CHECK-NEXT:    beq .LBB1_1
++; CHECK-NEXT:  | %bb.2: | %while.body.preheader
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    subq.w #1, %d1
++; CHECK-NEXT:  .LBB1_3: | %while.body
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    moveq #0, %d2
++; CHECK-NEXT:    move.b (%a0), %d2
++; CHECK-NEXT:    cmpi.b #3, %d2
++; CHECK-NEXT:    beq .LBB1_7
++; CHECK-NEXT:  | %bb.4: | %while.body
++; CHECK-NEXT:    | in Loop: Header=BB1_3 Depth=1
++; CHECK-NEXT:    cmpi.b #5, %d2
++; CHECK-NEXT:    bne .LBB1_6
++; CHECK-NEXT:  | %bb.5: | %if.then4
++; CHECK-NEXT:    | in Loop: Header=BB1_3 Depth=1
++; CHECK-NEXT:    moveq #100, %d2
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    bra .LBB1_7
++; CHECK-NEXT:  .LBB1_6: | %if.end5
++; CHECK-NEXT:    | in Loop: Header=BB1_3 Depth=1
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:  .LBB1_7: | %cleanup
++; CHECK-NEXT:    | in Loop: Header=BB1_3 Depth=1
++; CHECK-NEXT:    addq.l #1, %a0
++; CHECK-NEXT:    dbra %d1, .LBB1_3
++; CHECK-NEXT:    bra .LBB1_8
++; CHECK-NEXT:  .LBB1_1:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:  .LBB1_8: | %while.end
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++entry:
++  %tobool.not13 = icmp eq i16 %n, 0
++  br i1 %tobool.not13, label %while.end, label %while.body
++
++while.body:                                       ; preds = %entry, %cleanup
++  %dec16.in = phi i16 [ %dec16, %cleanup ], [ %n, %entry ]
++  %p.addr.015 = phi ptr [ %incdec.ptr, %cleanup ], [ %p, %entry ]
++  %sum.014 = phi i32 [ %sum.1, %cleanup ], [ 0, %entry ]
++  %dec16 = add i16 %dec16.in, -1
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.015, i32 1
++  %0 = load i8, ptr %p.addr.015, align 1
++  switch i8 %0, label %if.end5 [
++    i8 3, label %cleanup
++    i8 5, label %if.then4
++  ]
++
++if.then4:                                         ; preds = %while.body
++  %add = add nsw i32 %sum.014, 100
++  br label %cleanup
++
++if.end5:                                          ; preds = %while.body
++  %conv = zext i8 %0 to i32
++  %add6 = add nsw i32 %sum.014, %conv
++  br label %cleanup
++
++cleanup:                                          ; preds = %while.body, %if.end5, %if.then4
++  %sum.1 = phi i32 [ %add6, %if.end5 ], [ %add, %if.then4 ], [ %sum.014, %while.body ]
++  %tobool.not = icmp eq i16 %dec16, 0
++  br i1 %tobool.not, label %while.end, label %while.body
++
++while.end:                                        ; preds = %cleanup, %entry
++  %sum.0.lcssa = phi i32 [ 0, %entry ], [ %sum.1, %cleanup ]
++  ret i32 %sum.0.lcssa
++}
+-- 
+2.53.0
+
