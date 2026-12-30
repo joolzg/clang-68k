@@ -1,0 +1,282 @@
+From 85d079000910bf9a5cd83b4706c6e0826b783bba Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:41:02 +0100
+Subject: [PATCH] [M68k] Support branches over more than 32 KB on the 68000
+
+The 68000 has no long branches, and the assembler stopped with "branch target
+out of range". It uses JMP now: BRA becomes a JMP, the other branches get the
+opposite condition around one. DBRA, which has only a 16-bit displacement on
+every CPU, branches to a JMP or BRA.L.
+
+JMP needs an absolute address, so position-independent code still gives the
+error. So do branches with an explicit size in assembly files.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/M68k/M68kInstrControl.td      | 48 ++++++++++++++
+ .../M68k/MCTargetDesc/M68kAsmBackend.cpp      | 62 ++++++++++++++-----
+ .../M68k/MCTargetDesc/M68kMCCodeEmitter.cpp   |  4 +-
+ llvm/test/CodeGen/M68k/far-branch.ll          | 27 ++++++++
+ llvm/test/MC/M68k/Relaxations/branch-far.s    | 32 ++++++++++
+ 5 files changed, 155 insertions(+), 18 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/far-branch.ll
+ create mode 100644 llvm/test/MC/M68k/Relaxations/branch-far.s
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index 92b609019..3e5918d2c 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -263,6 +263,54 @@ def DBRA : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxBrTarget16:$target),
+   );
+ }
+ 
++// The assembler backend replaces branches that are out of range by these. The
++// 68000 has no long branches: the opposite condition branches over a JMP.
++let isBranch = 1, isTerminator = 1, isCodeGenOnly = 1 in {
++let Uses = [CCR] in
++class MxBccFar<string cc, string opposite>
++    : MxInst<(outs), (ins MxAL32:$dst), "b"#cc#"\t$dst", []> {
++  let Inst = (ascend
++    (descend 0b0110, !cast<MxEncCondOp>("MxCC"#opposite).Value, 0b00000110),
++    (descend 0b0100111011, MxEncAddrMode_abs<"dst", true>.EA),
++    MxEncAddrMode_abs<"dst", true>.Supplement
++  );
++}
++
++foreach CC = [["cc", "cs"], ["ls", "hi"], ["lt", "ge"], ["eq", "ne"],
++              ["mi", "pl"], ["vc", "vs"], ["gt", "le"]] in {
++  def B#!head(CC)#"Far"
++    : MxBccFar<!head(CC), !head(!tail(CC))>;
++  def B#!head(!tail(CC))#"Far"
++    : MxBccFar<!head(!tail(CC)), !head(CC)>;
++}
++
++// dbra Dn, 1f ; bra.s 2f ; 1: jmp target ; 2:
++let Constraints = "$src = $dst" in {
++def DBRAFar : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxAL32:$target),
++                     "dbra\t$dst, $target", []> {
++  let Inst = (ascend
++    (descend 0b0101, MxCCf.Value, 0b11001, (operand "$dst", 3)),
++    0b0000000000000100, 0b0110000000000110,
++    (descend 0b0100111011, MxEncAddrMode_abs<"target", true>.EA),
++    MxEncAddrMode_abs<"target", true>.Supplement
++  );
++}
++
++// The same with BRA.L
++def DBRA32 : MxInst<(outs MxDRD16:$dst),
++                    (ins MxDRD16:$src, MxBrTarget32:$target),
++                    "dbra\t$dst, $target", []> {
++  let Inst = (ascend
++    (descend 0b0101, MxCCf.Value, 0b11001, (operand "$dst", 3)),
++    0b0000000000000100, 0b0110000000000110, 0b0110000011111111,
++    (operand "$target", 32, (encoder "encodePCRelImm<32>"),
++                            (decoder "DecodeImm32"))
++  );
++  let Predicates = [AtLeastM68020];
++}
++}
++}
++
+ /// -------------------------------------------------
+ ///  F  E  D  C  B  A  9  8 | 7  6  5  4  3  2  1  0
+ /// -------------------------------------------------
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+index feb0d595a..41b1614c2 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -24,6 +24,7 @@
+ #include "llvm/MC/MCExpr.h"
+ #include "llvm/MC/MCInst.h"
+ #include "llvm/MC/MCMachObjectWriter.h"
++#include "llvm/MC/MCObjectFileInfo.h"
+ #include "llvm/MC/MCObjectWriter.h"
+ #include "llvm/MC/MCRegisterInfo.h"
+ #include "llvm/MC/MCSectionCOFF.h"
+@@ -46,6 +47,8 @@ namespace {
+ class M68kAsmBackend : public MCAsmBackend {
+   bool Allows32BitBranch;
+ 
++  unsigned getRelaxedOpcode(unsigned Opcode) const;
++
+ public:
+   M68kAsmBackend(const Target &T, const MCSubtargetInfo &STI)
+       : MCAsmBackend(llvm::endianness::big),
+@@ -160,6 +163,8 @@ static unsigned getRelaxedOpcodeBranch(unsigned Op) {
+     return M68k::Bvs16;
+ 
+   // 16 -> 32
++  case M68k::DBRA:
++    return M68k::DBRA32;
+   case M68k::BRA16:
+     return M68k::BRA32;
+   case M68k::Bcc16:
+@@ -193,37 +198,62 @@ static unsigned getRelaxedOpcodeBranch(unsigned Op) {
+   }
+ }
+ 
+-static unsigned getRelaxedOpcode(unsigned Opcode) {
++/// A word branch becomes a JMP on CPUs without long branches.
++static unsigned getFarOpcode(unsigned Op) {
++  switch (Op) {
++  default:
++    return Op;
++  case M68k::BRA16:
++    return M68k::JMP32b;
++  case M68k::DBRA:
++    return M68k::DBRAFar;
++#define FAR(CC)                                                                \
++  case M68k::B##CC##16:                                                        \
++    return M68k::B##CC##Far;
++    FAR(cc)
++    FAR(ls)
++    FAR(lt)
++    FAR(eq)
++    FAR(mi)
++    FAR(ne)
++    FAR(ge)
++    FAR(cs)
++    FAR(pl)
++    FAR(gt)
++    FAR(hi)
++    FAR(vc)
++    FAR(le)
++    FAR(vs)
++#undef FAR
++  }
++}
++
++unsigned M68kAsmBackend::getRelaxedOpcode(unsigned Opcode) const {
+   // NOTE there will be some relaxations for PCD and ARD mem for x20
+-  return getRelaxedOpcodeBranch(Opcode);
++  if (Allows32BitBranch || getFarOpcode(Opcode) == Opcode)
++    return getRelaxedOpcodeBranch(Opcode);
++  // JMP needs an absolute address.
++  const MCObjectFileInfo *MOFI = getContext().getObjectFileInfo();
++  return MOFI && MOFI->isPositionIndependent() ? Opcode : getFarOpcode(Opcode);
+ }
+ 
+ bool M68kAsmBackend::mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand>,
+                                        const MCSubtargetInfo &STI) const {
+-  unsigned Relaxed = getRelaxedOpcode(Opcode);
+-  if (Relaxed == Opcode)
+-    return false;
+-  if (Opcode == M68k::CALLr || Opcode == M68k::JMP32r)
+-    return true;
+-
+-  // A word branch can only become a long one if the CPU has long branches.
+-  return Allows32BitBranch || getRelaxedOpcode(Relaxed) != Relaxed;
+-
+   // NOTE will change for x20 mem
++  return getRelaxedOpcode(Opcode) != Opcode;
+ }
+ 
+-bool M68kAsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &,
++bool M68kAsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &F,
+                                                   const MCFixup &Fixup,
+                                                   const MCValue &,
+                                                   uint64_t UnsignedValue,
+                                                   bool Resolved) const {
+   if (!Resolved)
+-    return true;
++    // A word branch to another section or file stays one, the linker checks it.
++    return Allows32BitBranch || getFarOpcode(F.getOpcode()) == F.getOpcode();
+   int64_t Value = static_cast<int64_t>(UnsignedValue);
+ 
+-  // Relax if the value is too big for a (signed) i8
+-  // (or signed i16 if 32 bit branches can be used). This means
+-  // that byte-wide instructions have to matched by default
++  // Relax if the value is too big for a (signed) i8 or i16. This means that byte-wide instructions have to matched by default
+   unsigned KindLog2Size = getFixupKindLog2Size(Fixup.getKind());
+   bool FixupFieldTooSmall = false;
+   if (!isInt<8>(Value) && KindLog2Size == 0)
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+index 01fe90a5f..ec37ba099 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+@@ -184,9 +184,9 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
+       if (LabelOffset)
+         Expr = MCBinaryExpr::createAdd(
+             Expr, MCConstantExpr::create(LabelOffset, Ctx), Ctx);
+-    } else if (Size == 32 && InsertByte > 2) {
++    } else if (Size == 32 && InsertByte > 2 && MI.getOpcode() != M68k::DBRA32) {
+       // A base displacement: PC is pointing at the extension word before it. A
+-      // branch has its displacement right behind the first word instead.
++      // branch has its displacement right behind the opcode word instead.
+       Expr = MCBinaryExpr::createAdd(Expr, MCConstantExpr::create(2, Ctx), Ctx);
+     }
+ 
+diff --git a/llvm/test/CodeGen/M68k/far-branch.ll b/llvm/test/CodeGen/M68k/far-branch.ll
+new file mode 100644
+index 000000000..87c1e0342
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/far-branch.ll
+@@ -0,0 +1,27 @@
++; RUN: llc -mtriple=m68k -mcpu=M68000 -O2 -filetype=obj %s -o - \
++; RUN:   | llvm-objdump -s -j .text - | FileCheck --check-prefix=M68000 %s
++; RUN: llc -mtriple=m68k -mcpu=M68020 -O2 -filetype=obj %s -o - \
++; RUN:   | llvm-objdump -s -j .text - | FileCheck --check-prefix=M68020 %s
++
++; DBRA has only a 16-bit displacement. It branches to a longer branch if the start
++; of the loop is out of range, and otherwise continues behind that:
++;   dbra %d0, 1f ; bra.s 2f ; 1: jmp loop (or bra.l loop) ; 2: rts
++
++; M68000:      51c80004 60064ef9 00000000
++; M68000-NEXT: 8010 4e75
++; M68020:      51c80004 600660ff ffff7ff8
++; M68020-NEXT: 8010 4e75
++define void @loop(i16 zeroext %n) nounwind {
++entry:
++  br label %body
++
++body:
++  %i = phi i16 [ %n, %entry ], [ %dec, %body ]
++  tail call void asm sideeffect ".space 32768", ""()
++  %dec = add i16 %i, -1
++  %done = icmp eq i16 %i, 0
++  br i1 %done, label %end, label %body
++
++end:
++  ret void
++}
+diff --git a/llvm/test/MC/M68k/Relaxations/branch-far.s b/llvm/test/MC/M68k/Relaxations/branch-far.s
+new file mode 100644
+index 000000000..20abb94cc
+--- /dev/null
++++ b/llvm/test/MC/M68k/Relaxations/branch-far.s
+@@ -0,0 +1,32 @@
++| RUN: llvm-mc -triple=m68k --mcpu=M68000 -filetype=obj %s -o %t.o
++| RUN: llvm-objdump -s -j .text %t.o | FileCheck %s
++| RUN: llvm-readobj -r %t.o | FileCheck -check-prefix=RELOC %s
++| RUN: not llvm-mc -triple=m68k --mcpu=M68000 -filetype=obj \
++| RUN:     --position-independent %s -o /dev/null 2>&1 | FileCheck -check-prefix=PIC %s
++| RUN: not llvm-mc -triple=m68k --mcpu=M68000 -filetype=obj --defsym WORD=1 \
++| RUN:     %s -o /dev/null 2>&1 | FileCheck -check-prefix=WORD %s
++
++| The 68000 has no long branches. They become jumps, with the opposite condition
++| around them. This needs an absolute address.
++
++| CHECK:      0000 4ef90000 00006706 4ef90000 00006606
++| CHECK-NEXT: 0010 4ef90000 0000
++
++| RELOC:      0x2 R_68K_32
++| RELOC-NEXT: 0xA R_68K_32
++| RELOC-NEXT: 0x12 R_68K_32
++| RELOC-NOT:  R_68K
++
++| PIC: error: branch target out of range
++
++| An explicit size stays.
++| WORD: error: branch target out of range
++	bra	far
++	bne	far
++	beq	far
++.ifdef WORD
++	bra.w	far
++.endif
++	.space	0x8000
++far:
++	rts
+-- 
+2.53.0
+

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Link abi.c from every combination of clang and gcc and run it on the 68000 emulator.
+# Then run ../far.c, which needs branches over more than 32 KB.
 # RUN68000, REFGCC, RT68000, BIN: see torture.sh
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; bin="${BIN:-$here/../../install/bin}"; ref="${REFGCC:-m68k-linux-gnu-gcc}"
@@ -17,4 +18,12 @@ for a in clang gcc; do for b in clang gcc; do for o in -O0 -O2; do
   [[ $rc == 0 ]] && r=ok || { r="FAILED (check $rc)"; bad=1; }
   echo "callee $a, caller $b, $o: $r"
 done; done; done
+for o in -O0 -O1 -O2 -Os; do
+  cc clang $o -c "$here/../far.c" -o "$t/far.o" &&
+  m68k-linux-gnu-ld -T "$here/link.ld" --no-warn-rwx-segments --gc-sections "$t/start.o" "$t/far.o" "$t/lib.o" "$rt" \
+    "$(cc gcc -print-libgcc-file-name)" -o "$t/x" && m68k-linux-gnu-objcopy -O binary "$t/x" "$t/bin" &&
+  "${RUN68000:?}" "$t/bin" 20000000; rc=$?
+  [[ $rc == 0 ]] && r=ok || { r="FAILED (check $rc)"; bad=1; }
+  echo "long branches, $o: $r"
+done
 exit $bad

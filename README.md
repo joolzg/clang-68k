@@ -121,17 +121,18 @@ for calls in loops.
 | 0016 | `-g` with optimization stopped the compiler; debug and unwind information changed the code; C++ exceptions crashed the program and debuggers saw wrong call stacks, because the unwind information had negative offsets, no saved registers and the wrong return address |
 | 0017 | Arguments were never pushed, so small functions were larger than with gcc, and stack space was reserved even on a path without a call; the stack was assumed to be aligned to 8 bytes, which gcc does not guarantee |
 | 0018 | From LLVM's list of issues: wrong bytes in some vector comparisons ([#244587](https://github.com/llvm/llvm-project/issues/244587)); the assembler did not stop at `.p2align` after data with an odd size ([#205842](https://github.com/llvm/llvm-project/issues/205842)); `llvm-dwarfdump` did not know the M68k relocations |
+| 0019 | "branch target out of range" in functions over 32 KB on the 68000, which has no long branches; they use `jmp` now. The same for `dbra` on all CPUs |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0018 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0019 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 203 of 203 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 205 of 205 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040: 130 of 130 pass. One of them tests C++ exceptions.
+  68020 and 68040: 140 of 140 pass. One of them tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
@@ -139,7 +140,8 @@ been submitted upstream.
   register, which do not exist. The bytes are the same, or a longer form of the same
   instruction. GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
-- `tests/m68000/abi.sh`, calls between files from gcc and clang: 8 of 8 pass.
+- `tests/m68000/abi.sh`, calls between files from gcc and clang, and branches over
+  more than 32 KB on the 68000: 12 of 12 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 
@@ -179,8 +181,9 @@ what is planned.
 - The assembler covers the 68000. Of the additions in later CPUs and the FPU it
   only knows what the compiler uses. For other instructions use a separate file for
   GNU as, or `-fno-integrated-as`.
-- On the 68000 a branch cannot reach more than 32 KB. A function that needs that is
-  rejected with "branch target out of range".
+- With `-fPIC` or `-fPIE` on the 68000, a branch over more than 32 KB is rejected with
+  "branch target out of range", because `jmp` needs a fixed address. `bra.w` and other
+  branches with an explicit size in assembly are never made longer.
 - Nothing was run on real hardware.
 
 ## Licence
