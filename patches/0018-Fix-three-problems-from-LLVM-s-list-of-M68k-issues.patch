@@ -1,0 +1,264 @@
+From 64fe836a5514d765ced4eece7a2de4d3eeaa3840 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:13:54 +0100
+Subject: [PATCH] Fix three problems from LLVM's list of M68k issues
+
+- [DAGCombiner] The any-extension of a comparison could become 1 where the
+  target uses -1 for true. Some bytes of vector comparisons were wrong (#244587).
+- [MC][M68k] The assembler did not stop at an alignment in a code section after
+  data with an odd size (#205842).
+- [Object][M68k] llvm-dwarfdump and other tools did not know the relocations.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp |   6 +-
+ llvm/lib/Object/RelocationResolver.cpp        |  33 ++++++
+ .../M68k/MCTargetDesc/M68kAsmBackend.cpp      |  12 +--
+ llvm/test/CodeGen/M68k/Control/long-setcc.ll  |   2 +-
+ llvm/test/CodeGen/M68k/Regression/244587.ll   | 102 ++++++++++++++++++
+ llvm/test/MC/M68k/align-odd.s                 |  11 ++
+ 6 files changed, 157 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Regression/244587.ll
+ create mode 100644 llvm/test/MC/M68k/align-odd.s
+
+diff --git a/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp b/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
+index 6cb73f3d1..e126b6c75 100644
+--- a/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
++++ b/llvm/lib/CodeGen/SelectionDAG/DAGCombiner.cpp
+@@ -16572,9 +16572,11 @@ SDValue DAGCombiner::visitANY_EXTEND(SDNode *N) {
+       return DAG.getAnyExtOrTrunc(VsetCC, DL, VT);
+     }
+ 
+-    // aext(setcc x,y,cc) -> select_cc x, y, 1, 0, cc
++    // aext(setcc x,y,cc) -> select_cc x, y, true, 0, cc
++    // The low bits must be those of the setcc, which are not always 1 for true.
+     if (SDValue SCC = SimplifySelectCC(
+-            DL, N0.getOperand(0), N0.getOperand(1), DAG.getConstant(1, DL, VT),
++            DL, N0.getOperand(0), N0.getOperand(1),
++            DAG.getBoolConstant(true, DL, VT, N0.getOperand(0).getValueType()),
+             DAG.getConstant(0, DL, VT),
+             cast<CondCodeSDNode>(N0.getOperand(2))->get(), true))
+       return SCC;
+diff --git a/llvm/lib/Object/RelocationResolver.cpp b/llvm/lib/Object/RelocationResolver.cpp
+index f88bb1710..3e6e864a1 100644
+--- a/llvm/lib/Object/RelocationResolver.cpp
++++ b/llvm/lib/Object/RelocationResolver.cpp
+@@ -155,6 +155,37 @@ static uint64_t resolveMips64(uint64_t Type, uint64_t Offset, uint64_t S,
+   }
+ }
+ 
++static bool supportsM68k(uint64_t Type) {
++  switch (Type) {
++  case ELF::R_68K_NONE:
++  case ELF::R_68K_32:
++  case ELF::R_68K_16:
++  case ELF::R_68K_8:
++  case ELF::R_68K_PC32:
++    return true;
++  default:
++    return false;
++  }
++}
++
++static uint64_t resolveM68k(uint64_t Type, uint64_t Offset, uint64_t S,
++                            uint64_t LocData, int64_t Addend) {
++  switch (Type) {
++  case ELF::R_68K_NONE:
++    return LocData;
++  case ELF::R_68K_32:
++    return (S + Addend) & 0xFFFFFFFF;
++  case ELF::R_68K_16:
++    return (S + Addend) & 0xFFFF;
++  case ELF::R_68K_8:
++    return (S + Addend) & 0xFF;
++  case ELF::R_68K_PC32:
++    return (S + Addend - Offset) & 0xFFFFFFFF;
++  default:
++    llvm_unreachable("Invalid relocation type");
++  }
++}
++
+ static bool supportsMSP430(uint64_t Type) {
+   switch (Type) {
+   case ELF::R_MSP430_32:
+@@ -870,6 +901,8 @@ getRelocationResolver(const ObjectFile &Obj) {
+     case Triple::mipsel:
+     case Triple::mips:
+       return {supportsMips32, resolveMips32};
++    case Triple::m68k:
++      return {supportsM68k, resolveM68k};
+     case Triple::msp430:
+       return {supportsMSP430, resolveMSP430};
+     case Triple::sparc:
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+index 3c602608d..feb0d595a 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -66,10 +66,10 @@ public:
+   void relaxInstruction(MCInst &Inst,
+                         const MCSubtargetInfo &STI) const override;
+ 
+-  /// Returns the minimum size of a nop in bytes on this target. The assembler
+-  /// will use this to emit excess padding in situations where the padding
+-  /// required for simple alignment would be less than the minimum nop size.
+-  unsigned getMinimumNopSize() const override { return 2; }
++  /// NOP has 2 bytes, but code can only be at an odd address after data.
++  /// writeNopData fills one byte there. With 2 the assembler would look for a
++  /// larger padding that is even, which does not exist.
++  unsigned getMinimumNopSize() const override { return 1; }
+ 
+   /// Write a sequence of optimal nops to the output, covering \p Count bytes.
+   /// \return - true on success, false on failure
+@@ -251,9 +251,9 @@ void M68kAsmBackend::relaxInstruction(MCInst &Inst,
+ 
+ bool M68kAsmBackend::writeNopData(raw_ostream &OS, uint64_t Count,
+                                   const MCSubtargetInfo *STI) const {
+-  // Cannot emit NOP with size being not multiple of 16 bits.
++  // Fill the byte after data with an odd size, like GNU as.
+   if (Count % 2 != 0)
+-    return false;
++    OS << '\0';
+ 
+   uint64_t NumNops = Count / 2;
+   for (uint64_t i = 0; i != NumNops; ++i) {
+diff --git a/llvm/test/CodeGen/M68k/Control/long-setcc.ll b/llvm/test/CodeGen/M68k/Control/long-setcc.ll
+index 5ef815415..b0ae2b6f3 100644
+--- a/llvm/test/CodeGen/M68k/Control/long-setcc.ll
++++ b/llvm/test/CodeGen/M68k/Control/long-setcc.ll
+@@ -6,7 +6,7 @@ define i1 @t1(i64 %x) nounwind {
+ ; CHECK:       | %bb.0:
+ ; CHECK-NEXT:    moveq #31, %d1
+ ; CHECK-NEXT:    move.l (4,%sp), %d0
+-; CHECK-NEXT:    lsr.l %d1, %d0
++; CHECK-NEXT:    asr.l %d1, %d0
+ ; CHECK-NEXT:    | kill: def $bd0 killed $bd0 killed $d0
+ ; CHECK-NEXT:    rts
+   %B = icmp slt i64 %x, 0
+diff --git a/llvm/test/CodeGen/M68k/Regression/244587.ll b/llvm/test/CodeGen/M68k/Regression/244587.ll
+new file mode 100644
+index 000000000..0752619e7
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Regression/244587.ll
+@@ -0,0 +1,102 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68020 -verify-machineinstrs | FileCheck %s
++
++; Comparisons that are always true gave 1 instead of -1 in some bytes.
++define void @f(ptr %pa, ptr %pb, ptr %po) nounwind {
++; CHECK-LABEL: f:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    movem.l %d2-%d6, -(%sp) | 24-byte Folded Spill
++; CHECK-NEXT:    move.l (28,%sp), %a0
++; CHECK-NEXT:    move.l (8,%a0), %d4
++; CHECK-NEXT:    moveq #24, %d2
++; CHECK-NEXT:    move.l %d4, %d1
++; CHECK-NEXT:    lsr.l %d2, %d1
++; CHECK-NEXT:    move.l (24,%sp), %a1
++; CHECK-NEXT:    move.l (8,%a1), %d0
++; CHECK-NEXT:    move.l %d0, %d3
++; CHECK-NEXT:    lsr.l %d2, %d3
++; CHECK-NEXT:    cmp.b %d1, %d3
++; CHECK-NEXT:    bcs .LBB0_2
++; CHECK-NEXT:  | %bb.1:
++; CHECK-NEXT:    move.l %d1, %d3
++; CHECK-NEXT:  .LBB0_2:
++; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    clr.w %d2
++; CHECK-NEXT:    swap %d2
++; CHECK-NEXT:    move.l %d4, %d1
++; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    cmp.b %d1, %d2
++; CHECK-NEXT:    bcs .LBB0_4
++; CHECK-NEXT:  | %bb.3:
++; CHECK-NEXT:    move.l %d1, %d2
++; CHECK-NEXT:  .LBB0_4:
++; CHECK-NEXT:    move.b (6,%a1), %d5
++; CHECK-NEXT:    move.b (6,%a0), %d1
++; CHECK-NEXT:    cmp.b %d1, %d5
++; CHECK-NEXT:    bcs .LBB0_6
++; CHECK-NEXT:  | %bb.5:
++; CHECK-NEXT:    move.b %d1, %d5
++; CHECK-NEXT:  .LBB0_6:
++; CHECK-NEXT:    move.w %d4, %d6
++; CHECK-NEXT:    lsr.w #8, %d6
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    cmp.b %d4, %d0
++; CHECK-NEXT:    bcs .LBB0_8
++; CHECK-NEXT:  | %bb.7:
++; CHECK-NEXT:    move.l %d4, %d1
++; CHECK-NEXT:  .LBB0_8:
++; CHECK-NEXT:    lsr.w #8, %d0
++; CHECK-NEXT:    cmp.b %d6, %d0
++; CHECK-NEXT:    bcs .LBB0_10
++; CHECK-NEXT:  | %bb.9:
++; CHECK-NEXT:    move.w %d6, %d0
++; CHECK-NEXT:  .LBB0_10:
++; CHECK-NEXT:    cmpi.b #17, %d3
++; CHECK-NEXT:    seq %d3
++; CHECK-NEXT:    neg.b %d3
++; CHECK-NEXT:    cmpi.b #-2, %d3
++; CHECK-NEXT:    sgt %d3
++; CHECK-NEXT:    cmpi.b #-35, %d5
++; CHECK-NEXT:    seq %d4
++; CHECK-NEXT:    neg.b %d4
++; CHECK-NEXT:    lsl.w #8, %d3
++; CHECK-NEXT:    tst.b %d2
++; CHECK-NEXT:    seq %d2
++; CHECK-NEXT:    neg.b %d2
++; CHECK-NEXT:    cmpi.b #1, %d2
++; CHECK-NEXT:    sgt %d3
++; CHECK-NEXT:    tst.b %d4
++; CHECK-NEXT:    sgt %d2
++; CHECK-NEXT:    lsl.w #8, %d2
++; CHECK-NEXT:    or.w #255, %d2
++; CHECK-NEXT:    or.l #-65536, %d2
++; CHECK-NEXT:    move.l (32,%sp), %a0
++; CHECK-NEXT:    move.l %d2, (4,%a0)
++; CHECK-NEXT:    swap %d3
++; CHECK-NEXT:    cmpi.b #-128, %d0
++; CHECK-NEXT:    seq %d0
++; CHECK-NEXT:    neg.b %d0
++; CHECK-NEXT:    cmpi.b #-2, %d0
++; CHECK-NEXT:    sgt %d3
++; CHECK-NEXT:    cmpi.b #-128, %d1
++; CHECK-NEXT:    seq %d0
++; CHECK-NEXT:    neg.b %d0
++; CHECK-NEXT:    lsl.w #8, %d3
++; CHECK-NEXT:    cmpi.b #-3, %d0
++; CHECK-NEXT:    sgt %d3
++; CHECK-NEXT:    move.l %d3, (8,%a0)
++; CHECK-NEXT:    moveq #-1, %d0
++; CHECK-NEXT:    move.l %d0, (%a0)
++; CHECK-NEXT:    movem.l (%sp)+, %d2-%d6 | 24-byte Folded Reload
++; CHECK-NEXT:    rts
++  %a = load <12 x i8>, ptr %pa, align 1
++  %b = load <12 x i8>, ptr %pb, align 1
++  %v0 = call <12 x i8> @llvm.umin.v12i8(<12 x i8> %a, <12 x i8> %b)
++  %c1 = icmp eq <12 x i8> %v0, <i8 128, i8 48, i8 1, i8 127, i8 254, i8 32, i8 221, i8 0, i8 17, i8 0, i8 128, i8 128>
++  %v1 = zext <12 x i1> %c1 to <12 x i8>
++  %c3 = icmp sge <12 x i8> %v1, <i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 1, i8 128, i8 255, i8 2, i8 255, i8 254>
++  %v3 = sext <12 x i1> %c3 to <12 x i8>
++  store <12 x i8> %v3, ptr %po, align 1
++  ret void
++}
+diff --git a/llvm/test/MC/M68k/align-odd.s b/llvm/test/MC/M68k/align-odd.s
+new file mode 100644
+index 000000000..b11a849e6
+--- /dev/null
++++ b/llvm/test/MC/M68k/align-odd.s
+@@ -0,0 +1,11 @@
++| RUN: llvm-mc -triple=m68k -filetype=obj %s -o - | llvm-objdump -s -j .text - | FileCheck %s
++
++| An odd number of bytes in a code section is filled with 0, the rest with NOPs.
++| CHECK: 61620000 78004e71 4e754e71 4e714e71
++	.text
++	.asciz "ab"
++	.p2align 1
++	.asciz "x"
++	.p2align 2
++	rts
++	.p2align 4
+-- 
+2.53.0
+
