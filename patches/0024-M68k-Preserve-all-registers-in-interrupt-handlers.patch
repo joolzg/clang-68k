@@ -1,0 +1,505 @@
+From 235b43c3a61f9634cfa5aeac8091b24d9171af3e Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:38:37 +0100
+Subject: [PATCH] [M68k] Preserve all registers in interrupt handlers
+
+- Save every register that a handler changes, also %d0, %d1, %a0 and %a1, and
+  do not use one before that to align the stack.
+- A call at the end of a handler is not a tail call, which would return with RTS
+  instead of RTE.
+- Accept GCC's interrupt_handler, and interrupt without a number. A handler with
+  a number gets its __isr_N alias only once, and only at the definition (from
+  upstream commits a43502fb43 and 2269acc59f). Calling a handler is an error.
+- In all functions, save the base pointer before it is changed. It was wrong for
+  the caller of a function with an aligned and a variable-length array.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/include/clang/Basic/Attr.td             |  13 +-
+ clang/include/clang/Basic/AttrDocs.td         |  17 +++
+ clang/lib/CodeGen/Targets/M68k.cpp            |   8 +-
+ clang/lib/Sema/SemaDeclAttr.cpp               |   3 +
+ clang/lib/Sema/SemaExpr.cpp                   |   3 +-
+ clang/lib/Sema/SemaM68k.cpp                   |   9 +-
+ clang/test/AST/undocumented-attrs.cpp         |   3 +-
+ clang/test/CodeGen/M68k/interrupt.c           |  20 +++
+ ...a-attribute-supported-attributes-list.test |   1 +
+ clang/test/Sema/m68k-interrupt.c              |  18 +++
+ llvm/lib/Target/M68k/M68kCallingConv.td       |   3 +
+ llvm/lib/Target/M68k/M68kFrameLowering.cpp    |  30 +++--
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |   3 +
+ llvm/lib/Target/M68k/M68kPeephole.cpp         |  15 ++-
+ llvm/lib/Target/M68k/M68kRegisterInfo.cpp     |   2 +
+ .../CodeGen/M68k/Alloc/dyn_alloca_aligned.ll  |   2 +-
+ llvm/test/CodeGen/M68k/interrupt.ll           | 115 ++++++++++++++++++
+ 17 files changed, 245 insertions(+), 20 deletions(-)
+ create mode 100644 clang/test/CodeGen/M68k/interrupt.c
+ create mode 100644 clang/test/Sema/m68k-interrupt.c
+ create mode 100644 llvm/test/CodeGen/M68k/interrupt.ll
+
+diff --git a/clang/include/clang/Basic/Attr.td b/clang/include/clang/Basic/Attr.td
+index 2c62f46d4..d2df31f68 100644
+--- a/clang/include/clang/Basic/Attr.td
++++ b/clang/include/clang/Basic/Attr.td
+@@ -2278,10 +2278,19 @@ def M68kInterrupt : InheritableAttr, TargetSpecificAttr<TargetM68k> {
+   // NOTE: If you add any additional spellings, ARMInterrupt's, MipsInterrupt's
+   // MSP430Interrupt's and AnyX86Interrupt's spellings must match.
+   let Spellings = [GNU<"interrupt">];
+-  let Args = [UnsignedArgument<"Number">];
++  let Subjects = SubjectList<[Function]>;
++  let Args = [DefaultIntArgument<"Number", -1>];
+   let ParseKind = "Interrupt";
+   let HasCustomParsing = 1;
+-  let Documentation = [Undocumented];
++  let Documentation = [M68kInterruptDocs];
++}
++
++// GCC's other name for "interrupt". It becomes a M68kInterruptAttr.
++def M68kInterruptHandler : InheritableAttr, TargetSpecificAttr<TargetM68k> {
++  let Spellings = [GNU<"interrupt_handler">];
++  let Subjects = SubjectList<[Function]>;
++  let Documentation = [M68kInterruptDocs];
++  let ASTNode = 0;
+ }
+ 
+ def Mode : Attr {
+diff --git a/clang/include/clang/Basic/AttrDocs.td b/clang/include/clang/Basic/AttrDocs.td
+index 0fe41671c..4ee597720 100644
+--- a/clang/include/clang/Basic/AttrDocs.td
++++ b/clang/include/clang/Basic/AttrDocs.td
+@@ -6237,6 +6237,23 @@ Marking virtual functions as ``disable_tail_calls`` is legal.
+   }];
+ }
+ 
++def M68kInterruptDocs : Documentation {
++  let Category = DocCatFunction;
++  let Heading = "interrupt, interrupt_handler (M68k)";
++  let Content = [{
++Clang supports the GNU style ``__attribute__((interrupt))`` and
++``__attribute__((interrupt_handler))`` attributes on M68k targets. The function
++preserves all data and address registers and returns with the ``RTE``
++instruction, so its address can be stored in the exception vector table. It
++cannot be called directly.
++
++``interrupt`` has an optional argument, an even number *N* from 0 to 30. Then the
++function also gets the name ``__isr_`` followed by *N* / 2.
++
++The floating point registers are not saved.
++  }];
++}
++
+ def AnyX86InterruptDocs : Documentation {
+     let Category = DocCatFunction;
+     let Heading = "interrupt (X86)";
+diff --git a/clang/lib/CodeGen/Targets/M68k.cpp b/clang/lib/CodeGen/Targets/M68k.cpp
+index 04787f0e2..afcbda98b 100644
+--- a/clang/lib/CodeGen/Targets/M68k.cpp
++++ b/clang/lib/CodeGen/Targets/M68k.cpp
+@@ -114,10 +114,10 @@ void M68kTargetCodeGenInfo::setTargetAttributes(
+       // Step 1: Set ISR calling convention.
+       F->setCallingConv(llvm::CallingConv::M68k_INTR);
+ 
+-      // Step 2: Add attributes goodness.
+-      F->addFnAttr(llvm::Attribute::NoInline);
+-
+-      // Step 3: Emit ISR vector alias.
++      // Step 2: Emit ISR vector alias. This function is called for the
++      // declaration too. Without a number there is no alias, as with GCC.
++      if (F->isDeclaration() || attr->getNumber() < 0)
++        return;
+       unsigned Num = attr->getNumber() / 2;
+       llvm::GlobalAlias::create(llvm::Function::ExternalLinkage,
+                                 "__isr_" + Twine(Num), F);
+diff --git a/clang/lib/Sema/SemaDeclAttr.cpp b/clang/lib/Sema/SemaDeclAttr.cpp
+index 1b272b541..702d6bef4 100644
+--- a/clang/lib/Sema/SemaDeclAttr.cpp
++++ b/clang/lib/Sema/SemaDeclAttr.cpp
+@@ -7692,6 +7692,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
+   case ParsedAttr::AT_Interrupt:
+     handleInterruptAttr(S, D, AL);
+     break;
++  case ParsedAttr::AT_M68kInterruptHandler:
++    S.M68k().handleInterruptAttr(D, AL);
++    break;
+   case ParsedAttr::AT_ARMInterruptSaveFP:
+     S.ARM().handleInterruptSaveFPAttr(D, AL);
+     break;
+diff --git a/clang/lib/Sema/SemaExpr.cpp b/clang/lib/Sema/SemaExpr.cpp
+index 5d4c5ff7d..0250e6663 100644
+--- a/clang/lib/Sema/SemaExpr.cpp
++++ b/clang/lib/Sema/SemaExpr.cpp
+@@ -7126,7 +7126,8 @@ ExprResult Sema::BuildResolvedCallExpr(Expr *Fn, NamedDecl *NDecl,
+ 
+   // Functions with 'interrupt' attribute cannot be called directly.
+   if (FDecl) {
+-    if (FDecl->hasAttr<AnyX86InterruptAttr>()) {
++    if (FDecl->hasAttr<AnyX86InterruptAttr>() ||
++        FDecl->hasAttr<M68kInterruptAttr>()) {
+       Diag(Fn->getExprLoc(), diag::err_anyx86_interrupt_called);
+       return ExprError();
+     }
+diff --git a/clang/lib/Sema/SemaM68k.cpp b/clang/lib/Sema/SemaM68k.cpp
+index 7a4fcbdb9..338e2b291 100644
+--- a/clang/lib/Sema/SemaM68k.cpp
++++ b/clang/lib/Sema/SemaM68k.cpp
+@@ -21,9 +21,16 @@ namespace clang {
+ SemaM68k::SemaM68k(Sema &S) : SemaBase(S) {}
+ 
+ void SemaM68k::handleInterruptAttr(Decl *D, const ParsedAttr &AL) {
+-  if (!AL.checkExactlyNumArgs(SemaRef, 1))
++  if (!AL.checkAtMostNumArgs(SemaRef, 1))
+     return;
+ 
++  // GCC has no argument.
++  if (AL.getNumArgs() == 0) {
++    D->addAttr(::new (getASTContext())
++                   M68kInterruptAttr(getASTContext(), AL, -1));
++    return;
++  }
++
+   if (!AL.isArgExpr(0)) {
+     Diag(AL.getLoc(), diag::err_attribute_argument_type)
+         << AL << AANT_ArgumentIntegerConstant;
+diff --git a/clang/test/AST/undocumented-attrs.cpp b/clang/test/AST/undocumented-attrs.cpp
+index 64c7d1659..15993b3ba 100644
+--- a/clang/test/AST/undocumented-attrs.cpp
++++ b/clang/test/AST/undocumented-attrs.cpp
+@@ -38,7 +38,6 @@ CHECK-NEXT:	IntelOclBicc
+ CHECK-NEXT:	LockReturned
+ CHECK-NEXT:	Lockable
+ CHECK-NEXT:	LocksExcluded
+-CHECK-NEXT:	M68kInterrupt
+ CHECK-NEXT:	MSP430Interrupt
+ CHECK-NEXT:	MatrixType
+ CHECK-NEXT:	MayAlias
+@@ -89,4 +88,4 @@ CHECK-NEXT:	Visibility
+ CHECK-NEXT:	WeakImport
+ CHECK-NEXT:	WeakRef
+ CHECK-NEXT:	WorkGroupSizeHint
+-CHECK-NEXT: Total: 83
++CHECK-NEXT: Total: 82
+diff --git a/clang/test/CodeGen/M68k/interrupt.c b/clang/test/CodeGen/M68k/interrupt.c
+new file mode 100644
+index 000000000..26cf8ef0d
+--- /dev/null
++++ b/clang/test/CodeGen/M68k/interrupt.c
+@@ -0,0 +1,20 @@
++// RUN: %clang_cc1 -triple m68k-unknown-linux -O2 -disable-llvm-passes -emit-llvm -o - %s | FileCheck %s
++
++// Only a definition with a number gets an alias, and only one.
++// CHECK: @__isr_2 = alias void (), ptr @number
++// CHECK-NOT: alias
++// CHECK: define{{.*}} cc101 void @number() #[[A:[0-9]+]]
++// CHECK: define{{.*}} cc101 void @plain() #[[A]]
++// CHECK: define{{.*}} cc101 void @gcc_name() #[[A]]
++// CHECK: define{{.*}} cc101 void @declared() #[[A]]
++// CHECK: declare{{.*}} cc101 void @external()
++// CHECK-NOT: noinline
++
++__attribute__((interrupt(4))) void number(void) {}
++__attribute__((interrupt)) void plain(void) {}
++__attribute__((interrupt_handler)) void gcc_name(void) {}
++void declared(void) __attribute__((interrupt_handler));
++void declared(void) {}
++__attribute__((interrupt(6))) void external(void);
++void (*vector)(void);
++void install(void) { vector = external; }
+diff --git a/clang/test/Misc/pragma-attribute-supported-attributes-list.test b/clang/test/Misc/pragma-attribute-supported-attributes-list.test
+index 8bca68e21..96d5278b0 100644
+--- a/clang/test/Misc/pragma-attribute-supported-attributes-list.test
++++ b/clang/test/Misc/pragma-attribute-supported-attributes-list.test
+@@ -103,6 +103,7 @@
+ // CHECK-NEXT: Leaf (SubjectMatchRule_function)
+ // CHECK-NEXT: LoaderUninitialized (SubjectMatchRule_variable_is_global)
+ // CHECK-NEXT: Lockable (SubjectMatchRule_record)
++// CHECK-NEXT: M68kInterruptHandler (SubjectMatchRule_function)
+ // CHECK-NEXT: MIGServerRoutine (SubjectMatchRule_function, SubjectMatchRule_objc_method, SubjectMatchRule_block)
+ // CHECK-NEXT: MSConstexpr (SubjectMatchRule_function)
+ // CHECK-NEXT: MSStruct (SubjectMatchRule_record)
+diff --git a/clang/test/Sema/m68k-interrupt.c b/clang/test/Sema/m68k-interrupt.c
+new file mode 100644
+index 000000000..06709d7ed
+--- /dev/null
++++ b/clang/test/Sema/m68k-interrupt.c
+@@ -0,0 +1,18 @@
++// RUN: %clang_cc1 -triple m68k-unknown-linux -fsyntax-only -verify %s
++
++__attribute__((interrupt)) void a(void) {}
++__attribute__((interrupt())) void b(void) {}
++__attribute__((interrupt(30))) void c(void) {}
++__attribute__((interrupt_handler)) void d(void) {}
++
++__attribute__((interrupt(3))) void odd(void) {} // expected-error {{'interrupt' attribute parameter 3 is out of bounds}}
++__attribute__((interrupt(32))) void large(void) {} // expected-error {{'interrupt' attribute parameter 32 is out of bounds}}
++__attribute__((interrupt(2, 4))) void two(void) {} // expected-error {{'interrupt' attribute takes no more than 1 argument}}
++__attribute__((interrupt("x"))) void string(void) {} // expected-error {{'interrupt' attribute requires an integer constant}}
++__attribute__((interrupt_handler(2))) void number(void) {} // expected-error {{'interrupt_handler' attribute takes no arguments}}
++__attribute__((interrupt_handler)) int variable; // expected-warning {{'interrupt_handler' attribute only applies to functions}}
++
++void call(void) {
++  a(); // expected-error {{interrupt service routine cannot be called directly}}
++  d(); // expected-error {{interrupt service routine cannot be called directly}}
++}
+diff --git a/llvm/lib/Target/M68k/M68kCallingConv.td b/llvm/lib/Target/M68k/M68kCallingConv.td
+index 9a74ac622..cb66635ea 100644
+--- a/llvm/lib/Target/M68k/M68kCallingConv.td
++++ b/llvm/lib/Target/M68k/M68kCallingConv.td
+@@ -112,3 +112,6 @@ def CSR_NoRegs : CalleeSavedRegs<(add)>;
+ def CSR_STD : CalleeSavedRegs<(add D2, D3, D4, D5, D6, D7,
+                                    A2, A3, A4, A5, A6)>;
+ 
++// An interrupt handler must not change any register.
++def CSR_Interrupt : CalleeSavedRegs<(add CSR_STD, D0, D1, A0, A1)>;
++
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+index 94fc33b7d..dd8714ec3 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -218,6 +218,24 @@ void M68kFrameLowering::BuildStackAlignAND(MachineBasicBlock &MBB,
+                                            const DebugLoc &DL, unsigned Reg,
+                                            uint64_t MaxAlign) const {
+   uint64_t Val = -MaxAlign;
++
++  // An interrupt handler has not saved any register yet, so do it on the stack.
++  if (MBB.getParent()->getFunction().getCallingConv() ==
++      CallingConv::M68k_INTR) {
++    BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32er))
++        .addReg(M68k::SP)
++        .addReg(Reg)
++        .setMIFlag(MachineInstr::FrameSetup);
++    BuildMI(MBB, MBBI, DL, TII.get(M68k::AND32ji))
++        .addReg(M68k::SP)
++        .addImm(Val)
++        .setMIFlag(MachineInstr::FrameSetup);
++    BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aj), Reg)
++        .addReg(M68k::SP)
++        .setMIFlag(MachineInstr::FrameSetup);
++    return;
++  }
++
+   unsigned AndOp = M68k::AND32di;
+   unsigned MovOp = M68k::MOV32rr;
+ 
+@@ -652,6 +670,10 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+   // will be allocated after this, so we can still use the base pointer
+   // to reference locals.
+   if (TRI->hasBasePointer(MF)) {
++    // The old value must be saved first. The frame pointer is used for that.
++    while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
++           MBBI->getOpcode() == M68k::MOVM32pm)
++      ++MBBI;
+     // Update the base pointer with the current stack pointer.
+     BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aa), BasePtr)
+         .addReg(SPOrEstablisher)
+@@ -684,14 +706,6 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+       ++MBBI;
+     emitPrologueCalleeSavedFrameMoves(MBB, MBBI, DL);
+   }
+-
+-  // TODO Interrupt handlers
+-  // M68k Interrupt handling function cannot assume anything about the
+-  // direction flag (DF in CCR register). Clear this flag by creating "cld"
+-  // instruction in each prologue of interrupt handler function. The "cld"
+-  // instruction should only in these cases:
+-  // 1. The interrupt handling function uses any of the "rep" instructions.
+-  // 2. Interrupt handling function calls another function.
+ }
+ 
+ static bool isTailCallOpcode(unsigned Opc) {
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 48c7de24e..f3c618a45 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -1346,6 +1346,9 @@ bool M68kTargetLowering::IsEligibleForTailCallOptimization(
+   const auto &CallerF = MF.getFunction();
+ 
+   CallingConv::ID CallerCC = CallerF.getCallingConv();
++  // The callee would return with RTS instead of RTE.
++  if (CallerCC == CallingConv::M68k_INTR)
++    return false;
+   bool CCMatch = CallerCC == CalleeCC;
+ 
+   if (DAG.getTarget().Options.GuaranteedTailCallOpt) {
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index ccb73aa01..8ab3e89b9 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -752,13 +752,26 @@ bool M68kPeephole::changeSavedRegisters(MachineBasicBlock &MBB) const {
+ /// instructions.
+ bool M68kPeephole::isFreeAfter(MachineInstr &MI, MCRegister Reg) const {
+   MachineBasicBlock &MBB = *MI.getParent();
++  // The caller needs a register that must be preserved but is not saved. This is
++  // also true for %d0 and %d1 in an interrupt handler.
++  const MachineFunction &MF = *MBB.getParent();
++  bool IsCSR = false;
++  for (const MCPhysReg *R = MF.getRegInfo().getCalleeSavedRegs(); *R; ++R)
++    IsCSR |= *R == Reg;
++  if (IsCSR && none_of(MF.getFrameInfo().getCalleeSavedInfo(),
++                       [Reg](const CalleeSavedInfo &I) {
++                         return I.getReg() == Reg;
++                       }))
++    return false;
+   unsigned Limit = 30;
+   for (auto I = std::next(MI.getIterator()); I != MBB.end(); ++I) {
+     if (I->isDebugInstr() || I->isCFIInstruction())
+       continue;
+     if (I->readsRegister(Reg, TRI) || !Limit--)
+       return false;
+-    if (I->isReturn() || I->definesRegister(Reg, TRI))
++    if (I->isReturn())
++      return !IsCSR;
++    if (I->definesRegister(Reg, TRI))
+       return true;
+     for (const MachineOperand &MO : I->operands())
+       if (MO.isRegMask() && MO.clobbersPhysReg(Reg))
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index 33ecd9fff..f56935d2d 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -58,6 +58,8 @@ M68kRegisterInfo::M68kRegisterInfo(const M68kSubtarget &ST)
+ 
+ const MCPhysReg *
+ M68kRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
++  if (MF->getFunction().getCallingConv() == CallingConv::M68k_INTR)
++    return CSR_Interrupt_SaveList;
+   return CSR_STD_SaveList;
+ }
+ 
+diff --git a/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll b/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll
+index 9dfa15159..d4c050a37 100644
+--- a/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll
++++ b/llvm/test/CodeGen/M68k/Alloc/dyn_alloca_aligned.ll
+@@ -12,8 +12,8 @@ define i32 @A(i32 %Size) {
+ ; CHECK-NEXT:    moveq #-128, %d1
+ ; CHECK-NEXT:    and.l %d1, %d0
+ ; CHECK-NEXT:    move.l %d0, %sp
+-; CHECK-NEXT:    move.l %sp, %a4
+ ; CHECK-NEXT:    move.l %a4, (-4,%a6) | 8-byte Folded Spill
++; CHECK-NEXT:    move.l %sp, %a4
+ ; CHECK-NEXT:    .cfi_offset %a4, -12
+ ; CHECK-NEXT:    move.l (8,%a6), %d1
+ ; CHECK-NEXT:    addq.l #3, %d1
+diff --git a/llvm/test/CodeGen/M68k/interrupt.ll b/llvm/test/CodeGen/M68k/interrupt.ll
+new file mode 100644
+index 000000000..785cba6ca
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/interrupt.ll
+@@ -0,0 +1,115 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc -mtriple=m68k -mcpu=M68000 -verify-machineinstrs %s -o - | FileCheck %s
++; RUN: llc -mtriple=m68k -mcpu=M68020 -verify-machineinstrs %s -o - | FileCheck %s
++
++; An interrupt handler preserves all registers and returns with RTE.
++
++@x = global i32 0
++declare void @callee()
++declare void @use(ptr, ptr)
++
++define cc101 void @leaf(ptr %unused) nounwind {
++; CHECK-LABEL: leaf:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %a0, -(%sp)
++; CHECK-NEXT:    move.l %d0, -(%sp)
++; CHECK-NEXT:    lea (x,%pc), %a0
++; CHECK-NEXT:    move.l #305419896, (%a0)
++; CHECK-NEXT:    move.l (x,%pc), %d0
++; CHECK-NEXT:    lsr.l #5, %d0
++; CHECK-NEXT:    move.l %d0, (%a0)
++; CHECK-NEXT:    move.l (%sp)+, %d0
++; CHECK-NEXT:    move.l (%sp)+, %a0
++; CHECK-NEXT:    rte
++  store volatile i32 305419896, ptr @x
++  %v = load volatile i32, ptr @x
++  %m = lshr i32 %v, 5
++  store volatile i32 %m, ptr @x
++  ret void
++}
++
++; There is no free register for MOVEQ.
++define cc101 void @constant() nounwind {
++; CHECK-LABEL: constant:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %a0, -(%sp)
++; CHECK-NEXT:    lea (x,%pc), %a0
++; CHECK-NEXT:    move.l #5, (%a0)
++; CHECK-NEXT:    move.l (%sp)+, %a0
++; CHECK-NEXT:    rte
++  store volatile i32 5, ptr @x
++  ret void
++}
++
++; Not a tail call: the callee returns with RTS.
++define cc101 void @call() nounwind {
++; CHECK-LABEL: call:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    movem.l %d0-%d1/%a0-%a1, -(%sp) | 20-byte Folded Spill
++; CHECK-NEXT:    jsr callee
++; CHECK-NEXT:    movem.l (%sp)+, %d0-%d1/%a0-%a1 | 20-byte Folded Reload
++; CHECK-NEXT:    rte
++  tail call void @callee()
++  ret void
++}
++
++; No register can be used to align the stack.
++define cc101 void @aligned(i32 %n) nounwind {
++; CHECK-LABEL: aligned:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    link.w %a6, #-64
++; CHECK-NEXT:    move.l %sp, -(%sp)
++; CHECK-NEXT:    and.l #-16, (%sp)
++; CHECK-NEXT:    move.l (%sp), %sp
++; CHECK-NEXT:    movem.l %d0-%d1/%a0-%a1/%a4, (-20,%a6) | 24-byte Folded Spill
++; CHECK-NEXT:    move.l %sp, %a4
++; CHECK-NEXT:    move.l (8,%a6), %d0
++; CHECK-NEXT:    addq.l #3, %d0
++; CHECK-NEXT:    moveq #-4, %d1
++; CHECK-NEXT:    and.l %d1, %d0
++; CHECK-NEXT:    move.l %sp, %d1
++; CHECK-NEXT:    sub.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, %sp
++; CHECK-NEXT:    move.l %d1, -(%sp)
++; CHECK-NEXT:    pea (0,%a4)
++; CHECK-NEXT:    jsr use
++; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    movem.l (-20,%a6), %d0-%d1/%a0-%a1/%a4 | 24-byte Folded Reload
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rte
++  %a = alloca [32 x i8], align 16
++  %b = alloca i8, i32 %n
++  call void @use(ptr %a, ptr %b)
++  ret void
++}
++
++; The base pointer must be saved before it is changed.
++define void @base_pointer(i32 %n) nounwind {
++; CHECK-LABEL: base_pointer:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    link.w %a6, #-48
++; CHECK-NEXT:    move.l %sp, %d0
++; CHECK-NEXT:    moveq #-16, %d1
++; CHECK-NEXT:    and.l %d1, %d0
++; CHECK-NEXT:    move.l %d0, %sp
++; CHECK-NEXT:    move.l %a4, (-4,%a6) | 8-byte Folded Spill
++; CHECK-NEXT:    move.l %sp, %a4
++; CHECK-NEXT:    move.l (8,%a6), %d0
++; CHECK-NEXT:    addq.l #3, %d0
++; CHECK-NEXT:    moveq #-4, %d1
++; CHECK-NEXT:    and.l %d1, %d0
++; CHECK-NEXT:    move.l %sp, %d1
++; CHECK-NEXT:    sub.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, %sp
++; CHECK-NEXT:    move.l %d1, -(%sp)
++; CHECK-NEXT:    pea (0,%a4)
++; CHECK-NEXT:    jsr use
++; CHECK-NEXT:    addq.l #8, %sp
++; CHECK-NEXT:    move.l (-4,%a6), %a4 | 8-byte Folded Reload
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %a = alloca [32 x i8], align 16
++  %b = alloca i8, i32 %n
++  call void @use(ptr %a, ptr %b)
++  ret void
++}
+-- 
+2.53.0
+

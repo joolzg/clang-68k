@@ -126,13 +126,15 @@ for calls in loops.
 | 0021 | The full address of a global was repeated in every instruction; now it is loaded once into a free register, also for hardware registers |
 | 0022 | Constant addresses such as `$ffff8240` always took 4 bytes; now 2 if they fit, as with GNU as. The disassembler did not know this form |
 | 0023 | Slow loops that count down but are continued or left in the middle; the condition codes were saved, and registers copied through the stack, where the comparison can be done later |
+| 0024 | Interrupt handlers (`__attribute__((interrupt))`) changed `%d0`, `%d1`, `%a0` and `%a1`, and returned with `rts` if they ended with a call; gcc's name `interrupt_handler` was ignored. A function with an aligned and a variable-length array changed its caller's `%a4` |
+| 0025 | Shared libraries and position-independent programs with C++ exceptions needed text relocations. Backport of [#235347](https://github.com/llvm/llvm-project/pull/235347) |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0023 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 210 of 210 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 212 of 212 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
@@ -146,7 +148,7 @@ been submitted upstream.
   GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
-  than 32 KB, accesses to globals and loops on the 68000: 20 of 20 pass.
+  than 32 KB, accesses to globals, loops and interrupt handlers on the 68000: 24 of 24 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 
@@ -183,6 +185,8 @@ what is planned.
   in calls between the two.
 - A struct with a bit-field that is exactly as wide as a machine type and already
   aligned can have alignment 1 instead of gcc's 2. Its size and contents match.
+- Interrupt handlers do not save the FPU registers. This only matters if one calls a
+  function that uses the FPU.
 - The assembler covers the 68000. Of the additions in later CPUs and the FPU it
   only knows what the compiler uses. For other instructions use a separate file for
   GNU as, or `-fno-integrated-as`.

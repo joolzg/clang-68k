@@ -1,0 +1,74 @@
+From 6642826e72c22218b93bff8458d5d7fde27017d9 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:38:48 +0100
+Subject: [PATCH] [M68k] Use PC-relative EH pointer encodings under PIC
+
+Backport of upstream commit 62e4899157 (#235347) to 23.1.8. Shared libraries and
+position-independent programs with C++ exceptions needed text relocations.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../CodeGen/TargetLoweringObjectFileImpl.cpp  |  1 +
+ llvm/test/CodeGen/M68k/eh-pic-encoding.ll     | 38 +++++++++++++++++++
+ 2 files changed, 39 insertions(+)
+ create mode 100644 llvm/test/CodeGen/M68k/eh-pic-encoding.ll
+
+diff --git a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+index c7d07c1e4..d7e7b8f8b 100644
+--- a/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringObjectFileImpl.cpp
+@@ -134,6 +134,7 @@ void TargetLoweringObjectFileELF::Initialize(MCContext &Ctx,
+       break;
+     // Fallthrough if not using EHABI
+     [[fallthrough]];
++  case Triple::m68k:
+   case Triple::ppc:
+   case Triple::ppcle:
+   case Triple::x86:
+diff --git a/llvm/test/CodeGen/M68k/eh-pic-encoding.ll b/llvm/test/CodeGen/M68k/eh-pic-encoding.ll
+new file mode 100644
+index 000000000..400c478e0
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/eh-pic-encoding.ll
+@@ -0,0 +1,38 @@
++; RUN: llc -mtriple=m68k-linux-gnu -relocation-model=pic < %s | FileCheck %s --check-prefix=PIC
++; RUN: llc -mtriple=m68k-linux-gnu -relocation-model=static < %s | FileCheck %s --check-prefix=STATIC
++
++; Under PIC the personality, LSDA and type-info pointers must be PC-relative
++; (the personality and type info through an indirect DW.ref), or a position-
++; independent executable is left with absolute relocations in .eh_frame and
++; .gcc_except_table, which are read-only. Without PIC they stay absolute.
++
++; PIC-LABEL: foo:
++; PIC:         .cfi_personality 155, DW.ref.__gxx_personality_v0
++; PIC-NEXT:    .cfi_lsda 27, .Lexception0
++; PIC:         .byte 155 | @TType Encoding = indirect pcrel sdata4
++; PIC:         DW.ref.__gxx_personality_v0:
++
++; STATIC-LABEL: foo:
++; STATIC:         .cfi_personality 0, __gxx_personality_v0
++; STATIC-NEXT:    .cfi_lsda 0, .Lexception0
++; STATIC:         .byte 0 | @TType Encoding = absptr
++
++@_ZTIi = external constant ptr
++
++define i32 @foo() uwtable personality ptr @__gxx_personality_v0 {
++entry:
++  invoke void @bar()
++          to label %try.cont unwind label %lpad
++
++lpad:
++  %0 = landingpad { ptr, i32 }
++          catch ptr @_ZTIi
++  ret i32 1
++
++try.cont:
++  ret i32 0
++}
++
++declare void @bar()
++
++declare i32 @__gxx_personality_v0(...)
+-- 
+2.53.0
+
