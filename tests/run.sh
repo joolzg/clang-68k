@@ -9,13 +9,11 @@ qemu="${QEMU:-qemu-m68k}"
 gcc=m68k-linux-gnu-gcc
 # Static glibc binaries exceed the +-32K reach of the default small code model.
 flags="-fno-pic -Xclang -mcmodel=large"
-# Soft-float helpers built by clang; libgcc returns doubles in %fp0 instead.
-rt="${RT-$here/../install/lib/m68k/libclang_softfp.a}"
 # The 68000 and 68010 return float and double in %d0. The C library is for the 68020, so programs
 # for them must not call its functions with such a result.
 rt00="${RT68000:-$here/../install/lib/m68k/libclang_rt68000.a}"
 # The last sixteen check themselves.
-tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c guarded.c asmregs.c globalregs.c unwind.cpp"
+tests="smoke.c cxx.cpp fp.c libm.c fpu-pressure.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c guarded.c asmregs.c globalregs.c unwind.cpp"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 
@@ -32,7 +30,7 @@ one() { # src opt cpu
   [[ $1 == unwind.cpp ]] && extra=()
   if ! timeout 60 "$cc" --target=m68k-linux-gnu -mcpu="$3" ${2/+/ } "${extra[@]}" $flags -c "$here/$1" -o "$out/$id.o" 2>"$out/$id.err"; then
     echo "FAIL compile $id: $(grep -m1 -E 'error|Assertion|LLVM ERROR|UNREACHABLE' "$out/$id.err")"; return; fi
-  local lib="$rt"; [[ $3 == 680[01]0 ]] && lib="-Wl,-z,muldefs $rt00"
+  local lib=; [[ $3 == 680[01]0 ]] && lib="-Wl,-z,muldefs $rt00"
   if ! m68k-linux-gnu-g++ -static "$out/$id.o" $lib -lm -o "$out/$id" 2>"$out/$id.err"; then
     echo "FAIL link $id: $(head -1 "$out/$id.err")"; return; fi
   timeout 20 "$qemu" "$out/$id" >"$out/$id.got"; local rc=$?

@@ -38,6 +38,7 @@ All paths are in `llvm-project/llvm/lib/Target/M68k`.
 | File | What it does |
 |---|---|
 | `M68kISelLowering.cpp` | Calls, arguments, comparisons, `setjmp`, most lowering |
+| `M68kInstrFPU.td` | New. Everything of the FPU except the instructions between two registers |
 | `M68kSelectionDAGInfo.cpp` | `memcpy` and `memset` of a constant size |
 | `M68kLoopCounter.cpp` | New. Before instruction selection: counts loops down, for `dbra` |
 | `M68kCCRCopies.cpp` | New. Tests a value again instead of saving the condition codes |
@@ -59,13 +60,15 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 219 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 226 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 260 pass |
+| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 270 pass |
 | Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 40 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
+| The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
+| Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
 | GCC's test suite, 68000 | `tests/m68000/torture.sh <dir> <results> -O0 -O2` | the table in the README |
-| GCC's test suite, 68020 | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
+| GCC's test suite, 68020; `CPU=68040` for another | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | Same code with and without `-g` | compile the suite twice and compare | only `builtin-prefetch-2` differs |
 | Games | `bench/`, see below | same state as gcc |
 
@@ -135,15 +138,25 @@ Newer sources give other numbers, with the same compiler too.
 
 ## What is next
 
-1. **Floating point**, checked on 31 December 2026:
+1. **Floating point** works since 31 December 2026, in software and with an FPU. How the FPU is used:
+   - `float` and `double` are in `%fp0` to `%fp7` if the CPU has an FPU. A register holds 80 bits, so a spill is
+     `fmovem.x` with 12 bytes; it does not change the condition codes either.
+   - The 68040 and 68060 round every result (`fsadd`, `fdadd`). The 68881 does not, like gcc; `M68kISD::FEXACT`
+     rounds what the library returns.
+   - A comparison and its use are glued together, because nearly every instruction of the FPU changes its
+     condition codes. The flags of the integer unit can be live at the same time.
+   - The 68040 has no `fintrz`: a conversion changes the rounding mode in `%fpcr`. The 68060 has no `fscc`.
+   - A `double` that is only copied is moved as two integers, which is faster and keeps signaling NaNs.
+   - `AsmParser/M68kEncoder.cpp` encodes the operands that the tables do not have.
+   - Could be better: at -Os functions with the FPU are up to a third larger than with gcc, which uses
+     `fmovem.x ...,-(%sp)` and `(%sp)` instead of `(0,%sp)`; `%fpcr` is saved for every conversion on the 68040.
+   Software floating point:
    - Software floating point is correct: 1.2 million random cases, with infinity, NaN and denormals, give the
      same bits as the PC for all 26 kinds of operation, on the 68000 and 68020 at -O0 and -O2.
    - On the 68000, addition, subtraction, multiplication and division are in assembly since then
      (`runtime/float68000.S`, `runtime/double68000.S`), and faster than gcc's library; the table is in the
      README. Comparisons and conversions still come from compiler-rt. The 68020 library is all compiler-rt.
-   - The FPU is never used for arithmetic, not even with `-m68881` or `-mcpu=68040`; everything calls the software
-     routines. `-m68881 -mcpu=68000` returns values in `%fp0`. `-m68882` is not accepted.
-2. **ColdFire.** Not supported at all, in LLVM either. Planned after the floating-point check.
+2. **ColdFire.** Not supported at all, in LLVM either. This is the next step.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
@@ -173,7 +186,13 @@ Not bugs, but easy to take for one:
   library returns `float` and `double` in `%fp0`, the 68000 expects them in `%d0`. This is why
   `pr69355` and `pr41094` fail here on those CPUs.
 - `fp-uint64-convert-double-1` and `-2`: software floating point always rounds to nearest and ignores
-  `fesetround`. GCC runs them only with an FPU. Look at this again with the FPU check.
+  `fesetround`. GCC runs them only with an FPU.
+- `pr126464` fails on the 68040 and 68060 with gcc as well: qemu does not overflow `fdadd` at the range of `double`.
+- `c99-contract-1` on a 68020 or 68030 (80 bits, see the README) and `builtin-fp-int-inexact-c23` (gcc has an option for it).
+- `builtin-issignaling-1` at -O0 on CPUs with an FPU: a `double` goes through a register of the FPU, which makes a
+  signaling NaN quiet.
+- `bfloat` with `llrint`, `llround` and strict conversions, and strict arithmetic with `half`, stop llc on every CPU.
+  These are gaps in LLVM; clang does not produce them for C.
 - `g++.dg/torture/pr120098` needs about 20 seconds in qemu.
 - `builtin-math-7`, `pr91155`, `pr85334`, `pr100382`, `inf-compare-3` and `-4`, `pr69776-2`, `pr57359-2`, `pr26763-2`, `pta-ptrarith-3`,
   `setjmp-3` and `-4` also fail with clang on the PC. `pr77745` fails because of clang's rules for type aliasing.

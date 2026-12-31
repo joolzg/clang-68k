@@ -37,12 +37,15 @@ floating point, and `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`.
 ### 68020 and later: Linux
 
     install/bin/clang -mcpu=68020 -O2 -fno-pic -Xclang -mcmodel=large -c hello.c
-    m68k-linux-gnu-gcc -static hello.o install/lib/m68k/libclang_softfp.a -lm -o hello
+    m68k-linux-gnu-gcc -static hello.o -lm -o hello
     qemu-m68k ./hello
 
 The default code model reaches data with 16-bit offsets, which overflow in large
-programs. `-fno-pic -Xclang -mcmodel=large` avoids that. The compiler uses the
-FPU only to return `float` and `double`; `libclang_softfp.a` has the arithmetic.
+programs. `-fno-pic -Xclang -mcmodel=large` avoids that.
+
+The 68020 and 68030 use a 68881 or 68882, the 68040 and 68060 their own FPU. `-m68881` does this for a 68000
+as well. As with gcc, a 68881 calculates with 80 bits and rounds only when it stores a number. With `-msoft-float`
+no FPU is needed: then link `install/lib/m68k/libclang_softfp.a` and a C library that was built the same way.
 
 C++ exceptions work on Linux since patch 0016. There is no C++ library or exception
 support for a bare 68000: use `-fno-exceptions -fno-rtti` there.
@@ -132,16 +135,18 @@ for calls in loops.
 | 0027 | Found with GCC's tests. Wrong results: aligning the stack overwrote an argument in `%d0` in a `static` function with an aligned local variable; a 32-bit division (68020 and later) was moved in front of the check for zero. Crashes: some selections between two vectors, and some multiplications with a negative constant |
 | 0028 | Inline assembly as with gcc: `long long` and `double` in two consecutive registers (`%0` and `%R0`), `float` in a register, the constraints `p` and `Q` for all addresses. Global variables in a register, such as `register int x __asm__("%a4")` |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0028 has
+| 0029 | The FPU was never used for calculations, only to return results: now arithmetic, comparisons, conversions, square roots, constants and copies use it, `%fp2` to `%fp7` are kept in calls, and interrupt handlers save its registers. Inline assembly with the constraint `f` and `%fp0` to `%fp7`; all instructions of the 68881 and of the FPU of the 68040 in the assembler; `-m68882` |
+
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0029 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 219 of 219 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 226 of 226 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 260 of 260 pass. One of them
+  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 270 of 270 pass. One of them
   tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
@@ -154,6 +159,11 @@ been submitted upstream.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
   than 32 KB, accesses to globals, loops, combined words and interrupt handlers on the 68000: 40 of 40 pass.
 - Software floating point against a PC, `tests/softfloat.sh`, on a 68000 and a 68020: 8 of 8 pass.
+- The FPU, `tests/fpu.sh`, on a 68020, 68030, 68040 and 68060: every kind of operation with random numbers
+  against a PC, and calls between files from gcc and clang: 64 of 64 pass. `tests/fpu-random.py` makes random
+  programs and compares them with the PC: no difference in 250 programs.
+- Assembler: 2165 lines with instructions of the 68881, and 740 for the 68040, in all sizes and addressing
+  modes, give the same bytes as GNU as.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 
@@ -210,9 +220,17 @@ The library gives the same bits as the hardware of a PC, also for infinity, NaN 
   in calls between the two.
 - A struct with a bit-field that is exactly as wide as a machine type and already
   aligned can have alignment 1 instead of gcc's 2. Its size and contents match.
-- Interrupt handlers do not save the FPU registers. This only matters if one calls a
-  function that uses the FPU.
-- The assembler covers the 68000. Of the additions in later CPUs and the FPU it
+- Interrupt handlers save the registers of the FPU if they need them, but not its internal state. Add `fsave` and
+  `frestore` if a handler that uses the FPU can interrupt one of its instructions.
+- On a 68020 or 68030 results can differ in the last bit from other processors, because the FPU calculates with
+  80 bits. gcc does the same, but rounds at every assignment with `-std=c99`; clang does not.
+- `trunc` and conversions to integers can set the "inexact" flag of the FPU.
+- Without optimization, a signaling NaN of type `double` can become a quiet one when it is only looked at, because
+  it is loaded into a register of the FPU.
+- `__fp16` calls `__extendhfsf2`, `__truncsfhf2` and `__truncdfhf2`, which libgcc does not have for the 680x0:
+  build them from `llvm-project/compiler-rt/lib/builtins`. `_Float16` is not supported.
+- The assembler covers the 68000 and the FPU, without packed decimal numbers (`.p`) and with constants only as
+  integers or as the bits in hexadecimal (`#0x3f800000`). Of the additions in later CPUs it
   only knows what the compiler uses. For other instructions use a separate file for
   GNU as, or `-fno-integrated-as`.
 - With `-fPIC` or `-fPIE` on the 68000, a branch over more than 32 KB is rejected with

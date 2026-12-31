@@ -1,0 +1,3763 @@
+From 39b67c482aa40f9b5a683fd503e639d5640972d9 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:32:20 +0100
+Subject: [PATCH] [M68k] Use the FPU
+
+The FPU was only used to return float and double. Now f32 and f64 are legal
+types on CPUs with a 68881, 68882 or the FPU of the 68040 or 68060.
+
+- Arithmetic, comparisons, conversions, square roots, constants and operands in
+  memory. The 68040 and 68060 round every result to its type. The 68881
+  calculates with 80 bits, as in GCC, and FLT_EVAL_METHOD is 2.
+- FP0 and FP1 are changed by calls, FP2-FP7 are not. Spills use FMOVEM.X, which
+  keeps 80 bits and the condition codes.
+- Interrupt handlers save the registers of the FPU and FPCR, FPSR and FPIAR.
+- Work around missing instructions: FINTRZ on the 68040, FScc on the 68060.
+- Copy doubles as two integers.
+- Call the library for sin, cos, pow and half precision numbers.
+- Assembler: all operands of the instructions of the FPU, FMOVEM with lists of
+  registers, the transcendental functions, FSAVE, FRESTORE, FDBcc and FTRAPcc.
+- Disassembler: the instructions with operands in memory and FMOVEM.
+- Keep the flags of the integer unit live when a select with a condition of the
+  FPU is expanded, and remove the branches of the FPU in removeBranch.
+- Fix the order of the words of 64-bit immediates.
+- clang: the constraint "f", the names fp0 to fp7, and -m68882.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/include/clang/Options/Options.td        |   1 +
+ clang/lib/Basic/Targets/M68k.cpp              |   6 +
+ clang/lib/Basic/Targets/M68k.h                |   7 +
+ clang/test/CodeGen/M68k/fpu.c                 |  24 +
+ clang/test/Driver/m68k-features.cpp           |   3 +
+ .../Target/M68k/AsmParser/M68kAsmParser.cpp   |  74 +-
+ .../lib/Target/M68k/AsmParser/M68kEncoder.cpp | 304 ++++++-
+ llvm/lib/Target/M68k/AsmParser/M68kEncoder.h  |  10 +-
+ .../M68k/Disassembler/M68kDisassembler.cpp    |  10 +-
+ llvm/lib/Target/M68k/M68kCallingConv.td       |  10 +-
+ llvm/lib/Target/M68k/M68kExpandPseudo.cpp     |  32 +
+ llvm/lib/Target/M68k/M68kFrameLowering.cpp    | 177 +++--
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     | 439 ++++++++---
+ llvm/lib/Target/M68k/M68kISelLowering.h       |  19 +
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   |   2 +
+ llvm/lib/Target/M68k/M68kInstrData.td         |  33 -
+ llvm/lib/Target/M68k/M68kInstrFPU.td          | 745 ++++++++++++++++++
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        |  86 +-
+ llvm/lib/Target/M68k/M68kInstrInfo.h          |  79 ++
+ llvm/lib/Target/M68k/M68kInstrInfo.td         |   1 +
+ llvm/lib/Target/M68k/M68kMachineFunction.h    |   8 +
+ llvm/lib/Target/M68k/M68kRegisterInfo.cpp     |   8 +-
+ llvm/lib/Target/M68k/M68kRegisterInfo.td      |   8 +-
+ llvm/lib/Target/M68k/M68kSubtarget.h          |   2 +
+ .../M68k/MCTargetDesc/M68kAsmBackend.cpp      |  18 +
+ .../Target/M68k/MCTargetDesc/M68kBaseInfo.h   |   2 +-
+ .../M68k/MCTargetDesc/M68kInstPrinter.cpp     |  51 ++
+ .../M68k/MCTargetDesc/M68kInstPrinter.h       |   5 +
+ llvm/test/CodeGen/M68k/fpu-flags.ll           |  24 +
+ llvm/test/CodeGen/M68k/fpu-interrupt.ll       |  44 ++
+ llvm/test/CodeGen/M68k/fpu-library.ll         |  63 ++
+ llvm/test/CodeGen/M68k/fpu-spill.ll           |  11 +
+ llvm/test/CodeGen/M68k/fpu.ll                 | 506 ++++++++++++
+ llvm/test/MC/Disassembler/M68k/fp-data.txt    |  26 +
+ llvm/test/MC/M68k/fpu-invalid.s               |  20 +
+ llvm/test/MC/M68k/fpu-operands.s              |  45 ++
+ 36 files changed, 2646 insertions(+), 257 deletions(-)
+ create mode 100644 clang/test/CodeGen/M68k/fpu.c
+ create mode 100644 llvm/lib/Target/M68k/M68kInstrFPU.td
+ create mode 100644 llvm/test/CodeGen/M68k/fpu-flags.ll
+ create mode 100644 llvm/test/CodeGen/M68k/fpu-interrupt.ll
+ create mode 100644 llvm/test/CodeGen/M68k/fpu-library.ll
+ create mode 100644 llvm/test/CodeGen/M68k/fpu-spill.ll
+ create mode 100644 llvm/test/CodeGen/M68k/fpu.ll
+ create mode 100644 llvm/test/MC/M68k/fpu-invalid.s
+ create mode 100644 llvm/test/MC/M68k/fpu-operands.s
+
+diff --git a/clang/include/clang/Options/Options.td b/clang/include/clang/Options/Options.td
+index a7b94639e..0f500d85c 100644
+--- a/clang/include/clang/Options/Options.td
++++ b/clang/include/clang/Options/Options.td
+@@ -7165,6 +7165,7 @@ def m68040 : Flag<["-"], "m68040">, Group<m_m68k_Features_Group>;
+ def m68060 : Flag<["-"], "m68060">, Group<m_m68k_Features_Group>;
+ 
+ def m68881 : Flag<["-"], "m68881">, Group<m_m68k_Features_Group>;
++def m68882 : Flag<["-"], "m68882">, Group<m_m68k_Features_Group>, Alias<m68881>;
+ 
+ foreach i = {0-6} in
+   def ffixed_a#i : Flag<["-"], "ffixed-a"#i>, Group<m_m68k_Features_Group>,
+diff --git a/clang/lib/Basic/Targets/M68k.cpp b/clang/lib/Basic/Targets/M68k.cpp
+index e509e3c30..350e400ba 100644
+--- a/clang/lib/Basic/Targets/M68k.cpp
++++ b/clang/lib/Basic/Targets/M68k.cpp
+@@ -117,6 +117,7 @@ bool M68kTargetInfo::hasFeature(StringRef Feature) const {
+ const char *const M68kTargetInfo::GCCRegNames[] = {
+     "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+     "a0", "a1", "a2", "a3", "a4", "a5", "a6", "sp",
++    "fp0", "fp1", "fp2", "fp3", "fp4", "fp5", "fp6", "fp7",
+     "pc"};
+ 
+ ArrayRef<const char *> M68kTargetInfo::getGCCRegNames() const {
+@@ -140,6 +141,11 @@ bool M68kTargetInfo::validateAsmConstraint(
+   case 'd': // data register
+     info.setAllowsRegister();
+     return true;
++  case 'f': // floating point register
++    if (!hasFeature("isa-68881"))
++      return false;
++    info.setAllowsRegister();
++    return true;
+   case 'I': // constant integer in the range [1,8]
+     info.setRequiresImmediate(1, 8);
+     return true;
+diff --git a/clang/lib/Basic/Targets/M68k.h b/clang/lib/Basic/Targets/M68k.h
+index 19c1322e8..89e32974e 100644
+--- a/clang/lib/Basic/Targets/M68k.h
++++ b/clang/lib/Basic/Targets/M68k.h
+@@ -71,6 +71,13 @@ public:
+ 
+   bool hasSjLjLowering() const override { return true; }
+ 
++  LangOptions::FPEvalMethodKind getFPEvalMethod() const override {
++    // Before the 68040 the registers keep results with 80 bits.
++    return hasFeature("isa-68881") && CPU < CK_68040
++               ? LangOptions::FPEvalMethodKind::FEM_Extended
++               : LangOptions::FPEvalMethodKind::FEM_Source;
++  }
++
+   std::pair<unsigned, unsigned> hardwareInterferenceSizes() const override {
+     return std::make_pair(32, 32);
+   }
+diff --git a/clang/test/CodeGen/M68k/fpu.c b/clang/test/CodeGen/M68k/fpu.c
+new file mode 100644
+index 000000000..dd8b58fb0
+--- /dev/null
++++ b/clang/test/CodeGen/M68k/fpu.c
+@@ -0,0 +1,24 @@
++// RUN: %clang_cc1 -triple m68k -target-cpu M68000 -target-feature +isa-68881 -emit-llvm %s -o - | FileCheck %s --check-prefixes=CHECK,EXT
++// RUN: %clang_cc1 -triple m68k -target-cpu M68020 -target-feature +isa-68881 -emit-llvm %s -o - | FileCheck %s --check-prefixes=CHECK,EXT
++// RUN: %clang_cc1 -triple m68k -target-cpu M68040 -target-feature +isa-68882 -emit-llvm %s -o - | FileCheck %s --check-prefixes=CHECK,SRC
++// RUN: %clang_cc1 -triple m68k -target-cpu M68000 -verify=nofpu -fsyntax-only %s
++
++// The 68881 calculates with 80 bits, the 68040 rounds every result.
++// EXT: @eval ={{.*}} global i32 2
++// SRC: @eval ={{.*}} global i32 0
++int eval = __FLT_EVAL_METHOD__;
++
++// CHECK-LABEL: @constraint
++// CHECK: call double asm "fsin.x $1,$0", "=f,f"(double
++double constraint(double a) {
++  double r;
++  asm("fsin.x %1,%0" : "=f"(r) : "f"(a)); // nofpu-error {{invalid output constraint '=f' in asm}}
++  return r;
++}
++
++// CHECK-LABEL: @names
++// CHECK: "{fp2},~{fp0},~{fp7}"
++void names(double a) {
++  register double r asm("fp2") = a;
++  asm("" : : "f"(r) : "fp0", "fp7"); // nofpu-error {{invalid input constraint 'f' in asm}}
++}
+diff --git a/clang/test/Driver/m68k-features.cpp b/clang/test/Driver/m68k-features.cpp
+index 56033bf0f..800635df4 100644
+--- a/clang/test/Driver/m68k-features.cpp
++++ b/clang/test/Driver/m68k-features.cpp
+@@ -64,6 +64,9 @@
+ // RUN: %clang --target=m68k -m68000 -m68881 -### %s 2> %t
+ // RUN: FileCheck --check-prefix=CHECK-MX881 < %t %s
+ 
++// RUN: %clang --target=m68k -m68000 -m68882 -### %s 2> %t
++// RUN: FileCheck --check-prefix=CHECK-MX881 < %t %s
++
+ // RUN: %clang --target=m68k -m68010 -mhard-float -### %s 2> %t
+ // RUN: FileCheck --check-prefix=CHECK-MX881 < %t %s
+ // RUN: %clang --target=m68k -m68010 -m68881 -### %s 2> %t
+diff --git a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+index f9caa9748..1121ce200 100644
+--- a/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
++++ b/llvm/lib/Target/M68k/AsmParser/M68kAsmParser.cpp
+@@ -132,11 +132,15 @@ struct M68kMemOp {
+   uint16_t RegMask;
+   uint8_t AtLeast68020 : 1;
+   uint8_t AbsSize; // 2 or 4 for an address with a suffix
++  // The registers in RegMask: %d0 to %sp, %fp0 to %fp7, or the control
++  // registers of the FPU like in M68kEncoder
++  enum class MaskKind : uint8_t { Integer, FPData, FPControl } RegMaskKind;
+ 
+   M68kMemOp() : M68kMemOp(Kind::Addr) {}
+   M68kMemOp(Kind Op)
+       : Op(Op), OuterDisp(nullptr), InnerDisp(nullptr), Scale(1), Expr(nullptr),
+-        RegMask(0), AtLeast68020(0), AbsSize(0) {}
++        RegMask(0), AtLeast68020(0), AbsSize(0),
++        RegMaskKind(MaskKind::Integer) {}
+ 
+   void print(raw_ostream &OS) const;
+ };
+@@ -353,6 +357,11 @@ void M68kOperand::addExpr(MCInst &Inst, const MCExpr *Expr) {
+   Inst.addOperand(MCOperand::createExpr(Expr));
+ }
+ 
++/// The bit of a control register of the FPU in FMOVEM.L, or 0
++static unsigned getFPControlMask(MCRegister Reg) {
++  return Reg == M68k::FPC ? 4 : Reg == M68k::FPS ? 2 : Reg == M68k::FPIAR ? 1 : 0;
++}
++
+ std::optional<M68kEncoder::Operand> M68kOperand::getEncoderOperand() const {
+   using Operand = M68kEncoder::Operand;
+   Operand Result;
+@@ -370,7 +379,11 @@ std::optional<M68kEncoder::Operand> M68kOperand::getEncoderOperand() const {
+   if (Kind != KindTy::MemOp)
+     return std::nullopt;
+   if (MemOp.Op == M68kMemOp::Kind::RegMask) {
+-    Result.Kind = Operand::Mask;
++    Result.Kind = MemOp.RegMaskKind == M68kMemOp::MaskKind::Integer
++                      ? Operand::Mask
++                  : MemOp.RegMaskKind == M68kMemOp::MaskKind::FPData
++                      ? Operand::FPMask
++                      : Operand::FPControl;
+     Result.Mask16 = MemOp.RegMask;
+     return Result;
+   }
+@@ -389,6 +402,21 @@ std::optional<M68kEncoder::Operand> M68kOperand::getEncoderOperand() const {
+     Result.Kind = Operand::SR;
+     return Result;
+   }
++  if (MemOp.Op == M68kMemOp::Kind::Reg) {
++    if (unsigned Mask = getFPControlMask(MemOp.OuterReg)) {
++      Result.Kind = Operand::FPControl;
++      Result.Mask16 = Mask;
++      return Result;
++    }
++    unsigned Index = getRegisterIndex(MemOp.OuterReg);
++    if (Index >= 16 && Index < 24) {
++      Result.Kind = Operand::FPReg;
++      Result.Reg = Index - 16;
++      if (MemOp.InnerReg)
++        Result.Reg2 = getRegisterIndex(MemOp.InnerReg) - 16;
++      return Result;
++    }
++  }
+   bool IsPC = MemOp.OuterReg == M68k::PC;
+   unsigned Reg = IsPC ? 8 : getRegisterIndex(MemOp.OuterReg);
+   if (Reg >= 16)
+@@ -441,7 +469,8 @@ std::optional<M68kEncoder::Operand> M68kOperand::getEncoderOperand() const {
+ 
+ // Reg
+ bool M68kOperand::isReg() const {
+-  return Kind == KindTy::MemOp && MemOp.Op == M68kMemOp::Kind::Reg;
++  // Not a pair of FSINCOS
++  return Kind == KindTy::MemOp && MemOp.Op == M68kMemOp::Kind::Reg && !MemOp.InnerReg;
+ }
+ 
+ MCRegister M68kOperand::getReg() const {
+@@ -515,7 +544,7 @@ bool M68kOperand::isMoveMask() const {
+     return false;
+ 
+   if (MemOp.Op == M68kMemOp::Kind::RegMask)
+-    return true;
++    return MemOp.RegMaskKind == M68kMemOp::MaskKind::Integer;
+ 
+   if (MemOp.Op != M68kMemOp::Kind::Reg)
+     return false;
+@@ -1188,6 +1217,16 @@ ParseStatus M68kAsmParser::parseRegOrMoveMask(OperandVector &Operands) {
+   SMLoc Start = getLexer().getLoc();
+   M68kMemOp MemOp(M68kMemOp::Kind::RegMask);
+   MemOp.RegMask = 0;
++  using MaskKind = M68kMemOp::MaskKind;
++  // The group of a register and its number there
++  auto GetNumber = [](MCRegister Reg) -> std::pair<MaskKind, unsigned> {
++    if (unsigned Mask = getFPControlMask(Reg))
++      return {MaskKind::FPControl, Log2_32(Mask)};
++    unsigned Index = getRegisterIndex(Reg);
++    if (Index >= 16 && Index < 24)
++      return {MaskKind::FPData, Index - 16};
++    return {MaskKind::Integer, Index};
++  };
+ 
+   for (;;) {
+     bool IsFirstRegister =
+@@ -1207,8 +1246,10 @@ ParseStatus M68kAsmParser::parseRegOrMoveMask(OperandVector &Operands) {
+         return Error(getLexer().getLoc(), "expected end register");
+     }
+ 
+-    unsigned FirstRegisterIndex = getRegisterIndex(FirstRegister);
+-    unsigned LastRegisterIndex = getRegisterIndex(LastRegister);
++    auto [RegisterKind, FirstRegisterIndex] = GetNumber(FirstRegister);
++    auto [LastRegisterKind, LastRegisterIndex] = GetNumber(LastRegister);
++    if (RegisterKind != LastRegisterKind)
++      return Error(getLexer().getLoc(), "expected end register");
+ 
+     uint16_t NumNewBits = LastRegisterIndex - FirstRegisterIndex + 1;
+     uint16_t NewMaskBits = ((1 << NumNewBits) - 1) << FirstRegisterIndex;
+@@ -1218,12 +1259,26 @@ ParseStatus M68kAsmParser::parseRegOrMoveMask(OperandVector &Operands) {
+       // so that it matches more operands.
+       MemOp.Op = M68kMemOp::Kind::Reg;
+       MemOp.OuterReg = FirstRegister;
++      MemOp.RegMaskKind = RegisterKind;
++      // The two results of FSINCOS
++      if (RegisterKind == MaskKind::FPData &&
++          parseOptionalToken(AsmToken::Colon)) {
++        if (!parseRegister(MemOp.InnerReg).isSuccess() ||
++            GetNumber(MemOp.InnerReg).first != MaskKind::FPData)
++          return Error(getLexer().getLoc(), "expected register");
++        break;
++      }
+     } else {
++      if (IsFirstRegister)
++        MemOp.RegMaskKind = RegisterKind;
++      else if (MemOp.RegMaskKind != RegisterKind)
++        return Error(getLexer().getLoc(), "different kinds of registers");
++
+       if (MemOp.Op == M68kMemOp::Kind::Reg) {
+         // This is the second register being specified - expand the Reg operand
+         // into a mask first.
+         MemOp.Op = M68kMemOp::Kind::RegMask;
+-        MemOp.RegMask = 1 << getRegisterIndex(MemOp.OuterReg);
++        MemOp.RegMask = 1 << GetNumber(MemOp.OuterReg).second;
+ 
+         if (MemOp.RegMask == 0)
+           return Error(getLexer().getLoc(),
+@@ -1384,6 +1439,11 @@ bool M68kAsmParser::encode(const OperandVector &Operands, MCInst &Inst) const {
+       return false;
+     Ops.push_back(*Converted);
+   }
++  if (STI->hasFeature(M68k::FeatureISA881) &&
++      M68kEncoder::encodeFPU(Mnemonic, Ops, STI->hasFeature(M68k::FeatureISA20),
++                             STI->hasFeature(M68k::FeatureISA40), Inst))
++    return true;
++  Inst.clear();
+   return M68kEncoder::encode(Mnemonic, Ops, STI->hasFeature(M68k::FeatureISA10),
+                              STI->hasFeature(M68k::FeatureISA20), Inst);
+ }
+diff --git a/llvm/lib/Target/M68k/AsmParser/M68kEncoder.cpp b/llvm/lib/Target/M68k/AsmParser/M68kEncoder.cpp
+index 2032093df..c7c643010 100644
+--- a/llvm/lib/Target/M68k/AsmParser/M68kEncoder.cpp
++++ b/llvm/lib/Target/M68k/AsmParser/M68kEncoder.cpp
+@@ -81,6 +81,112 @@ static std::optional<StringRef> getSizes(StringRef Name) {
+   return std::nullopt;
+ }
+ 
++namespace {
++struct FPUInstruction {
++  int Opcode;   // The low 7 bits of the second word
++  bool IsUnary; // One operand can stand for both.
++  bool HasRounding;
++};
++} // end anonymous namespace
++
++static std::optional<FPUInstruction> getFPUInstruction(StringRef Name) {
++  int Code = StringSwitch<int>(Name)
++                 .Case("fmove", 0x00)
++                 .Case("fint", 0x01)
++                 .Case("fsinh", 0x02)
++                 .Case("fintrz", 0x03)
++                 .Case("fsqrt", 0x04)
++                 .Case("flognp1", 0x06)
++                 .Case("fetoxm1", 0x08)
++                 .Case("ftanh", 0x09)
++                 .Case("fatan", 0x0a)
++                 .Case("fasin", 0x0c)
++                 .Case("fatanh", 0x0d)
++                 .Case("fsin", 0x0e)
++                 .Case("ftan", 0x0f)
++                 .Case("fetox", 0x10)
++                 .Case("ftwotox", 0x11)
++                 .Case("ftentox", 0x12)
++                 .Case("flogn", 0x14)
++                 .Case("flog10", 0x15)
++                 .Case("flog2", 0x16)
++                 .Case("fabs", 0x18)
++                 .Case("fcosh", 0x19)
++                 .Case("fneg", 0x1a)
++                 .Case("facos", 0x1c)
++                 .Case("fcos", 0x1d)
++                 .Case("fgetexp", 0x1e)
++                 .Case("fgetman", 0x1f)
++                 .Case("fdiv", 0x20)
++                 .Case("fmod", 0x21)
++                 .Case("fadd", 0x22)
++                 .Case("fmul", 0x23)
++                 .Case("fsgldiv", 0x24)
++                 .Case("frem", 0x25)
++                 .Case("fscale", 0x26)
++                 .Case("fsglmul", 0x27)
++                 .Case("fsub", 0x28)
++                 .Case("fsincos", 0x30)
++                 .Case("fcmp", 0x38)
++                 .Case("ftst", 0x3a)
++                 .Case("fsmove", 0x40)
++                 .Case("fssqrt", 0x41)
++                 .Case("fdmove", 0x44)
++                 .Case("fdsqrt", 0x45)
++                 .Case("fsabs", 0x58)
++                 .Case("fsneg", 0x5a)
++                 .Case("fdabs", 0x5c)
++                 .Case("fdneg", 0x5e)
++                 .Case("fsdiv", 0x60)
++                 .Case("fsadd", 0x62)
++                 .Case("fsmul", 0x63)
++                 .Case("fddiv", 0x64)
++                 .Case("fdadd", 0x66)
++                 .Case("fdmul", 0x67)
++                 .Case("fssub", 0x68)
++                 .Case("fdsub", 0x6c)
++                 .Default(-1);
++  if (Code < 0)
++    return std::nullopt;
++  bool IsMove = (Code & 0x3b) == 0;
++  bool HasRounding = Code >= 0x40;
++  return FPUInstruction{Code,
++                        !IsMove && (HasRounding ? Code < 0x60 : Code < 0x20),
++                        HasRounding};
++}
++
++/// The number of a condition of the FPU.
++static std::optional<unsigned> getFPUCondition(StringRef Name) {
++  static const char *const Names[] = {
++      "f",  "eq",  "ogt", "oge", "olt", "ole", "ogl", "or",
++      "un", "ueq", "ugt", "uge", "ult", "ule", "ne",  "t",
++      "sf", "seq", "gt",  "ge",  "lt",  "le",  "gl",  "gle",
++      "ngle", "ngl", "nle", "nlt", "nge", "ngt", "sne", "st"};
++  for (unsigned I = 0; I != std::size(Names); ++I)
++    if (Name == Names[I])
++      return I;
++  return std::nullopt;
++}
++
++/// The sizes of an instruction of the FPU, or std::nullopt for another one.
++static std::optional<StringRef> getFPUSizes(StringRef Name) {
++  if (Name == "ftst" || getFPUInstruction(Name))
++    return StringRef("bwlsdx");
++  if (Name == "fmovem")
++    return StringRef("lx");
++  if (Name == "fmovecr")
++    return StringRef("x");
++  if (Name == "fnop" || Name == "fsave" || Name == "frestore")
++    return StringRef("-");
++  if (Name.starts_with("ftrap") && getFPUCondition(Name.drop_front(5)))
++    return StringRef("wl");
++  if (Name.starts_with("fdb") && getFPUCondition(Name.drop_front(3)))
++    return StringRef("w");
++  if (Name.starts_with("fs") && getFPUCondition(Name.drop_front(2)))
++    return StringRef("b");
++  return std::nullopt;
++}
++
+ std::string M68kEncoder::normalizeMnemonic(StringRef Name) {
+   std::string Lower = Name.lower();
+   StringRef Base = Lower;
+@@ -105,12 +211,15 @@ std::string M68kEncoder::normalizeMnemonic(StringRef Name) {
+       getCondition(Base.drop_front(1)))
+     return "b" + Base.drop_front(1).str();
+ 
+-  if (Base.contains('.') || getSizes(Base))
++  if (Base.contains('.') || getSizes(Base) || getFPUSizes(Base))
+     return Lower;
+   std::optional<StringRef> Sizes;
+   if (!Base.empty() && (Sizes = getSizes(Base.drop_back())) && *Sizes != "-" &&
+       Sizes->contains(Base.back()))
+     return (Base.drop_back() + "." + Base.take_back()).str();
++  if (!Base.empty() && (Sizes = getFPUSizes(Base.drop_back())) &&
++      *Sizes != "-" && Sizes->contains(Base.back()))
++    return (Base.drop_back() + "." + Base.take_back()).str();
+   return Lower;
+ }
+ 
+@@ -169,7 +278,17 @@ class Encoder {
+ 
+   bool immediate(const Operand &Op, char S) {
+     std::optional<int64_t> Value = getConstant(Op);
+-    if (S == 'l') {
++    // The bits of a double
++    if (S == 'd') {
++      if (!Value)
++        return false;
++      for (int Shift = 48; Shift >= 0; Shift -= 16)
++        word(static_cast<uint64_t>(*Value) >> Shift);
++      return true;
++    }
++    if (S == 'x')
++      return false;
++    if (S == 'l' || S == 's') {
+       if (!Value) {
+         add(M68k::RawAbs32, 0, Op.Expr);
+         return true;
+@@ -319,12 +438,22 @@ class Encoder {
+   bool bitOperation();
+   bool branch();
+ 
++  /// The two words of an instruction of the FPU and its effective address
++  bool fpuEA(unsigned Second, const Operand &Op, char S, unsigned First = 0) {
++    word(0xf200 | First | mode(Op));
++    word(Second);
++    return extension(Op, S);
++  }
++  bool fpuMoveMultiple();
++  bool fpuControl();
++
+ public:
+   Encoder(MCInst &Inst, StringRef Name, char Size, ArrayRef<Operand> Ops,
+           bool AtLeast68010, bool AtLeast68020)
+       : Inst(Inst), Ops(Ops), AtLeast68010(AtLeast68010),
+         AtLeast68020(AtLeast68020), Name(Name), Size(Size) {}
+   bool run();
++  bool runFPU(bool AtLeast68040);
+ };
+ 
+ bool Encoder::move() {
+@@ -749,6 +878,160 @@ bool Encoder::run() {
+   return false;
+ }
+ 
++/// FMOVEM.X. The mask has bit 7 for %fp0, or bit 0 with a predecrement. A
++/// number is the mask itself.
++bool Encoder::fpuMoveMultiple() {
++  if (Ops.size() != 2)
++    return false;
++  constexpr unsigned List = D | bit(Operand::FPReg) | bit(Operand::FPMask) |
++                            bit(Operand::Imm);
++  bool ToMemory = is(Ops[0], List);
++  const Operand &Regs = Ops[!ToMemory], &Mem = Ops[ToMemory];
++  if (!is(Regs, List) ||
++      !is(Mem, ToMemory ? ControlAlterable | bit(Operand::PreDec)
++                        : Control | bit(Operand::PostInc)))
++    return false;
++  bool IsPreDec = Mem.Kind == Operand::PreDec;
++  unsigned Second = (ToMemory ? 0xe000 : 0xc000) | (IsPreDec ? 0 : 0x1000);
++  if (Regs.Kind == Operand::DReg)
++    return fpuEA(Second | 0x800 | Regs.Reg << 4, Mem, 'x');
++  if (Regs.Kind == Operand::Imm) {
++    std::optional<int64_t> Value = getConstant(Regs);
++    return Value && isUInt<8>(*Value) && fpuEA(Second | *Value, Mem, 'x');
++  }
++  uint8_t Mask = Regs.Kind == Operand::FPReg ? 1 << Regs.Reg : Regs.Mask16;
++  if (!IsPreDec)
++    Mask = reverseBits(Mask);
++  return fpuEA(Second | Mask, Mem, 'x');
++}
++
++/// FMOVE.L and FMOVEM.L with %fpcr, %fpsr and %fpiar
++bool Encoder::fpuControl() {
++  if (Ops.size() != 2 || (Size && Size != 'l'))
++    return false;
++  bool ToMemory = Ops[0].Kind == Operand::FPControl;
++  const Operand &Regs = Ops[!ToMemory], &Op = Ops[ToMemory];
++  if (Regs.Kind != Operand::FPControl)
++    return false;
++  unsigned Modes = ToMemory ? MemAlterable : MemAlterable | PCRel;
++  if (llvm::popcount(Regs.Mask16) == 1) {
++    Modes |= D;
++    if (!ToMemory)
++      Modes |= bit(Operand::Imm);
++    if (Regs.Mask16 == 1)
++      Modes |= A;
++  }
++  return is(Op, Modes) &&
++         fpuEA((ToMemory ? 0xa000 : 0x8000) | Regs.Mask16 << 10, Op, 'l');
++}
++
++bool Encoder::runFPU(bool AtLeast68040) {
++  if (Name == "fnop") {
++    word(0xf280);
++    word(0);
++    return Ops.empty();
++  }
++  if (Name == "fsave")
++    return Ops.size() == 1 &&
++           is(Ops[0], ControlAlterable | bit(Operand::PreDec)) &&
++           ea(0xf300, Ops[0], 'l');
++  if (Name == "frestore")
++    return Ops.size() == 1 && is(Ops[0], Control | bit(Operand::PostInc)) &&
++           ea(0xf340, Ops[0], 'l');
++  if (Name == "fmovecr") {
++    std::optional<int64_t> Value;
++    if (!are(bit(Operand::Imm), bit(Operand::FPReg)) ||
++        !(Value = getConstant(Ops[0])) || !isUInt<7>(*Value))
++      return false;
++    word(0xf200);
++    word(0x5c00 | Ops[1].Reg << 7 | *Value);
++    return true;
++  }
++  if (any_of(Ops, [](const Operand &Op) {
++        return Op.Kind == Operand::FPControl;
++      }))
++    return (Name == "fmove" || Name == "fmovem") && fpuControl();
++  if (Name == "fmovem")
++    return Size != 'l' && fpuMoveMultiple();
++
++  if (Name.starts_with("ftrap"))
++    if (std::optional<unsigned> CC = getFPUCondition(Name.drop_front(5))) {
++      if (Ops.size() != (Size ? 1 : 0) || (Size && !is(Ops[0], bit(Operand::Imm))))
++        return false;
++      word(!Size ? 0xf27c : Size == 'w' ? 0xf27a : 0xf27b);
++      word(*CC);
++      return !Size || immediate(Ops[0], Size);
++    }
++  if (Name.starts_with("fdb"))
++    if (std::optional<unsigned> CC = getFPUCondition(Name.drop_front(3))) {
++      if (!are(D, bit(Operand::Abs)))
++        return false;
++      word(0xf248 | Ops[0].Reg);
++      word(*CC);
++      if (getConstant(Ops[1]))
++        return displacement16(Ops[1]);
++      add(M68k::RawPCRel16, 0, Ops[1].Expr);
++      return true;
++    }
++  std::optional<FPUInstruction> Instruction = getFPUInstruction(Name);
++  if (!Instruction) {
++    std::optional<unsigned> CC;
++    return Name.starts_with("fs") &&
++           (CC = getFPUCondition(Name.drop_front(2))) && Ops.size() == 1 &&
++           is(Ops[0], DataAlterable) && fpuEA(*CC, Ops[0], 'b', 0x40);
++  }
++  if (Instruction->HasRounding && !AtLeast68040)
++    return false;
++
++  constexpr unsigned FP = bit(Operand::FPReg);
++  char S = Size ? Size : 'x';
++  auto Format = [S] {
++    return (S == 'l'   ? 0
++            : S == 's' ? 1
++            : S == 'x' ? 2
++            : S == 'w' ? 4
++            : S == 'd' ? 5
++                       : 6)
++           << 10;
++  };
++  // The registers of the integer unit have 32 bits.
++  auto Fits = [S](const Operand &Op) {
++    return Op.Kind != Operand::DReg || (S != 'd' && S != 'x');
++  };
++  if (Name == "fmove" && are(FP, DataAlterable))
++    return Fits(Ops[1]) &&
++           fpuEA(0x6000 | Format() | Ops[0].Reg << 7, Ops[1], S);
++
++  unsigned Second = Instruction->Opcode;
++  if (Name == "ftst") {
++    if (Ops.size() != 1)
++      return false;
++  } else if (Name == "fsincos") {
++    // FSINCOS <ea>, %fpc:%fps
++    if (Ops.size() != 2 || Ops[1].Kind != Operand::FPReg || Ops[1].Reg2 > 7)
++      return false;
++    Second |= Ops[1].Reg | Ops[1].Reg2 << 7;
++  } else if (Ops.size() == 1 && Instruction->IsUnary && is(Ops[0], FP)) {
++    Second |= Ops[0].Reg << 7;
++  } else if (Ops.size() == 2 && Ops[1].Kind == Operand::FPReg) {
++    Second |= Ops[1].Reg << 7;
++  } else {
++    return false;
++  }
++  if (Name != "fsincos" &&
++      any_of(Ops, [](const Operand &Op) { return Op.Reg2 != 8; }))
++    return false;
++  if (Ops[0].Kind == Operand::FPReg) {
++    if (S != 'x' || Ops[0].Reg2 != 8)
++      return false;
++    word(0xf200);
++    word(Second | Ops[0].Reg << 10);
++    return true;
++  }
++  return is(Ops[0], Data) && Fits(Ops[0]) &&
++         fpuEA(0x4000 | Format() | Second, Ops[0], S);
++}
++
+ } // end anonymous namespace
+ 
+ bool M68kEncoder::isKnown(StringRef Mnemonic) {
+@@ -775,3 +1058,20 @@ bool M68kEncoder::encode(StringRef Mnemonic, ArrayRef<Operand> Ops,
+   Inst.setOpcode(M68k::RAW);
+   return true;
+ }
++
++bool M68kEncoder::encodeFPU(StringRef Mnemonic, ArrayRef<Operand> Ops,
++                            bool AtLeast68020, bool AtLeast68040,
++                            MCInst &Inst) {
++  auto [Name, SizeName] = Mnemonic.split('.');
++  std::optional<StringRef> Sizes = getFPUSizes(Name);
++  if (!Sizes || SizeName.size() > 1 || Mnemonic.ends_with("."))
++    return false;
++  if (!SizeName.empty() && (*Sizes == "-" || !Sizes->contains(SizeName)))
++    return false;
++  char Size = SizeName.empty() ? 0 : SizeName[0];
++  if (!Encoder(Inst, Name, Size, Ops, /*AtLeast68010=*/true, AtLeast68020)
++           .runFPU(AtLeast68040))
++    return false;
++  Inst.setOpcode(M68k::RAW);
++  return true;
++}
+diff --git a/llvm/lib/Target/M68k/AsmParser/M68kEncoder.h b/llvm/lib/Target/M68k/AsmParser/M68kEncoder.h
+index 2713ebe21..81acb727e 100644
+--- a/llvm/lib/Target/M68k/AsmParser/M68kEncoder.h
++++ b/llvm/lib/Target/M68k/AsmParser/M68kEncoder.h
+@@ -45,9 +45,13 @@ struct Operand {
+     Mask,
+     CCR,
+     SR,
+-    USP
++    USP,
++    FPReg,     // Reg and, for FSINCOS, Reg2
++    FPMask,    // Mask16: bit 0 is %fp0
++    FPControl, // Mask16: 4 is %fpcr, 2 is %fpsr, 1 is %fpiar
+   } Kind;
+   unsigned Reg = 0;             // 0 to 7
++  unsigned Reg2 = 8;            // The second register of a pair, or 8
+   const MCExpr *Expr = nullptr; // Immediate, displacement or address
+   unsigned AbsSize = 0;         // 2 or 4 if there is a suffix .w or .l
+   unsigned IndexReg = 0;        // 0 to 15
+@@ -68,6 +72,10 @@ bool isKnown(StringRef Mnemonic);
+ bool encode(StringRef Mnemonic, ArrayRef<Operand> Ops, bool AtLeast68010,
+             bool AtLeast68020, MCInst &Inst);
+ 
++/// The same for the instructions of the FPU.
++bool encodeFPU(StringRef Mnemonic, ArrayRef<Operand> Ops, bool AtLeast68020,
++               bool AtLeast68040, MCInst &Inst);
++
+ } // namespace M68kEncoder
+ } // namespace llvm
+ 
+diff --git a/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp b/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
+index a9f72c95d..11fc61c03 100644
+--- a/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
++++ b/llvm/lib/Target/M68k/Disassembler/M68kDisassembler.cpp
+@@ -43,7 +43,7 @@ static const unsigned RegisterDecode[] = {
+ 
+ static DecodeStatus DecodeRegisterClass(MCInst &Inst, uint64_t RegNo,
+                                         uint64_t Address, const void *Decoder) {
+-  if (RegNo >= 24)
++  if (RegNo >= std::size(RegisterDecode))
+     return DecodeStatus::Fail;
+   Inst.addOperand(MCOperand::createReg(RegisterDecode[RegNo]));
+   return DecodeStatus::Success;
+@@ -125,6 +125,12 @@ static DecodeStatus DecodeImm32(MCInst &Inst, uint64_t Imm, uint64_t Address,
+   return DecodeStatus::Success;
+ }
+ 
++static DecodeStatus DecodeImm64(MCInst &Inst, uint64_t Imm, uint64_t Address,
++                                const void *Decoder) {
++  Inst.addOperand(MCOperand::createImm(M68k::swapWord<uint64_t>(Imm)));
++  return DecodeStatus::Success;
++}
++
+ static DecodeStatus DecodeScale(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                                 const void *Decoder) {
+   assert(isUInt<2>(Imm));
+@@ -288,7 +294,7 @@ DecodeStatus M68kDisassembler::decode(MCInst &Instr, uint64_t &Size,
+   // If we don't do this, disassembler may generate result even
+   // the encoding is invalid. We need to let it fail correctly.
+   Size = 2;
+-  Result = decodeInstruction(DecoderTable80, Instr, Insn, Address, this, STI,
++  Result = decodeInstruction(DecoderTable96, Instr, Insn, Address, this, STI,
+                              MakeUp);
+   if (Truncated)
+     return MCDisassembler::Fail;
+diff --git a/llvm/lib/Target/M68k/M68kCallingConv.td b/llvm/lib/Target/M68k/M68kCallingConv.td
+index cb66635ea..838090870 100644
+--- a/llvm/lib/Target/M68k/M68kCallingConv.td
++++ b/llvm/lib/Target/M68k/M68kCallingConv.td
+@@ -29,6 +29,7 @@ def RetCC_M68k_C : CallingConv<[
+   CCIfType<[i8],   CCAssignToReg<[BD0, BD1]>>,
+   CCIfType<[i16],  CCAssignToReg<[WD0, WD1]>>,
+   CCIfType<[i32],  CCAssignToReg<[D0, D1]>>,
++  CCIfType<[f32, f64], CCAssignToReg<[FP0]>>
+ ]>;
+ 
+ /// M68k fastcc return convention.
+@@ -41,6 +42,7 @@ def RetCC_M68k_Fast : CallingConv<[
+   CCIfType<[i8],   CCAssignToReg<[BD0, BD1]>>,
+   CCIfType<[i16],  CCAssignToReg<[WD0, WD1, WA0, WA1]>>,
+   CCIfType<[i32],  CCAssignToReg<[D0, D1, A0, A1]>>,
++  CCIfType<[f32, f64], CCAssignToReg<[FP0, FP1]>>
+ ]>;
+ 
+ /// This is the root return-value convention for the M68k backend.
+@@ -61,7 +63,8 @@ def CC_M68k_Common : CallingConv<[
+ 
+   /// Integer values get stored in stack slots that are 4 bytes in
+   /// size and 4-byte aligned.
+-  CCIfType<[i32],  CCAssignToStack<4, 4>>
++  CCIfType<[i32, f32], CCAssignToStack<4, 4>>,
++  CCIfType<[f64],  CCAssignToStack<8, 4>>
+ ]>;
+ 
+ def CC_M68k_Fast : CallingConv<[
+@@ -115,3 +118,8 @@ def CSR_STD : CalleeSavedRegs<(add D2, D3, D4, D5, D6, D7,
+ // An interrupt handler must not change any register.
+ def CSR_Interrupt : CalleeSavedRegs<(add CSR_STD, D0, D1, A0, A1)>;
+ 
++// The same with an FPU
++def CSR_FPU : CalleeSavedRegs<(add CSR_STD, (sequence "FP%u", 2, 7))>;
++def CSR_Interrupt_FPU
++    : CalleeSavedRegs<(add CSR_Interrupt, (sequence "FP%u", 0, 7))>;
++
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index 558624e2f..f1789e103 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -232,6 +232,38 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+   case M68k::MOVM64mp_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM32mp), /*IsRM=*/true);
+ 
++  case M68k::FROUND64_P:
++    BuildMI(MBB, MI, DL, TII->get(M68k::FST64d_e))
++        .addReg(M68k::SP)
++        .add(MI.getOperand(1));
++    BuildMI(MBB, MI, DL, TII->get(M68k::FLD64d_o), MI.getOperand(0).getReg())
++        .addReg(M68k::SP);
++    MI.eraseFromParent();
++    return true;
++  case M68k::FMOVM32pm_P:
++  case M68k::FMOVM64pm_P:
++  case M68k::FMOVM80pm_P:
++    BuildMI(MBB, MI, DL, TII->get(M68k::FMOVM80pm))
++        .add(MI.getOperand(0))
++        .add(MI.getOperand(1))
++        .addImm(0x80 >> TRI->getEncodingValue(MI.getOperand(2).getReg()))
++        .addReg(MI.getOperand(2).getReg(),
++                RegState::Implicit | getKillRegState(MI.getOperand(2).isKill()))
++        .cloneMemRefs(MI);
++    MI.eraseFromParent();
++    return true;
++  case M68k::FMOVM32mp_P:
++  case M68k::FMOVM64mp_P:
++  case M68k::FMOVM80mp_P:
++    BuildMI(MBB, MI, DL, TII->get(M68k::FMOVM80mp))
++        .addImm(0x80 >> TRI->getEncodingValue(MI.getOperand(0).getReg()))
++        .add(MI.getOperand(1))
++        .add(MI.getOperand(2))
++        .addReg(MI.getOperand(0).getReg(), RegState::ImplicitDefine)
++        .cloneMemRefs(MI);
++    MI.eraseFromParent();
++    return true;
++
+   case M68k::CMP32xr:
+     MI.setDesc(TII->get(
+         M68k::DR32RegClass.contains(MI.getOperand(1).getReg()) ? M68k::CMP32dr
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+index 3e8a9ff51..3ddf30261 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -501,20 +501,27 @@ void M68kFrameLowering::emitPrologueCalleeSavedFrameMoves(
+   MachineFrameInfo &MFI = MF.getFrameInfo();
+   const MCRegisterInfo *MRI = MF.getContext().getRegisterInfo();
+ 
+-  // MOVEM puts the registers in its own order, the first one at the lowest
+-  // address, whatever their frame indices are.
+-  SmallVector<std::pair<unsigned, MCRegister>, 16> Regs;
+-  int64_t Offset = 0;
+-  for (const auto &I : MFI.getCalleeSavedInfo()) {
+-    Regs.emplace_back(TRI->getSpillRegisterOrder(I.getReg()), I.getReg());
+-    Offset = std::min(Offset, MFI.getObjectOffset(I.getFrameIdx()));
+-  }
+-  llvm::sort(Regs);
+-  for (auto [Order, Reg] : Regs) {
+-    BuildCFI(MBB, MBBI, DL,
+-             MCCFIInstruction::createOffset(
+-                 nullptr, MRI->getDwarfRegNum(Reg, true), Offset));
+-    Offset += SlotSize;
++  // MOVEM and FMOVEM put the registers in their own order, the first one at the
++  // lowest address, whatever their frame indices are.
++  for (bool IsFP : {false, true}) {
++    SmallVector<std::pair<unsigned, MCRegister>, 16> Regs;
++    int64_t Offset = 0;
++    for (const auto &I : MFI.getCalleeSavedInfo()) {
++      MCRegister Reg = I.getReg();
++      if (M68k::FPDR80RegClass.contains(Reg) != IsFP)
++        continue;
++      Regs.emplace_back(IsFP ? TRI->getEncodingValue(Reg)
++                             : TRI->getSpillRegisterOrder(Reg),
++                        Reg);
++      Offset = std::min(Offset, MFI.getObjectOffset(I.getFrameIdx()));
++    }
++    llvm::sort(Regs);
++    for (auto [Order, Reg] : Regs) {
++      BuildCFI(MBB, MBBI, DL,
++               MCCFIInstruction::createOffset(
++                   nullptr, MRI->getDwarfRegNum(Reg, true), Offset));
++      Offset += IsFP ? 12 : SlotSize;
++    }
+   }
+ }
+ 
+@@ -677,7 +684,9 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+   if (TRI->hasBasePointer(MF)) {
+     // The old value must be saved first. The frame pointer is used for that.
+     while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
+-           MBBI->getOpcode() == M68k::MOVM32pm)
++           (MBBI->getOpcode() == M68k::MOVM32pm ||
++            MBBI->getOpcode() == M68k::FMOVM80pm ||
++            MBBI->getOpcode() == M68k::FMOVMCRpm))
+       ++MBBI;
+     // Update the base pointer with the current stack pointer.
+     BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aa), BasePtr)
+@@ -707,7 +716,9 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
+ 
+     // Emit DWARF info specifying the offsets of the callee-saved registers.
+     while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
+-           MBBI->getOpcode() == M68k::MOVM32pm)
++           (MBBI->getOpcode() == M68k::MOVM32pm ||
++            MBBI->getOpcode() == M68k::FMOVM80pm ||
++            MBBI->getOpcode() == M68k::FMOVMCRpm))
+       ++MBBI;
+     emitPrologueCalleeSavedFrameMoves(MBB, MBBI, DL);
+   }
+@@ -909,69 +920,107 @@ bool M68kFrameLowering::assignCalleeSavedSpillSlots(
+     }
+   }
+ 
++  // An interrupt can happen between a comparison and its branch, so a handler
++  // that uses the FPU has to preserve the condition.
++  if (MF.getFunction().getCallingConv() == CallingConv::M68k_INTR &&
++      any_of(CSI, [](const CalleeSavedInfo &Info) {
++        return M68k::FPDR80RegClass.contains(Info.getReg());
++      }))
++    M68kFI->setFPControlFrameIndex(MFI.CreateSpillStackObject(12, Align(4)));
++
+   // The rest is fine
+   return false;
+ }
+ 
++/// The masks of MOVEM and FMOVEM for the saved registers, and the slots with the
++/// lowest addresses.
++namespace {
++struct SavedRegisters {
++  unsigned Mask = 0, FPMask = 0;
++  int FI = 0, FPFI = 0;
++
++  SavedRegisters(ArrayRef<CalleeSavedInfo> CSI, const M68kRegisterInfo &TRI) {
++    for (const auto &Info : CSI) {
++      MCRegister Reg = Info.getReg();
++      if (M68k::FPDR80RegClass.contains(Reg)) {
++        FPFI = std::max(FPFI, Info.getFrameIdx());
++        FPMask |= 0x80 >> TRI.getEncodingValue(Reg);
++      } else {
++        FI = std::max(FI, Info.getFrameIdx());
++        Mask |= 1 << TRI.getSpillRegisterOrder(Reg);
++      }
++    }
++  }
++};
++} // namespace
++
+ bool M68kFrameLowering::spillCalleeSavedRegisters(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+     ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+-  auto &MRI = *static_cast<const M68kRegisterInfo *>(TRI);
+   auto DL = MBB.findDebugLoc(MI);
+-
+-  int FI = 0;
+-  unsigned Mask = 0;
+-  for (const auto &Info : CSI) {
+-    FI = std::max(FI, Info.getFrameIdx());
+-    MCRegister Reg = Info.getReg();
+-    unsigned Shift = MRI.getSpillRegisterOrder(Reg);
+-    Mask |= 1 << Shift;
+-  }
+-
+-  auto I =
+-      M68k::addFrameReference(BuildMI(MBB, MI, DL, TII.get(M68k::MOVM32pm)), FI)
+-          .addImm(Mask)
+-          .setMIFlag(MachineInstr::FrameSetup);
+-
+-  // Append implicit registers and mem locations
+-  const MachineFunction &MF = *MBB.getParent();
+-  const MachineRegisterInfo &RI = MF.getRegInfo();
+-  for (const auto &Info : CSI) {
+-    MCRegister Reg = Info.getReg();
+-    bool IsLiveIn = RI.isLiveIn(Reg);
+-    if (!IsLiveIn)
+-      MBB.addLiveIn(Reg);
+-    I.addReg(Reg, IsLiveIn ? RegState::Implicit : RegState::ImplicitKill);
+-    M68k::addMemOperand(I, Info.getFrameIdx(), 0);
++  SavedRegisters Saved(CSI, *static_cast<const M68kRegisterInfo *>(TRI));
++
++  auto Spill = [&](unsigned Opcode, int FI, unsigned Mask, bool IsFP) {
++    if (!Mask)
++      return;
++    auto I = M68k::addFrameReference(BuildMI(MBB, MI, DL, TII.get(Opcode)), FI)
++                 .addImm(Mask)
++                 .setMIFlag(MachineInstr::FrameSetup);
++
++    // Append implicit registers and mem locations
++    const MachineRegisterInfo &RI = MBB.getParent()->getRegInfo();
++    for (const auto &Info : CSI) {
++      MCRegister Reg = Info.getReg();
++      if (M68k::FPDR80RegClass.contains(Reg) != IsFP)
++        continue;
++      bool IsLiveIn = RI.isLiveIn(Reg);
++      if (!IsLiveIn)
++        MBB.addLiveIn(Reg);
++      I.addReg(Reg, IsLiveIn ? RegState::Implicit : RegState::ImplicitKill);
++      M68k::addMemOperand(I, Info.getFrameIdx(), 0);
++    }
++  };
++  Spill(M68k::MOVM32pm, Saved.FI, Saved.Mask, false);
++  Spill(M68k::FMOVM80pm, Saved.FPFI, Saved.FPMask, true);
++  if (auto FI = MBB.getParent()
++                    ->getInfo<M68kMachineFunctionInfo>()
++                    ->getFPControlFrameIndex()) {
++    for (MCRegister Reg : {M68k::FPC, M68k::FPS, M68k::FPIAR})
++      if (!MBB.isLiveIn(Reg))
++        MBB.addLiveIn(Reg);
++    M68k::addFrameReference(BuildMI(MBB, MI, DL, TII.get(M68k::FMOVMCRpm)), *FI)
++        .setMIFlag(MachineInstr::FrameSetup);
+   }
+-
+   return true;
+ }
+ 
+ bool M68kFrameLowering::restoreCalleeSavedRegisters(
+     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+     MutableArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+-  auto &MRI = *static_cast<const M68kRegisterInfo *>(TRI);
+   auto DL = MBB.findDebugLoc(MI);
+-
+-  int FI = 0;
+-  unsigned Mask = 0;
+-  for (const auto &Info : CSI) {
+-    FI = std::max(FI, Info.getFrameIdx());
+-    MCRegister Reg = Info.getReg();
+-    unsigned Shift = MRI.getSpillRegisterOrder(Reg);
+-    Mask |= 1 << Shift;
+-  }
+-
+-  auto I = M68k::addFrameReference(
+-               BuildMI(MBB, MI, DL, TII.get(M68k::MOVM32mp)).addImm(Mask), FI)
+-               .setMIFlag(MachineInstr::FrameDestroy);
+-
+-  // Append implicit registers and mem locations
+-  for (const auto &Info : CSI) {
+-    I.addReg(Info.getReg(), RegState::ImplicitDefine);
+-    M68k::addMemOperand(I, Info.getFrameIdx(), 0);
+-  }
+-
++  SavedRegisters Saved(CSI, *static_cast<const M68kRegisterInfo *>(TRI));
++
++  auto Restore = [&](unsigned Opcode, int FI, unsigned Mask, bool IsFP) {
++    if (!Mask)
++      return;
++    auto I = M68k::addFrameReference(
++                 BuildMI(MBB, MI, DL, TII.get(Opcode)).addImm(Mask), FI)
++                 .setMIFlag(MachineInstr::FrameDestroy);
++
++    // Append implicit registers and mem locations
++    for (const auto &Info : CSI) {
++      if (M68k::FPDR80RegClass.contains(Info.getReg()) != IsFP)
++        continue;
++      I.addReg(Info.getReg(), RegState::ImplicitDefine);
++      M68k::addMemOperand(I, Info.getFrameIdx(), 0);
++    }
++  };
++  if (auto FI = MBB.getParent()
++                    ->getInfo<M68kMachineFunctionInfo>()
++                    ->getFPControlFrameIndex())
++    M68k::addFrameReference(BuildMI(MBB, MI, DL, TII.get(M68k::FMOVMCRmp)), *FI)
++        .setMIFlag(MachineInstr::FrameDestroy);
++  Restore(M68k::FMOVM80mp, Saved.FPFI, Saved.FPMask, true);
++  Restore(M68k::MOVM32mp, Saved.FI, Saved.Mask, false);
+   return true;
+ }
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index d327385ac..891d913ce 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -64,6 +64,11 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+   addRegisterClass(MVT::i8, &M68k::DR8RegClass);
+   addRegisterClass(MVT::i16, &M68k::XR16RegClass);
+   addRegisterClass(MVT::i32, &M68k::XR32RegClass);
++  bool HasFPU = Subtarget.atLeastM68881();
++  if (HasFPU) {
++    addRegisterClass(MVT::f32, &M68k::FPDR32RegClass);
++    addRegisterClass(MVT::f64, &M68k::FPDR64RegClass);
++  }
+ 
+   for (auto VT : MVT::integer_valuetypes()) {
+     setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i1, Promote);
+@@ -169,6 +174,46 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+ 
+   setOperationAction(ISD::DYNAMIC_STACKALLOC, PtrVT, Custom);
+ 
++  if (HasFPU) {
++    for (auto VT : {MVT::f32, MVT::f64}) {
++      setOperationAction({ISD::FADD, ISD::FSUB, ISD::FMUL, ISD::FDIV,
++                          ISD::FSQRT, ISD::FABS, ISD::FNEG, ISD::ConstantFP},
++                         VT, Legal);
++      setOperationAction({ISD::FREM, ISD::FMA, ISD::FMAD, ISD::FCOPYSIGN,
++                          ISD::FSIN, ISD::FCOS, ISD::FPOW, ISD::BR_CC,
++                          ISD::SELECT_CC},
++                         VT, Expand);
++      setOperationAction({ISD::SETCC, ISD::SELECT}, VT, Custom);
++      // Strict operations are treated like the others.
++      setOperationAction({ISD::STRICT_FSETCC, ISD::STRICT_FSETCCS,
++                          ISD::STRICT_FP16_TO_FP, ISD::STRICT_FP_TO_FP16,
++                          ISD::STRICT_BF16_TO_FP, ISD::STRICT_FP_TO_BF16},
++                         VT, Custom);
++      // The 68040 has to do these in software.
++      setOperationAction({ISD::FTRUNC, ISD::FRINT, ISD::FNEARBYINT}, VT,
++                         Subtarget.isM68040() ? Expand : Legal);
++      // Half precision numbers are converted by the library.
++      setOperationAction({ISD::FP16_TO_FP, ISD::FP_TO_FP16, ISD::BF16_TO_FP,
++                          ISD::FP_TO_BF16},
++                         VT, Expand);
++      for (auto MemVT : {MVT::f16, MVT::bf16}) {
++        setLoadExtAction(ISD::EXTLOAD, VT, MemVT, Expand);
++        setTruncStoreAction(VT, MemVT, Expand);
++      }
++    }
++    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Legal);
++    setTruncStoreAction(MVT::f64, MVT::f32, Legal);
++    setOperationAction({ISD::SINT_TO_FP, ISD::UINT_TO_FP, ISD::FP_TO_SINT,
++                        ISD::FP_TO_UINT},
++                       MVT::i8, Promote);
++    setOperationAction({ISD::UINT_TO_FP, ISD::FP_TO_SINT, ISD::FP_TO_UINT},
++                       MVT::i16, Promote);
++    setOperationAction(ISD::SINT_TO_FP, {MVT::i16, MVT::i32}, Legal);
++    setOperationAction({ISD::FP_TO_SINT, ISD::LRINT}, MVT::i32, Legal);
++    setOperationAction({ISD::UINT_TO_FP, ISD::FP_TO_UINT}, MVT::i32, Expand);
++    setOperationAction({ISD::SINT_TO_FP, ISD::UINT_TO_FP}, MVT::i64, Custom);
++  }
++
+   computeRegisterProperties(STI.getRegisterInfo());
+ 
+   // We lower the `atomic-compare-and-swap` to `__sync_val_compare_and_swap`
+@@ -211,6 +256,11 @@ M68kTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const {
+              : TargetLoweringBase::AtomicExpansionKind::None;
+ }
+ 
++bool M68kTargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
++                                      bool ForCodeSize) const {
++  return Subtarget.atLeastM68881() && (VT == MVT::f32 || VT == MVT::f64);
++}
++
+ Register
+ M68kTargetLowering::getExceptionPointerRegister(const Constant *) const {
+   return M68k::D0;
+@@ -937,58 +987,11 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
+                          InVals);
+ }
+ 
+-/// The GNU ABI returns float and double in %fp0 if there is an FPU. These types
+-/// are not legal yet, so at this point they have been split into i32 parts.
+-template <typename ArgT>
+-static bool returnsInFP0(const SmallVectorImpl<ArgT> &Parts,
+-                         const M68kSubtarget &Subtarget) {
+-  if (!Subtarget.atLeastM68881() || Parts.empty() || !Parts[0].OrigTy)
+-    return false;
+-  const Type *Ty = Parts[0].OrigTy;
+-  if (!all_of(Parts, [Ty](const ArgT &P) {
+-        return P.OrigTy == Ty && P.VT == MVT::i32;
+-      }))
+-    return false;
+-  return (Ty->isFloatTy() && Parts.size() == 1) ||
+-         (Ty->isDoubleTy() && Parts.size() == 2);
+-}
+-
+ SDValue M68kTargetLowering::LowerCallResult(
+     SDValue Chain, SDValue InGlue, CallingConv::ID CallConv, bool IsVarArg,
+     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &DL,
+     SelectionDAG &DAG, SmallVectorImpl<SDValue> &InVals) const {
+ 
+-  if (returnsInFP0(Ins, Subtarget)) {
+-    // Go through a stack slot; there is no direct move to integer registers.
+-    MachineFunction &MF = DAG.getMachineFunction();
+-    unsigned NumParts = Ins.size();
+-    int FI = MF.getFrameInfo().CreateStackObject(NumParts * 4, Align(4),
+-                                                 /*isSpillSlot=*/false);
+-    MVT PtrVT = getPointerTy(DAG.getDataLayout());
+-    SDValue Ops[] = {DAG.getTargetConstant(0, DL, MVT::i32),
+-                     DAG.getTargetFrameIndex(FI, PtrVT), Chain, InGlue};
+-    MachineSDNode *Store = DAG.getMachineNode(
+-        NumParts == 1 ? M68k::FST32p_fp0 : M68k::FST64p_fp0, DL, MVT::Other,
+-        Ops);
+-    MachinePointerInfo PtrInfo = MachinePointerInfo::getFixedStack(MF, FI);
+-    DAG.setNodeMemRefs(
+-        Store, {MF.getMachineMemOperand(PtrInfo, MachineMemOperand::MOStore,
+-                                        NumParts * 4, Align(4))});
+-    Chain = SDValue(Store, 0);
+-
+-    SDValue Slot = DAG.getFrameIndex(FI, PtrVT);
+-    SmallVector<SDValue, 2> Chains;
+-    for (unsigned I = 0; I != NumParts; ++I) {
+-      SDValue Addr =
+-          DAG.getMemBasePlusOffset(Slot, TypeSize::getFixed(I * 4), DL);
+-      SDValue Part = DAG.getLoad(MVT::i32, DL, Chain, Addr,
+-                                 PtrInfo.getWithOffset(I * 4), Align(4));
+-      InVals.push_back(Part);
+-      Chains.push_back(Part.getValue(1));
+-    }
+-    return DAG.getTokenFactor(DL, Chains);
+-  }
+-
+   // Assign locations to each value returned by this call.
+   SmallVector<CCValAssign, 16> RVLocs;
+   CCState CCInfo(CallConv, IsVarArg, DAG.getMachineFunction(), RVLocs,
+@@ -1190,36 +1193,6 @@ M68kTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CCID,
+   RetOps.push_back(
+       DAG.getTargetConstant(MFI->getBytesToPopOnReturn(), DL, MVT::i32));
+ 
+-  if (returnsInFP0(Outs, Subtarget)) {
+-    unsigned NumParts = Outs.size();
+-    int FI = MF.getFrameInfo().CreateStackObject(NumParts * 4, Align(4),
+-                                                 /*isSpillSlot=*/false);
+-    MVT PtrVT = getPointerTy(DAG.getDataLayout());
+-    MachinePointerInfo PtrInfo = MachinePointerInfo::getFixedStack(MF, FI);
+-    SDValue Slot = DAG.getFrameIndex(FI, PtrVT);
+-    SmallVector<SDValue, 2> Stores;
+-    for (unsigned I = 0; I != NumParts; ++I)
+-      Stores.push_back(DAG.getStore(
+-          Chain, DL, OutVals[I],
+-          DAG.getMemBasePlusOffset(Slot, TypeSize::getFixed(I * 4), DL),
+-          PtrInfo.getWithOffset(I * 4), Align(4)));
+-    Chain = DAG.getTokenFactor(DL, Stores);
+-
+-    SDValue Ops[] = {DAG.getTargetConstant(0, DL, MVT::i32),
+-                     DAG.getTargetFrameIndex(FI, PtrVT), Chain};
+-    MachineSDNode *Load = DAG.getMachineNode(
+-        NumParts == 1 ? M68k::FLD32fp0_p : M68k::FLD64fp0_p, DL,
+-        {MVT::Other, MVT::Glue}, Ops);
+-    DAG.setNodeMemRefs(
+-        Load, {MF.getMachineMemOperand(PtrInfo, MachineMemOperand::MOLoad,
+-                                       NumParts * 4, Align(4))});
+-    RetOps[0] = SDValue(Load, 0);
+-    // Only marks %fp0 as used by the return, so the type does not matter.
+-    RetOps.push_back(DAG.getRegister(M68k::FP0, MVT::i32));
+-    RetOps.push_back(SDValue(Load, 1));
+-    return DAG.getNode(M68kISD::RET, DL, MVT::Other, RetOps);
+-  }
+-
+   // Copy the result values into the output registers.
+   for (unsigned i = 0, e = RVLocs.size(); i != e; ++i) {
+     CCValAssign &VA = RVLocs[i];
+@@ -1537,6 +1510,34 @@ SDValue M68kTargetLowering::LowerOperation(SDValue Op,
+     return LowerXALUO(Op, DAG);
+   case ISD::SETCC:
+     return LowerSETCC(Op, DAG);
++  case ISD::STRICT_FSETCC:
++  case ISD::STRICT_FSETCCS:
++  case ISD::STRICT_FP16_TO_FP:
++  case ISD::STRICT_FP_TO_FP16:
++  case ISD::STRICT_BF16_TO_FP:
++  case ISD::STRICT_FP_TO_BF16: {
++    unsigned Opc;
++    switch (Op.getOpcode()) {
++    case ISD::STRICT_FP16_TO_FP:
++      Opc = ISD::FP16_TO_FP;
++      break;
++    case ISD::STRICT_FP_TO_FP16:
++      Opc = ISD::FP_TO_FP16;
++      break;
++    case ISD::STRICT_BF16_TO_FP:
++      Opc = ISD::BF16_TO_FP;
++      break;
++    case ISD::STRICT_FP_TO_BF16:
++      Opc = ISD::FP_TO_BF16;
++      break;
++    default:
++      Opc = ISD::SETCC;
++      break;
++    }
++    SmallVector<SDValue, 3> Ops(drop_begin(Op->op_values()));
++    SDValue Res = DAG.getNode(Opc, SDLoc(Op), Op.getValueType(), Ops);
++    return DAG.getMergeValues({Res, Op.getOperand(0)}, SDLoc(Op));
++  }
+   case ISD::SETCCCARRY:
+     return LowerSETCCCARRY(Op, DAG);
+   case ISD::SELECT:
+@@ -1572,6 +1573,20 @@ SDValue M68kTargetLowering::LowerOperation(SDValue Op,
+     return LowerATOMICFENCE(Op, DAG);
+   case ISD::GlobalTLSAddress:
+     return LowerGlobalTLSAddress(Op, DAG);
++  case ISD::SINT_TO_FP:
++  case ISD::UINT_TO_FP: {
++    // The library returns 64 bits of the number in %fp0.
++    SDValue Src = Op.getOperand(0);
++    EVT VT = Op.getValueType();
++    bool IsSigned = Op.getOpcode() == ISD::SINT_TO_FP;
++    RTLIB::Libcall LC = IsSigned ? RTLIB::getSINTTOFP(Src.getValueType(), VT)
++                                 : RTLIB::getUINTTOFP(Src.getValueType(), VT);
++    MakeLibCallOptions Options;
++    Options.setIsSigned(IsSigned);
++    SDLoc DL(Op);
++    return DAG.getNode(M68kISD::FEXACT, DL, VT,
++                       makeLibCall(DAG, LC, VT, Src, Options, DL).first);
++  }
+   }
+ }
+ 
+@@ -2239,26 +2254,6 @@ SDValue M68kTargetLowering::EmitTest(SDValue Op, unsigned M68kCC,
+   return SDValue(New.getNode(), 1);
+ }
+ 
+-/// \brief Return true if the condition is an unsigned comparison operation.
+-static bool isM68kCCUnsigned(unsigned M68kCC) {
+-  switch (M68kCC) {
+-  default:
+-    llvm_unreachable("Invalid integer condition!");
+-  case M68k::COND_EQ:
+-  case M68k::COND_NE:
+-  case M68k::COND_CS:
+-  case M68k::COND_HI:
+-  case M68k::COND_LS:
+-  case M68k::COND_CC:
+-    return true;
+-  case M68k::COND_GT:
+-  case M68k::COND_GE:
+-  case M68k::COND_LT:
+-  case M68k::COND_LE:
+-    return false;
+-  }
+-}
+-
+ SDValue M68kTargetLowering::EmitCmp(SDValue Op0, SDValue Op1, unsigned M68kCC,
+                                     const SDLoc &DL, SelectionDAG &DAG) const {
+   if (isNullConstant(Op1))
+@@ -2295,6 +2290,96 @@ SDValue M68kTargetLowering::LowerToBTST(SDValue Op, ISD::CondCode CC,
+   return SDValue();
+ }
+ 
++/// Compare two floating point numbers. The result is the glue for the user, and
++/// \p CC gets the condition.
++static SDValue emitFCmp(SDValue A, SDValue B, ISD::CondCode Code, SDValue &CC,
++                        const SDLoc &DL, SelectionDAG &DAG) {
++  // The second operand can be in memory or a constant.
++  auto CanFold = [](SDValue V) {
++    return isa<ConstantFPSDNode>(V) ||
++           ((ISD::isNormalLoad(V.getNode()) || ISD::isEXTLoad(V.getNode()) ||
++             V.getOpcode() == ISD::SINT_TO_FP) &&
++            V.hasOneUse());
++  };
++  if (!isa<ConstantFPSDNode>(B) && CanFold(A) &&
++      (isa<ConstantFPSDNode>(A) || !CanFold(B))) {
++    std::swap(A, B);
++    Code = ISD::getSetCCSwappedOperands(Code);
++  }
++  M68k::CondCode Cond;
++  switch (Code) {
++  default:
++    llvm_unreachable("Not a floating point condition");
++  case ISD::SETEQ:
++  case ISD::SETOEQ:
++    Cond = M68k::COND_FEQ;
++    break;
++  case ISD::SETGT:
++  case ISD::SETOGT:
++    Cond = M68k::COND_FOGT;
++    break;
++  case ISD::SETGE:
++  case ISD::SETOGE:
++    Cond = M68k::COND_FOGE;
++    break;
++  case ISD::SETLT:
++  case ISD::SETOLT:
++    Cond = M68k::COND_FOLT;
++    break;
++  case ISD::SETLE:
++  case ISD::SETOLE:
++    Cond = M68k::COND_FOLE;
++    break;
++  case ISD::SETONE:
++    Cond = M68k::COND_FOGL;
++    break;
++  case ISD::SETO:
++    Cond = M68k::COND_FOR;
++    break;
++  case ISD::SETUO:
++    Cond = M68k::COND_FUN;
++    break;
++  case ISD::SETUEQ:
++    Cond = M68k::COND_FUEQ;
++    break;
++  case ISD::SETUGT:
++    Cond = M68k::COND_FUGT;
++    break;
++  case ISD::SETUGE:
++    Cond = M68k::COND_FUGE;
++    break;
++  case ISD::SETULT:
++    Cond = M68k::COND_FULT;
++    break;
++  case ISD::SETULE:
++    Cond = M68k::COND_FULE;
++    break;
++  case ISD::SETNE:
++  case ISD::SETUNE:
++    Cond = M68k::COND_FNE;
++    break;
++  }
++  CC = DAG.getConstant(Cond, DL, MVT::i8);
++  return DAG.getNode(M68kISD::FCMP, DL, MVT::Glue, A, B);
++}
++
++/// If \p Cond is a comparison of floating point numbers, make a new one for
++/// another user: glue can only have one.
++static SDValue getFCmp(SDValue Cond, SDValue &CC, const SDLoc &DL,
++                       SelectionDAG &DAG) {
++  if (Cond.getOpcode() == ISD::SETCC &&
++      Cond.getOperand(0).getValueType().isFloatingPoint())
++    return emitFCmp(Cond.getOperand(0), Cond.getOperand(1),
++                    cast<CondCodeSDNode>(Cond.getOperand(2))->get(), CC, DL,
++                    DAG);
++  if (Cond.getOpcode() != M68kISD::FSETCC)
++    return SDValue();
++  CC = Cond.getOperand(0);
++  SDValue Cmp = Cond.getOperand(1);
++  return DAG.getNode(M68kISD::FCMP, DL, MVT::Glue, Cmp.getOperand(0),
++                     Cmp.getOperand(1));
++}
++
+ SDValue M68kTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
+   MVT VT = Op.getSimpleValueType();
+   assert(VT == MVT::i8 && "SetCC type must be 8-bit integer");
+@@ -2304,6 +2389,12 @@ SDValue M68kTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
+   SDLoc DL(Op);
+   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(2))->get();
+ 
++  if (Op0.getValueType().isFloatingPoint()) {
++    SDValue Cond;
++    SDValue Cmp = emitFCmp(Op0, Op1, CC, Cond, DL, DAG);
++    return DAG.getNode(M68kISD::FSETCC, DL, MVT::i8, Cond, Cmp);
++  }
++
+   // Optimize to BTST if possible.
+   // Lower (X & (1 << N)) == 0 to BTST(X, N).
+   // Lower ((X >>u N) & 1) != 0 to BTST(X, N).
+@@ -2445,6 +2536,10 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
+   SDLoc DL(Op);
+   SDValue CC;
+ 
++  if (SDValue Cmp = getFCmp(Cond, CC, DL, DAG))
++    return DAG.getNode(M68kISD::FCMOV, DL, Op.getValueType(), Op2, Op1, CC,
++                       Cmp);
++
+   if (Cond.getOpcode() == ISD::SETCC) {
+     if (SDValue NewCond = LowerSETCC(Cond, DAG))
+       Cond = NewCond;
+@@ -2637,6 +2732,9 @@ SDValue M68kTargetLowering::LowerBRCOND(SDValue Op, SelectionDAG &DAG) const {
+   SDValue CC;
+   bool Inverted = false;
+ 
++  if (SDValue Cmp = getFCmp(Cond, CC, DL, DAG))
++    return DAG.getNode(M68kISD::FBRCC, DL, MVT::Other, Chain, Dest, CC, Cmp);
++
+   if (Cond.getOpcode() == ISD::SETCC) {
+     // Check for setcc([su]{add,sub}o == 0), also with a mask that clears nothing
+     // because the result is 0 or 1.
+@@ -3042,6 +3140,7 @@ M68kTargetLowering::getConstraintType(StringRef Constraint) const {
+     switch (Constraint[0]) {
+     case 'a':
+     case 'd':
++    case 'f':
+       return C_RegisterClass;
+     case 'I':
+     case 'J':
+@@ -3262,6 +3361,14 @@ M68kTargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+         break;
+       }
+       break;
++    case 'f':
++      if (!Subtarget.atLeastM68881())
++        break;
++      if (VT == MVT::f32)
++        return std::make_pair(0U, &M68k::FPDR32RegClass);
++      if (VT == MVT::f64)
++        return std::make_pair(0U, &M68k::FPDR64RegClass);
++      break;
+     default:
+       break;
+     }
+@@ -3284,6 +3391,13 @@ static bool isCMOVPseudo(MachineInstr &MI) {
+   case M68k::CMOV8d:
+   case M68k::CMOV16d:
+   case M68k::CMOV32r:
++  case M68k::CMOV32fp:
++  case M68k::CMOV64fp:
++  case M68k::FCMOV8d:
++  case M68k::FCMOV16d:
++  case M68k::FCMOV32r:
++  case M68k::FCMOV32fp:
++  case M68k::FCMOV64fp:
+     return true;
+ 
+   default:
+@@ -3291,6 +3405,22 @@ static bool isCMOVPseudo(MachineInstr &MI) {
+   }
+ }
+ 
++/// Whether an instruction after \p MI needs the value of \p Reg, which \p MI
++/// does not change.
++static bool isLiveAfter(const MachineInstr &MI, MCRegister Reg) {
++  const MachineBasicBlock *BB = MI.getParent();
++  for (const MachineInstr &Next :
++       make_range(std::next(MI.getIterator()), BB->instr_end())) {
++    if (Next.readsRegister(Reg, /*TRI=*/nullptr))
++      return true;
++    if (Next.definesRegister(Reg, /*TRI=*/nullptr))
++      return false;
++  }
++  return any_of(BB->successors(), [Reg](const MachineBasicBlock *Successor) {
++    return Successor->isLiveIn(Reg);
++  });
++}
++
+ // The CCR operand of SelectItr might be missing a kill marker
+ // because there were multiple uses of CCR, and ISel didn't know
+ // which to mark. Figure out whether SelectItr should have had a
+@@ -3412,7 +3542,7 @@ M68kTargetLowering::EmitLoweredSelect(MachineInstr &MI,
+ 
+   // This checks for case 2, but only do this if we didn't already find
+   // case 1, as indicated by LastCMOV == MI.
+-  if (LastCMOV == &MI && NextMIIt != MBB->end() &&
++  if (LastCMOV == &MI && !M68k::IsFPCond(CC) && NextMIIt != MBB->end() &&
+       NextMIIt->getOpcode() == MI.getOpcode() &&
+       NextMIIt->getOperand(2).getReg() == MI.getOperand(2).getReg() &&
+       NextMIIt->getOperand(1).getReg() == MI.getOperand(0).getReg() &&
+@@ -3445,11 +3575,21 @@ M68kTargetLowering::EmitLoweredSelect(MachineInstr &MI,
+   const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
+ 
+   MachineInstr *LastCCRSUser = CascadedCMOV ? CascadedCMOV : LastCMOV;
+-  if (!LastCCRSUser->killsRegister(M68k::CCR, /*TRI=*/nullptr) &&
++  // The condition of the FPU has only one user.
++  if (!M68k::IsFPCond(CC) &&
++      !LastCCRSUser->killsRegister(M68k::CCR, /*TRI=*/nullptr) &&
+       !checkAndUpdateCCRKill(LastCCRSUser, MBB, TRI)) {
+     Copy0MBB->addLiveIn(M68k::CCR);
+     SinkMBB->addLiveIn(M68k::CCR);
+   }
++  // The flags of the other kind can be live across the select.
++  MCRegister OtherFlags = M68k::IsFPCond(CC) ? M68k::CCR : M68k::FPS;
++  if (isLiveAfter(*LastCCRSUser, OtherFlags)) {
++    if (Jcc1MBB)
++      Jcc1MBB->addLiveIn(OtherFlags);
++    Copy0MBB->addLiveIn(OtherFlags);
++    SinkMBB->addLiveIn(OtherFlags);
++  }
+ 
+   // Transfer the remainder of MBB and its successor edges to SinkMBB.
+   SinkMBB->splice(SinkMBB->begin(), MBB,
+@@ -3557,6 +3697,48 @@ M68kTargetLowering::EmitLoweredSegAlloca(MachineInstr &MI,
+   llvm_unreachable("Cannot lower Segmented Stack Alloca with stack-split on");
+ }
+ 
++/// The 68060 has no FScc: select one of two constants.
++MachineBasicBlock *M68kTargetLowering::EmitFSetCC(MachineInstr &MI,
++                                                  MachineBasicBlock *BB) const {
++  const TargetInstrInfo *TII = Subtarget.getInstrInfo();
++  const DebugLoc &DL = MI.getDebugLoc();
++  MachineRegisterInfo &MRI = BB->getParent()->getRegInfo();
++  Register False = MRI.createVirtualRegister(&M68k::DR8RegClass);
++  Register True = MRI.createVirtualRegister(&M68k::DR8RegClass);
++  // These change CCR, which nobody uses here, but not FPS.
++  BuildMI(*BB, MI, DL, TII->get(M68k::MOVI8di), False).addImm(0);
++  BuildMI(*BB, MI, DL, TII->get(M68k::MOVI8di), True).addImm(-1);
++  MachineInstr *Select =
++      BuildMI(*BB, MI, DL, TII->get(M68k::FCMOV8d), MI.getOperand(0).getReg())
++          .addReg(False)
++          .addReg(True)
++          .add(MI.getOperand(1));
++  MI.eraseFromParent();
++  return EmitLoweredSelect(*Select, BB);
++}
++
++/// The 68040 has no FINTRZ: convert with rounding toward zero in FPCR.
++MachineBasicBlock *
++M68kTargetLowering::EmitFPToInt(MachineInstr &MI, MachineBasicBlock *BB) const {
++  const TargetInstrInfo *TII = Subtarget.getInstrInfo();
++  const DebugLoc &DL = MI.getDebugLoc();
++  MachineRegisterInfo &MRI = BB->getParent()->getRegInfo();
++  auto NewReg = [&] { return MRI.createVirtualRegister(&M68k::DR32RegClass); };
++  Register Old = NewReg(), NoMode = NewReg(), Mode = NewReg();
++  // Bits 4 and 5 are the rounding mode, 1 is toward zero.
++  BuildMI(*BB, MI, DL, TII->get(M68k::FMOVE32d_fpcs), Old).addReg(M68k::FPC);
++  BuildMI(*BB, MI, DL, TII->get(M68k::AND32di), NoMode).addReg(Old).addImm(~0x30);
++  BuildMI(*BB, MI, DL, TII->get(M68k::OR32di), Mode).addReg(NoMode).addImm(0x10);
++  BuildMI(*BB, MI, DL, TII->get(M68k::FMOVE32fpcs_d), M68k::FPC).addReg(Mode);
++  bool IsDouble = MI.getOpcode() == M68k::FTOI64;
++  BuildMI(*BB, MI, DL, TII->get(IsDouble ? M68k::FST64l_d : M68k::FST32l_d),
++          MI.getOperand(0).getReg())
++      .add(MI.getOperand(1));
++  BuildMI(*BB, MI, DL, TII->get(M68k::FMOVE32fpcs_d), M68k::FPC).addReg(Old);
++  MI.eraseFromParent();
++  return BB;
++}
++
+ MachineBasicBlock *
+ M68kTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
+                                                 MachineBasicBlock *BB) const {
+@@ -3566,7 +3748,19 @@ M68kTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
+   case M68k::CMOV8d:
+   case M68k::CMOV16d:
+   case M68k::CMOV32r:
++  case M68k::CMOV32fp:
++  case M68k::CMOV64fp:
++  case M68k::FCMOV8d:
++  case M68k::FCMOV16d:
++  case M68k::FCMOV32r:
++  case M68k::FCMOV32fp:
++  case M68k::FCMOV64fp:
+     return EmitLoweredSelect(MI, BB);
++  case M68k::FSET8d_P:
++    return EmitFSetCC(MI, BB);
++  case M68k::FTOI32:
++  case M68k::FTOI64:
++    return EmitFPToInt(MI, BB);
+   case M68k::SALLOCA:
+     return EmitLoweredSegAlloca(MI, BB);
+   case M68k::EH_SJLJ_SETJMP:
+@@ -4285,6 +4479,53 @@ static SDValue combineSTORE(SDNode *N, SelectionDAG &DAG,
+   auto *Store = cast<StoreSDNode>(N);
+   SDValue Value = Store->getValue();
+   EVT VT = Value.getValueType();
++
++  auto StoreParts = [&](const SDLoc &DL, SDValue Chain, SDValue (&Parts)[2]) {
++    SDValue Chains[2];
++    for (unsigned I : {0, 1})
++      Chains[I] = DAG.getStore(
++          Chain, DL, Parts[I],
++          DAG.getObjectPtrOffset(DL, Store->getBasePtr(),
++                                 TypeSize::getFixed(I * 4)),
++          Store->getPointerInfo().getWithOffset(I * 4),
++          commonAlignment(Store->getAlign(), I * 4),
++          Store->getMemOperand()->getFlags());
++    return DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Chains);
++  };
++  // Copy a double like two integers: that is faster, and keeps every NaN.
++  if (auto *C = dyn_cast<ConstantFPSDNode>(Value);
++      C && VT == MVT::f64 && Subtarget.atLeastM68881() &&
++      ISD::isNormalStore(Store) && Store->isSimple() &&
++      (Value.hasOneUse() || !DAG.shouldOptForSize())) {
++    SDLoc DL(N);
++    APInt Bits = C->getValueAPF().bitcastToAPInt();
++    SDValue Parts[2] = {
++        DAG.getConstant(Bits.extractBits(32, 32), DL, MVT::i32),
++        DAG.getConstant(Bits.extractBits(32, 0), DL, MVT::i32)};
++    return StoreParts(DL, Store->getChain(), Parts);
++  }
++  auto *Load = dyn_cast<LoadSDNode>(Value);
++  if (VT == MVT::f64 && Subtarget.atLeastM68881() && Load &&
++      ISD::isNormalLoad(Load) && ISD::isNormalStore(Store) && Load->isSimple() &&
++      Store->isSimple() && Value.hasOneUse()) {
++    SDLoc DL(N);
++    SDValue Parts[2], Chains[2];
++    for (unsigned I : {0, 1}) {
++      Parts[I] = DAG.getLoad(
++          MVT::i32, DL, Load->getChain(),
++          DAG.getObjectPtrOffset(DL, Load->getBasePtr(),
++                                 TypeSize::getFixed(I * 4)),
++          Load->getPointerInfo().getWithOffset(I * 4),
++          commonAlignment(Load->getAlign(), I * 4),
++          Load->getMemOperand()->getFlags());
++      Chains[I] = Parts[I].getValue(1);
++    }
++    SDValue Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Chains);
++    DAG.ReplaceAllUsesOfValueWith(Value.getValue(1), Chain);
++    // If the two places can overlap, the chain of the store leads to the load,
++    // and now to both parts of it.
++    return StoreParts(DL, Store->getChain(), Parts);
++  }
+   if (!isOddAccess(Store, Subtarget) || (VT != MVT::i16 && VT != MVT::i32))
+     return SDValue();
+   SDLoc DL(N);
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index fba7015cc..762628abf 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -262,6 +262,25 @@ private:
+   MachineBasicBlock *EmitBlockLoop(MachineInstr &MI,
+                                    MachineBasicBlock *BB) const;
+   MachineBasicBlock *EmitSetJmp(MachineInstr &MI, MachineBasicBlock *BB) const;
++  /// Any constant can be an operand of an instruction.
++  bool isFPImmLegal(const APFloat &Imm, EVT VT,
++                    bool ForCodeSize) const override;
++
++  /// A conversion of the 68040 changes FPCR, so do only one for an unsigned
++  /// result.
++  bool shouldUseStrictFP_TO_INT(EVT FpVT, EVT IntVT,
++                                bool IsSigned) const override {
++    return !IsSigned;
++  }
++
++  /// Copy a float in memory with an integer register.
++  bool isDesirableToTransformToIntegerOp(unsigned Opc, EVT VT) const override {
++    return VT == MVT::f32;
++  }
++
++  MachineBasicBlock *EmitFSetCC(MachineInstr &MI, MachineBasicBlock *BB) const;
++  MachineBasicBlock *EmitFPToInt(MachineInstr &MI, MachineBasicBlock *BB) const;
++
+   MachineBasicBlock *EmitLoweredSelect(MachineInstr &I,
+                                        MachineBasicBlock *MBB) const;
+   MachineBasicBlock *EmitLoweredSegAlloca(MachineInstr &MI,
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index b09856bca..e42cefa83 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -1352,7 +1352,9 @@ multiclass MxFBinaryOp<string mnemonic, bits<7> single, bits<7> double,
+   }
+ }
+ 
++let isCommutable = 1 in
+ defm FADD : MxFBinaryOp<"add", 0b1100010, 0b1100110, 0b0100010>;
+ defm FSUB : MxFBinaryOp<"sub", 0b1101000, 0b1101100, 0b0101000>;
++let isCommutable = 1 in
+ defm FMUL : MxFBinaryOp<"mul", 0b1100011, 0b1100111, 0b0100011>;
+ defm FDIV : MxFBinaryOp<"div", 0b1100000, 0b1100100, 0b0100000>;
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 96c015d62..ff634d9bf 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -966,39 +966,6 @@ foreach rounding = ["", "s", "d"] in {
+   foreach size = [32, 64] in
+     def F # !toupper(rounding) # MOV # size # fp_fp : MxFMove_FF<rounding, size>;
+ }
+-// FP0 <-> memory, used to pass return values between %fp0 and the integer
+-// registers that hold (softened) floating point values everywhere else.
+-// FIXME: Replace with general FPDR <-> memory moves once f32/f64 are legal.
+-class MxFMoveFP0Encoding<MxEncMemOp EA_ENC, bits<3> DIR, bits<3> FMT> {
+-  dag Value = (ascend
+-    (descend 0b1111, /*COPROCESSOR ID*/0b001, 0b000, EA_ENC.EA),
+-    (descend DIR, /*FORMAT*/FMT, /*FP0*/0b000, 0b0000000),
+-    EA_ENC.Supplement
+-  );
+-}
+-
+-let isCodeGenOnly = true, Predicates = [AtLeastM68881] in {
+-let mayLoad = 1, Defs = [FP0, FPS], Uses = [FPC] in {
+-def FLD32fp0_p : MxInst<(outs), (ins MxType32.POp:$src),
+-                        "fmove.s\t$src, %fp0", []> {
+-  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"src">, 0b010, 0b001>.Value;
+-}
+-def FLD64fp0_p : MxInst<(outs), (ins MxType32.POp:$src),
+-                        "fmove.d\t$src, %fp0", []> {
+-  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"src">, 0b010, 0b101>.Value;
+-}
+-}
+-let mayStore = 1, Defs = [FPS], Uses = [FP0, FPC] in {
+-def FST32p_fp0 : MxInst<(outs), (ins MxType32.POp:$dst),
+-                        "fmove.s\t%fp0, $dst", []> {
+-  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"dst">, 0b011, 0b001>.Value;
+-}
+-def FST64p_fp0 : MxInst<(outs), (ins MxType32.POp:$dst),
+-                        "fmove.d\t%fp0, $dst", []> {
+-  let Inst = MxFMoveFP0Encoding<MxEncAddrMode_p<"dst">, 0b011, 0b101>.Value;
+-}
+-}
+-}
+ 
+ // Direction
+ defvar MxFMove_FP_EA = false;
+diff --git a/llvm/lib/Target/M68k/M68kInstrFPU.td b/llvm/lib/Target/M68k/M68kInstrFPU.td
+new file mode 100644
+index 000000000..b3ff45216
+--- /dev/null
++++ b/llvm/lib/Target/M68k/M68kInstrFPU.td
+@@ -0,0 +1,745 @@
++//===-- M68kInstrFPU.td - Floating point with an FPU -------*- tablegen -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++///
++/// \file
++/// Operands in memory, constants, comparisons and conversions for the
++/// 68881/68882 and the FPU of the 68040 and 68060. The instructions between two
++/// registers are in M68kInstrArithmetic.td and M68kInstrData.td.
++///
++/// A register always holds 80 bits. The 68040 and 68060 have instructions that
++/// round the result to float (FSxxx) or double (FDxxx). With the 68881 a result
++/// is only rounded when it is stored, like gcc does it.
++///
++//===----------------------------------------------------------------------===//
++
++def HasFPU40  : Predicate<"Subtarget->atLeastM68881() && Subtarget->atLeastM68040()">;
++def HasFPU881 : Predicate<"Subtarget->atLeastM68881() && !Subtarget->atLeastM68040()">;
++// FINT and FINTRZ are not in the hardware of the 68040.
++def HasFINT   : Predicate<"Subtarget->atLeastM68881() && !Subtarget->isM68040()">;
++def HasNoFINT : Predicate<"Subtarget->atLeastM68881() && Subtarget->isM68040()">;
++// FScc is not in the hardware of the 68060.
++def HasFScc   : Predicate<"Subtarget->atLeastM68881() && !Subtarget->isM68060()">;
++def HasNoFScc : Predicate<"Subtarget->atLeastM68881() && Subtarget->isM68060()">;
++
++def MxSDT_FCmp   : SDTypeProfile<0, 2, [SDTCisFP<0>, SDTCisSameAs<0, 1>]>;
++def MxSDT_FSetCC : SDTypeProfile<1, 1, [SDTCisVT<0, i8>, SDTCisVT<1, i8>]>;
++def MxSDT_FBrCC  : SDTypeProfile<0, 2, [SDTCisVT<0, OtherVT>, SDTCisVT<1, i8>]>;
++def MxSDT_FCmov  : SDTypeProfile<1, 3, [SDTCisSameAs<0, 1>, SDTCisSameAs<0, 2>,
++                                        SDTCisVT<3, i8>]>;
++// Removes the bits that the type does not have.
++def MxFExact : SDNode<"M68kISD::FEXACT", SDTFPUnaryOp>;
++def MxFCmp   : SDNode<"M68kISD::FCMP",   MxSDT_FCmp,   [SDNPOutGlue]>;
++def MxFSetCC : SDNode<"M68kISD::FSETCC", MxSDT_FSetCC, [SDNPInGlue]>;
++def MxFBrCC  : SDNode<"M68kISD::FBRCC",  MxSDT_FBrCC,  [SDNPHasChain, SDNPInGlue]>;
++def MxFCmov  : SDNode<"M68kISD::FCMOV",  MxSDT_FCmov,  [SDNPInGlue]>;
++
++//===----------------------------------------------------------------------===//
++// Formats of operands in memory and data registers
++//===----------------------------------------------------------------------===//
++
++class MxFFormat<string letter, bits<3> enc, int intSize> {
++  string Letter = letter;
++  bits<3> Code = enc;
++  // The addressing modes come from the integer type.
++  int Size = intSize;
++}
++def MxFFormat_l : MxFFormat<"l", 0b000, 32>;
++def MxFFormat_s : MxFFormat<"s", 0b001, 32>;
++def MxFFormat_x : MxFFormat<"x", 0b010, 32>;
++def MxFFormat_w : MxFFormat<"w", 0b100, 16>;
++def MxFFormat_d : MxFFormat<"d", 0b101, 32>;
++def MxFFormat_b : MxFFormat<"b", 0b110, 8>;
++
++// Bits of a constant. The assembler takes them only in hexadecimal.
++let OperandType = "OPERAND_IMMEDIATE" in {
++def MxFImm32 : MxOp<i32, MxSizeF32, "i"> { let PrintMethod = "printFPImm32"; }
++def MxFImm64 : MxOp<i64, MxSizeF64, "i"> { let PrintMethod = "printFPImm64"; }
++}
++
++class MxFEncEA<string am, string opnd> {
++  MxEncMemOp Enc = !cond(
++    !eq(am, "j"): MxEncAddrMode_j<opnd>,
++    !eq(am, "o"): MxEncAddrMode_o<opnd>,
++    !eq(am, "e"): MxEncAddrMode_e<opnd>,
++    !eq(am, "p"): MxEncAddrMode_p<opnd>,
++    !eq(am, "f"): MxEncAddrMode_f<opnd>,
++    !eq(am, "b"): MxEncAddrMode_abs<opnd, true>,
++    !eq(am, "q"): MxEncAddrMode_q<opnd>,
++    !eq(am, "k"): MxEncAddrMode_k<opnd>
++  );
++}
++
++// The effective address of a data register or a constant
++class MxFEncD<string opnd> : MxEncMemOp {
++  let EA = (descend 0b000, (operand "$"#opnd, 3));
++}
++class MxFEncI<string opnd, int size> : MxEncMemOp {
++  let EA = (descend 0b111, 0b100);
++  let Supplement = !if(!eq(size, 64),
++    (operand "$"#opnd, 64, (encoder "encodeRelocImm<64>"), (decoder "DecodeImm64")),
++    (operand "$"#opnd, 32, (encoder "encodeRelocImm<32>"), (decoder "DecodeImm32")));
++}
++
++// op <ea>, FPn. MODE is the operation and its rounding.
++class MxFEaToReg<dag outs, dag ins, string asm, string reg, MxEncMemOp ENC,
++                 MxFFormat FMT, bits<7> mode>
++    : MxInst<outs, ins, asm, []> {
++  let Inst = (ascend
++    (descend 0b1111, /*COPROCESSOR ID*/0b001, 0b000, ENC.EA),
++    (descend 0b010, FMT.Code, (operand "$"#reg, 3), mode),
++    ENC.Supplement
++  );
++}
++
++defvar MxFLoadModes = ["j", "p", "f", "b", "q", "k"];
++defvar MxFStoreModes = ["j", "p", "f", "b"];
++
++//===----------------------------------------------------------------------===//
++// Moves
++//===----------------------------------------------------------------------===//
++
++class MxFAny<int size> {
++  MxOperand Op = !cast<MxOperand>("MxFPR"#size);
++}
++
++let Defs = [FPS] in {
++
++// The assembly has no size of the register, so only one of them is parsed.
++foreach SIZE = [64, 32] in {
++let isCodeGenOnly = !eq(SIZE, 32) in {
++  let mayLoad = 1, Predicates = [AtLeastM68881], Uses = [FPC] in
++  foreach FMT = ["s", "d", "l", "w", "b"] in {
++    defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++    foreach AM = !listconcat(MxFLoadModes, ["o"]) in {
++      defvar B = !cast<MxOpBundle>("MxOp"#F.Size#"AddrMode_"#AM);
++      def FLD#SIZE#FMT#"_"#AM
++        : MxFEaToReg<(outs MxFAny<SIZE>.Op:$dst), (ins B.Op:$src),
++                     "fmove."#FMT#"\t$src, $dst", "dst",
++                     MxFEncEA<AM, "src">.Enc, F, 0b0000000>;
++    }
++  }
++  let Predicates = [AtLeastM68881], Uses = [FPC] in {
++    foreach FMT = ["s", "l", "w", "b"] in {
++      defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++      def FLD#SIZE#FMT#"_d"
++        : MxFEaToReg<(outs MxFAny<SIZE>.Op:$dst),
++                     (ins !cast<MxOperand>("MxDRD"#F.Size):$src),
++                     "fmove."#FMT#"\t$src, $dst", "dst", MxFEncD<"src">, F,
++                     0b0000000>;
++    }
++    def FLD#SIZE#"s_i"
++      : MxFEaToReg<(outs MxFAny<SIZE>.Op:$dst), (ins MxFImm32:$src),
++                   "fmove.s\t$src, $dst", "dst", MxFEncI<"src", 32>,
++                   MxFFormat_s, 0b0000000>;
++    def FLD#SIZE#"d_i"
++      : MxFEaToReg<(outs MxFAny<SIZE>.Op:$dst), (ins MxFImm64:$src),
++                   "fmove.d\t$src, $dst", "dst", MxFEncI<"src", 64>,
++                   MxFFormat_d, 0b0000000>;
++  }
++}
++}
++
++// Integers and double precision numbers that must be rounded to float
++let Predicates = [AtLeastM68040] in {
++  def FSLD32l_d : MxFEaToReg<(outs MxFPR32:$dst), (ins MxDRD32:$src),
++                             "fsmove.l\t$src, $dst", "dst", MxFEncD<"src">,
++                             MxFFormat_l, 0b1000000>;
++  let mayLoad = 1 in
++  foreach FMT = ["l", "d"] in
++  foreach AM = MxFLoadModes in
++  def FSLD32#FMT#"_"#AM
++    : MxFEaToReg<(outs MxFPR32:$dst),
++                 (ins !cast<MxOpBundle>("MxOp32AddrMode_"#AM).Op:$src),
++                 "fsmove."#FMT#"\t$src, $dst", "dst", MxFEncEA<AM, "src">.Enc,
++                 !cast<MxFFormat>("MxFFormat_"#FMT), 0b1000000>;
++}
++
++// FPn -> memory or data register
++class MxFRegToEa<dag outs, dag ins, string asm, MxEncMemOp ENC, MxFFormat FMT>
++    : MxInst<outs, ins, asm, []> {
++  let Inst = (ascend
++    (descend 0b1111, /*COPROCESSOR ID*/0b001, 0b000, ENC.EA),
++    (descend 0b011, FMT.Code, (operand "$src", 3), 0b0000000),
++    ENC.Supplement
++  );
++}
++let Predicates = [AtLeastM68881], Uses = [FPC] in {
++  foreach SIZE = [64, 32] in
++  let isCodeGenOnly = !eq(SIZE, 32) in {
++    let mayStore = 1 in
++    foreach FMT = ["s", "d", "l", "w", "b"] in {
++      defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++      foreach AM = !listconcat(MxFStoreModes, ["e"]) in {
++        defvar B = !cast<MxOpBundle>("MxOp"#F.Size#"AddrMode_"#AM);
++        def FST#SIZE#FMT#"_"#AM
++          : MxFRegToEa<(outs), (ins B.Op:$dst, MxFAny<SIZE>.Op:$src),
++                       "fmove."#FMT#"\t$src, $dst", MxFEncEA<AM, "dst">.Enc, F>;
++      }
++    }
++    foreach FMT = ["s", "l"] in
++    def FST#SIZE#FMT#"_d"
++      : MxFRegToEa<(outs MxDRD32:$dst), (ins MxFAny<SIZE>.Op:$src),
++                   "fmove."#FMT#"\t$src, $dst", MxFEncD<"dst">,
++                   !cast<MxFFormat>("MxFFormat_"#FMT)>;
++  }
++}
++} // Defs = [FPS]
++
++// FMOVEM.X moves all 80 bits and does not change FPS. The mask has bit 7 for
++// %fp0, and %fp0 is at the lowest address. With -(An) it is the other way round.
++def MxFMask   : Operand<i8> { let PrintMethod = "printFPMask"; }
++def MxFMaskPD : Operand<i8> { let PrintMethod = "printFPMaskPD"; }
++class MxFMovemList<bit store, bits<2> mode, MxEncMemOp ENC>
++    : MxInst<(outs), (ins), "", []> {
++  let Inst = (ascend
++    (descend 0b1111, /*COPROCESSOR ID*/0b001, 0b000, ENC.EA),
++    (descend 0b11, store, mode, 0b000, (operand "$mask", 8)),
++    ENC.Supplement
++  );
++  let Predicates = [AtLeastM68881];
++}
++// The assembler has the lists of registers in M68kEncoder.
++let hasSideEffects = 0 in {
++let mayStore = 1 in {
++def FMOVM80pm : MxFMovemList<1, 0b10, MxEncAddrMode_p<"dst">> {
++  let InOperandList = (ins MxARID32:$dst, MxFMask:$mask);
++  let AsmString = "fmovem.x\t$mask, $dst";
++}
++def FMOVM80em : MxFMovemList<1, 0b00, MxEncAddrMode_e<"dst">> {
++  let InOperandList = (ins MxARIPD32:$dst, MxFMaskPD:$mask);
++  let AsmString = "fmovem.x\t$mask, $dst";
++}
++}
++let mayLoad = 1 in {
++def FMOVM80mp : MxFMovemList<0, 0b10, MxEncAddrMode_p<"src">> {
++  let InOperandList = (ins MxFMask:$mask, MxARID32:$src);
++  let AsmString = "fmovem.x\t$src, $mask";
++}
++def FMOVM80mo : MxFMovemList<0, 0b10, MxEncAddrMode_o<"src">> {
++  let InOperandList = (ins MxFMask:$mask, MxARIPI32:$src);
++  let AsmString = "fmovem.x\t$src, $mask";
++}
++}
++}
++
++// FPCR, FPSR and FPIAR, for interrupt handlers
++let isCodeGenOnly = 1, Predicates = [AtLeastM68881] in {
++let mayStore = 1, Uses = [FPC, FPS, FPIAR] in
++def FMOVMCRpm : MxInst<(outs), (ins MxARID32:$dst),
++                       "fmovem.l\t%fpcr/%fpsr/%fpiar, $dst", []> {
++  let Inst = (ascend
++    (descend 0b1111, 0b001, 0b000, MxEncAddrMode_p<"dst">.EA),
++    0b1011110000000000, MxEncAddrMode_p<"dst">.Supplement);
++}
++let mayLoad = 1, Defs = [FPC, FPS, FPIAR] in
++def FMOVMCRmp : MxInst<(outs), (ins MxARID32:$src),
++                       "fmovem.l\t$src, %fpcr/%fpsr/%fpiar", []> {
++  let Inst = (ascend
++    (descend 0b1111, 0b001, 0b000, MxEncAddrMode_p<"src">.EA),
++    0b1001110000000000, MxEncAddrMode_p<"src">.Supplement);
++}
++}
++
++// Spills of one register
++foreach SIZE = [32, 64, 80] in {
++defvar RC = !cast<RegisterClass>("FPDR"#SIZE);
++let mayStore = 1 in
++def FMOVM#SIZE#pm_P : MxPseudo<(outs), (ins MxARID32:$dst, RC:$src)>;
++let mayLoad = 1 in
++def FMOVM#SIZE#mp_P : MxPseudo<(outs RC:$dst), (ins MxARID32:$src)>;
++}
++
++//===----------------------------------------------------------------------===//
++// Arithmetic
++//===----------------------------------------------------------------------===//
++
++defm FSQRT : MxFUnaryOp<"sqrt", 0b1000001, 0b1000101, 0b0000100>;
++
++let Defs = [FPS], Uses = [FPC], Predicates = [AtLeastM68881] in
++foreach OP = [["int", "0"], ["intrz", "3"]] in
++foreach SIZE = [64, 32] in
++let isCodeGenOnly = !eq(SIZE, 32) in
++def F#!toupper(!head(OP))#SIZE#"fp_fp"
++  : MxInst<(outs MxFAny<SIZE>.Op:$dst), (ins MxFAny<SIZE>.Op:$src),
++           "f"#!head(OP)#".x\t$src, $dst", []> {
++  let Inst = (ascend
++    (descend 0b1111, 0b001, 0b000, 0b000000),
++    (descend 0b000, (operand "$src", 3), (operand "$dst", 3),
++             !if(!eq(!head(OP), "int"), 0b0000001, 0b0000011))
++  );
++}
++
++// op <ea>, FPn with two operands
++let Defs = [FPS] in {
++foreach OP = ["add", "sub", "mul", "div"] in
++foreach RND = ["", "s", "d"] in {
++  defvar MODE = !cond(
++    !eq(OP, "add"): MxFPOpModeSelector<RND, 0b1100010, 0b1100110, 0b0100010>.Mode,
++    !eq(OP, "sub"): MxFPOpModeSelector<RND, 0b1101000, 0b1101100, 0b0101000>.Mode,
++    !eq(OP, "mul"): MxFPOpModeSelector<RND, 0b1100011, 0b1100111, 0b0100011>.Mode,
++    !eq(OP, "div"): MxFPOpModeSelector<RND, 0b1100000, 0b1100100, 0b0100000>.Mode);
++  // A rounding instruction has only one size of result.
++  foreach SIZE = !cond(!eq(RND, "s"): [32], !eq(RND, "d"): [64], true: [64, 32]) in {
++    defvar N = "F"#!toupper(RND)#!toupper(OP)#SIZE;
++    defvar R = MxFAny<SIZE>.Op;
++    let Constraints = "$src = $dst",
++        isCodeGenOnly = !and(!eq(RND, ""), !eq(SIZE, 32)),
++        Uses = !if(!eq(RND, ""), [FPC], []<Register>),
++        Predicates = !if(!eq(RND, ""), [AtLeastM68881], [AtLeastM68040]) in {
++      let mayLoad = 1 in
++      foreach FMT = ["s", "d", "l", "w"] in {
++        defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++        foreach AM = MxFLoadModes in {
++          defvar B = !cast<MxOpBundle>("MxOp"#F.Size#"AddrMode_"#AM);
++          def N#FMT#"_"#AM
++            : MxFEaToReg<(outs R:$dst), (ins R:$src, B.Op:$opd),
++                         "f"#RND#OP#"."#FMT#"\t$opd, $dst", "dst",
++                         MxFEncEA<AM, "opd">.Enc, F, MODE>;
++        }
++      }
++      foreach FMT = ["s", "l", "w"] in {
++        defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++        def N#FMT#"_d"
++          : MxFEaToReg<(outs R:$dst),
++                       (ins R:$src, !cast<MxOperand>("MxDRD"#F.Size):$opd),
++                       "f"#RND#OP#"."#FMT#"\t$opd, $dst", "dst", MxFEncD<"opd">,
++                       F, MODE>;
++      }
++      def N#"s_i"
++        : MxFEaToReg<(outs R:$dst), (ins R:$src, MxFImm32:$opd),
++                     "f"#RND#OP#".s\t$opd, $dst", "dst", MxFEncI<"opd", 32>,
++                     MxFFormat_s, MODE>;
++      def N#"d_i"
++        : MxFEaToReg<(outs R:$dst), (ins R:$src, MxFImm64:$opd),
++                     "f"#RND#OP#".d\t$opd, $dst", "dst", MxFEncI<"opd", 64>,
++                     MxFFormat_d, MODE>;
++    }
++  }
++}
++} // Defs = [FPS]
++
++//===----------------------------------------------------------------------===//
++// Instructions that only the assembler uses
++//===----------------------------------------------------------------------===//
++
++class MxFName<string name, bits<7> mode, bit two = 0> {
++  string Name = name;
++  bits<7> Mode = mode;
++  // The destination is an operand too.
++  bit Two = two;
++}
++let Defs = [FPS], Uses = [FPC], Predicates = [AtLeastM68881], hasSideEffects = 0 in {
++foreach O = [MxFName<"sinh", 0x02>, MxFName<"lognp1", 0x06>,
++             MxFName<"etoxm1", 0x08>, MxFName<"tanh", 0x09>,
++             MxFName<"atan", 0x0a>, MxFName<"asin", 0x0c>,
++             MxFName<"atanh", 0x0d>, MxFName<"sin", 0x0e>, MxFName<"tan", 0x0f>,
++             MxFName<"etox", 0x10>, MxFName<"twotox", 0x11>,
++             MxFName<"tentox", 0x12>, MxFName<"logn", 0x14>,
++             MxFName<"log10", 0x15>, MxFName<"log2", 0x16>,
++             MxFName<"cosh", 0x19>, MxFName<"acos", 0x1c>, MxFName<"cos", 0x1d>,
++             MxFName<"getexp", 0x1e>, MxFName<"getman", 0x1f>,
++             MxFName<"mod", 0x21, 1>, MxFName<"sgldiv", 0x24, 1>,
++             MxFName<"rem", 0x25, 1>, MxFName<"scale", 0x26, 1>,
++             MxFName<"sglmul", 0x27, 1>,
++             // The other forms of these are above.
++             MxFName<"sqrt", 0x04>, MxFName<"int", 0x01>,
++             MxFName<"intrz", 0x03>, MxFName<"abs", 0x18>,
++             MxFName<"neg", 0x1a>] in
++let Constraints = !if(O.Two, "$src = $dst", "") in {
++  defvar R = MxFPR64;
++  defvar Ins = !if(O.Two, (ins R:$src), (ins));
++  defvar U = !toupper(O.Name);
++  if !not(!or(!eq(O.Name, "sqrt"), !eq(O.Name, "int"), !eq(O.Name, "intrz"),
++              !eq(O.Name, "abs"), !eq(O.Name, "neg"))) then
++  def FA#U#"fp_fp"
++    : MxInst<(outs R:$dst), !con(Ins, (ins R:$opd)),
++             "f"#O.Name#".x\t$opd, $dst", []> {
++    let Inst = (ascend
++      (descend 0b1111, 0b001, 0b000, 0b000000),
++      (descend 0b000, (operand "$opd", 3), (operand "$dst", 3), O.Mode)
++    );
++  }
++  let mayLoad = 1 in
++  foreach FMT = ["s", "d", "x", "l", "w", "b"] in {
++    defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++    foreach AM = !listconcat(MxFLoadModes, ["o"]) in
++    def FA#U#FMT#"_"#AM
++      : MxFEaToReg<(outs R:$dst),
++                   !con(Ins, (ins !cast<MxOpBundle>("MxOp"#F.Size#"AddrMode_"#AM).Op:$opd)),
++                   "f"#O.Name#"."#FMT#"\t$opd, $dst", "dst",
++                   MxFEncEA<AM, "opd">.Enc, F, O.Mode>;
++  }
++}
++let Constraints = "" in {
++// Extended precision in memory
++let mayLoad = 1 in
++foreach AM = !listconcat(MxFLoadModes, ["o"]) in
++def FLD80x_#AM
++  : MxFEaToReg<(outs MxFPR80:$dst), (ins !cast<MxOpBundle>("MxOp32AddrMode_"#AM).Op:$src),
++               "fmove.x\t$src, $dst", "dst", MxFEncEA<AM, "src">.Enc, MxFFormat_x,
++               0b0000000>;
++let mayStore = 1 in
++foreach AM = !listconcat(MxFStoreModes, ["e"]) in
++def FST80x_#AM
++  : MxFRegToEa<(outs), (ins !cast<MxOpBundle>("MxOp32AddrMode_"#AM).Op:$dst, MxFPR80:$src),
++               "fmove.x\t$src, $dst", MxFEncEA<AM, "dst">.Enc, MxFFormat_x>;
++// A constant from the ROM of the 68881
++def FMOVECR : MxInst<(outs MxFPR64:$dst), (ins Mxi8imm:$num),
++                     "fmovecr.x\t$num, $dst", []> {
++  let Inst = (ascend
++    (descend 0b1111, 0b001, 0b000, 0b000000),
++    (descend 0b010111, (operand "$dst", 3), (slice "$num", 6, 0))
++  );
++}
++}
++}
++
++// The same register twice
++let Predicates = [AtLeastM68881] in {
++foreach N = ["sinh", "lognp1", "etoxm1", "tanh", "atan", "asin", "atanh", "sin",
++             "tan", "etox", "twotox", "tentox", "logn", "log10", "log2", "cosh",
++             "acos", "cos", "getexp", "getman"] in
++def : InstAlias<"f"#N#".x\t$r",
++                (!cast<Instruction>("FA"#!toupper(N)#"fp_fp") MxFPR64:$r, MxFPR64:$r), 0>;
++foreach N = ["int", "intrz"] in
++def : InstAlias<"f"#N#".x\t$r",
++                (!cast<Instruction>("F"#!toupper(N)#"64fp_fp") MxFPR64:$r, MxFPR64:$r), 0>;
++foreach N = ["sqrt", "abs", "neg"] in
++def : InstAlias<"f"#N#".x\t$r",
++                (!cast<Instruction>("F"#!toupper(N)#"80fp_fp") MxFPR80:$r, MxFPR80:$r), 0>;
++}
++
++let Defs = [FPS] in {
++//===----------------------------------------------------------------------===//
++// Comparisons
++//===----------------------------------------------------------------------===//
++
++let Uses = [FPC], Predicates = [AtLeastM68881], isCompare = 1 in
++foreach SIZE = [64, 32] in
++let isCodeGenOnly = !eq(SIZE, 32) in {
++  defvar R = MxFAny<SIZE>.Op;
++  def FCMP#SIZE#"fp_fp"
++    : MxInst<(outs), (ins R:$src, R:$opd), "fcmp.x\t$opd, $src",
++             [(MxFCmp R.VT:$src, R.VT:$opd)]> {
++    let Inst = (ascend
++      (descend 0b1111, 0b001, 0b000, 0b000000),
++      (descend 0b000, (operand "$opd", 3), (operand "$src", 3), 0b0111000)
++    );
++  }
++  def FTST#SIZE#"fp"
++    : MxInst<(outs), (ins R:$opd), "ftst.x\t$opd", []> {
++    let Inst = (ascend
++      (descend 0b1111, 0b001, 0b000, 0b000000),
++      (descend 0b000, (operand "$opd", 3), 0b000, 0b0111010)
++    );
++  }
++  let mayLoad = 1 in
++  foreach FMT = ["s", "d", "l", "w"] in {
++    defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++    foreach AM = MxFLoadModes in
++    def FCMP#SIZE#FMT#"_"#AM
++      : MxFEaToReg<(outs),
++                   (ins R:$src, !cast<MxOpBundle>("MxOp"#F.Size#"AddrMode_"#AM).Op:$opd),
++                   "fcmp."#FMT#"\t$opd, $src", "src", MxFEncEA<AM, "opd">.Enc, F,
++                   0b0111000>;
++  }
++  foreach FMT = ["l", "w"] in {
++    defvar F = !cast<MxFFormat>("MxFFormat_"#FMT);
++    def FCMP#SIZE#FMT#"_d"
++      : MxFEaToReg<(outs), (ins R:$src, !cast<MxOperand>("MxDRD"#F.Size):$opd),
++                   "fcmp."#FMT#"\t$opd, $src", "src", MxFEncD<"opd">, F, 0b0111000>;
++  }
++  def FCMP#SIZE#"s_i"
++    : MxFEaToReg<(outs), (ins R:$src, MxFImm32:$opd), "fcmp.s\t$opd, $src", "src",
++                 MxFEncI<"opd", 32>, MxFFormat_s, 0b0111000>;
++  def FCMP#SIZE#"d_i"
++    : MxFEaToReg<(outs), (ins R:$src, MxFImm64:$opd), "fcmp.d\t$opd, $src", "src",
++                 MxFEncI<"opd", 64>, MxFFormat_d, 0b0111000>;
++}
++let Uses = [FPC], Predicates = [AtLeastM68881], isCompare = 1, mayLoad = 1 in
++foreach FMT = ["s", "d"] in
++foreach AM = MxFLoadModes in
++def FTST#FMT#"_"#AM
++  : MxInst<(outs), (ins !cast<MxOpBundle>("MxOp32AddrMode_"#AM).Op:$opd),
++           "ftst."#FMT#"\t$opd", []> {
++  let Inst = (ascend
++    (descend 0b1111, 0b001, 0b000, MxFEncEA<AM, "opd">.Enc.EA),
++    (descend 0b010, !cast<MxFFormat>("MxFFormat_"#FMT).Code, 0b000, 0b0111010),
++    MxFEncEA<AM, "opd">.Enc.Supplement
++  );
++}
++} // Defs = [FPS]
++
++// The predicates of the FPU. MxCOND_F* are the numbers in M68k::CondCode, 16
++// more than the predicate.
++class MxFCond<string name, bits<4> enc> {
++  string Name = name;
++  bits<4> Code = enc;
++  PatLeaf Cond = !cast<PatLeaf>("MxCONDF"#name);
++}
++defvar MxFCondNames = ["eq", "ogt", "oge", "olt", "ole", "ogl", "or",
++                       "un", "ueq", "ugt", "uge", "ult", "ule", "ne"];
++foreach I = !range(14) in {
++  defvar Name = MxFCondNames[I];
++  def MxCONDF#Name : PatLeaf<(i8 !add(I, 17))>;
++}
++
++foreach C = [MxFCond<"eq", 1>, MxFCond<"ogt", 2>, MxFCond<"oge", 3>,
++             MxFCond<"olt", 4>, MxFCond<"ole", 5>, MxFCond<"ogl", 6>,
++             MxFCond<"or", 7>, MxFCond<"un", 8>, MxFCond<"ueq", 9>,
++             MxFCond<"ugt", 10>, MxFCond<"uge", 11>, MxFCond<"ult", 12>,
++             MxFCond<"ule", 13>, MxFCond<"ne", 14>] in {
++  let isBranch = 1, isTerminator = 1, Uses = [FPS], Predicates = [AtLeastM68881] in {
++    // The assembler of GNU chooses the size for FJcc.
++    def FB#C.Name#"16"
++      : MxInst<(outs), (ins MxBrTarget16:$dst), "fj"#C.Name#"\t$dst", []> {
++      let Inst = (ascend
++        (descend 0b1111, 0b001, 0b010, 0b00, C.Code),
++        (operand "$dst", 16, (encoder "encodePCRelImm<16>"))
++      );
++    }
++    def FB#C.Name#"32"
++      : MxInst<(outs), (ins MxBrTarget32:$dst), "fb"#C.Name#".l\t$dst", []> {
++      let Inst = (ascend
++        (descend 0b1111, 0b001, 0b011, 0b00, C.Code),
++        (operand "$dst", 32, (encoder "encodePCRelImm<32>"),
++                             (decoder "DecodeImm32"))
++      );
++    }
++  }
++  def : Pat<(MxFBrCC bb:$target, C.Cond),
++            (!cast<Instruction>("FB"#C.Name#"16") MxBrTarget16:$target)>;
++
++  let Uses = [FPS], Predicates = [HasFScc] in
++  def FSET#"d8"#C.Name
++    : MxInst<(outs MxDRD8:$dst), (ins), "fs"#C.Name#"\t$dst",
++             [(set i8:$dst, (MxFSetCC C.Cond))]> {
++    let Inst = (ascend
++      (descend 0b1111, 0b001, 0b001, 0b000, (operand "$dst", 3)),
++      (descend 0b000000000000, C.Code)
++    );
++  }
++}
++
++// A branch around the other value
++let usesCustomInserter = 1 in {
++let Uses = [FPS] in {
++let Predicates = [HasNoFScc], Defs = [CCR] in
++def FSET8d_P : MxPseudo<(outs MxDRD8:$dst), (ins i8imm:$cond),
++                        [(set i8:$dst, (MxFSetCC imm:$cond))]>;
++let Predicates = [AtLeastM68881] in
++foreach T = [["8d", "MxDRD8"], ["16d", "MxDRD16"], ["32r", "MxXRD32"],
++             ["32fp", "MxFPR32"], ["64fp", "MxFPR64"]] in {
++  defvar R = !cast<MxOperand>(!head(!tail(T)));
++  def FCMOV#!head(T)
++    : MxPseudo<(outs R:$dst), (ins R:$t, R:$f, i8imm:$cond),
++               [(set R.VT:$dst, (MxFCmov R.VT:$t, R.VT:$f, imm:$cond))]>;
++}
++}
++let Uses = [CCR], Predicates = [AtLeastM68881] in
++foreach SIZE = [32, 64] in {
++  defvar R = MxFAny<SIZE>.Op;
++  def CMOV#SIZE#"fp"
++    : MxPseudo<(outs R:$dst), (ins R:$t, R:$f, i8imm:$cond),
++               [(set R.VT:$dst, (R.VT (MxCmov R.VT:$t, R.VT:$f, imm:$cond, CCR)))]>;
++}
++}
++
++// To the stack and back
++let Defs = [FPS], Uses = [FPC, SP], Predicates = [HasFPU881] in
++def FROUND64_P : MxPseudo<(outs MxFPR64:$dst), (ins MxFPR64:$src)>;
++
++// Conversion to an integer with the rounding mode of C on the 68040
++let usesCustomInserter = 1, Defs = [FPS, CCR], Uses = [FPC],
++    Predicates = [HasNoFINT] in
++foreach SIZE = [32, 64] in
++def FTOI#SIZE : MxPseudo<(outs MxDRD32:$dst), (ins MxFAny<SIZE>.Op:$src),
++                         [(set i32:$dst, (fp_to_sint MxFAny<SIZE>.Op.VT:$src))]>;
++
++//===----------------------------------------------------------------------===//
++// Patterns
++//===----------------------------------------------------------------------===//
++
++// A constant that is exact as float needs only 32 bits.
++def MxFBits32 : SDNodeXForm<fpimm, [{
++  APFloat F = N->getValueAPF();
++  bool Inexact;
++  F.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &Inexact);
++  return CurDAG->getTargetConstant(F.bitcastToAPInt().getZExtValue(), SDLoc(N),
++                                   MVT::i32);
++}]>;
++def MxFBits64 : SDNodeXForm<fpimm, [{
++  return CurDAG->getTargetConstant(N->getValueAPF().bitcastToAPInt(), SDLoc(N),
++                                   MVT::i64);
++}]>;
++def MxFImmS : PatLeaf<(fpimm), [{
++  APFloat F = N->getValueAPF();
++  bool Inexact;
++  return F.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven,
++                   &Inexact) == APFloat::opOK && !Inexact;
++}], MxFBits32>;
++def MxFImmD : PatLeaf<(fpimm), [{ return N->getValueType(0) == MVT::f64; }],
++                      MxFBits64>;
++def MxFImm0 : PatLeaf<(fpimm), [{ return N->isZero(); }]>;
++
++let Predicates = [AtLeastM68881] in {
++let AddedComplexity = 2 in {
++def : Pat<(f32 MxFImmS:$v), (FLD32s_i (MxFBits32 $v))>;
++def : Pat<(f64 MxFImmS:$v), (FLD64s_i (MxFBits32 $v))>;
++}
++def : Pat<(f64 MxFImmD:$v), (FLD64d_i (MxFBits64 $v))>;
++// A NaN with other bits
++def : Pat<(f32 fpimm:$v), (FLD32s_i (MxFBits32 $v))>;
++
++foreach AM = MxFLoadModes in {
++  defvar P32 = !cast<MxOpBundle>("MxOp32AddrMode_"#AM);
++  defvar P16 = !cast<MxOpBundle>("MxOp16AddrMode_"#AM);
++  def : Pat<(f32 (load P32.Pat:$a)), (!cast<MxInst>("FLD32s_"#AM) P32.Op:$a)>;
++  def : Pat<(f64 (load P32.Pat:$a)), (!cast<MxInst>("FLD64d_"#AM) P32.Op:$a)>;
++  def : Pat<(f64 (extloadf32 P32.Pat:$a)), (!cast<MxInst>("FLD64s_"#AM) P32.Op:$a)>;
++  def : Pat<(f64 (sint_to_fp (i32 (load P32.Pat:$a)))),
++            (!cast<MxInst>("FLD64l_"#AM) P32.Op:$a)>;
++  def : Pat<(f64 (sint_to_fp (i16 (load P16.Pat:$a)))),
++            (!cast<MxInst>("FLD64w_"#AM) P16.Op:$a)>;
++  def : Pat<(f32 (sint_to_fp (i16 (load P16.Pat:$a)))),
++            (!cast<MxInst>("FLD32w_"#AM) P16.Op:$a)>;
++}
++foreach AM = MxFStoreModes in {
++  defvar P32 = !cast<MxOpBundle>("MxOp32AddrMode_"#AM);
++  def : Pat<(store f32:$v, P32.Pat:$a), (!cast<MxInst>("FST32s_"#AM) P32.Op:$a, $v)>;
++  def : Pat<(store f64:$v, P32.Pat:$a), (!cast<MxInst>("FST64d_"#AM) P32.Op:$a, $v)>;
++  def : Pat<(truncstoref32 f64:$v, P32.Pat:$a),
++            (!cast<MxInst>("FST64s_"#AM) P32.Op:$a, $v)>;
++}
++
++def : Pat<(f64 (sint_to_fp i32:$v)), (FLD64l_d MxDRD32:$v)>;
++def : Pat<(f64 (sint_to_fp i16:$v)), (FLD64w_d MxDRD16:$v)>;
++def : Pat<(f32 (sint_to_fp i16:$v)), (FLD32w_d MxDRD16:$v)>;
++def : Pat<(f32 (bitconvert i32:$v)), (FLD32s_d MxDRD32:$v)>;
++def : Pat<(i32 (bitconvert f32:$v)), (FST32s_d $v)>;
++def : Pat<(f64 (fpextend f32:$v)), (COPY_TO_REGCLASS $v, FPDR64)>;
++// These round like the FPU does.
++def : Pat<(i32 (lrint f64:$v)), (FST64l_d $v)>;
++def : Pat<(i32 (lrint f32:$v)), (FST32l_d $v)>;
++
++def : Pat<(MxFCmp f64:$a, MxFImm0), (FTST64fp $a)>;
++def : Pat<(MxFCmp f32:$a, MxFImm0), (FTST32fp $a)>;
++foreach T = [f32, f64] in {
++  defvar SIZE = !if(!eq(T, f32), 32, 64);
++  defvar FMT = !if(!eq(T, f32), "s", "d");
++  let AddedComplexity = 1 in
++  def : Pat<(MxFCmp T:$a, MxFImmS:$b),
++            (!cast<MxInst>("FCMP"#SIZE#"s_i") $a, (MxFBits32 $b))>;
++  if !eq(SIZE, 64) then
++  def : Pat<(MxFCmp T:$a, MxFImmD:$b), (FCMP64d_i $a, (MxFBits64 $b))>;
++  if !eq(SIZE, 64) then
++  def : Pat<(MxFCmp f64:$a, (f64 (sint_to_fp i32:$b))),
++            (FCMP64l_d $a, MxDRD32:$b)>;
++  foreach AM = MxFLoadModes in {
++    defvar P = !cast<MxOpBundle>("MxOp32AddrMode_"#AM);
++    def : Pat<(MxFCmp T:$a, (T (load P.Pat:$b))),
++              (!cast<MxInst>("FCMP"#SIZE#FMT#"_"#AM) $a, P.Op:$b)>;
++    def : Pat<(MxFCmp (T (load P.Pat:$b)), MxFImm0),
++              (!cast<MxInst>("FTST"#FMT#"_"#AM) P.Op:$b)>;
++    if !eq(SIZE, 64) then
++    def : Pat<(MxFCmp f64:$a, (f64 (extloadf32 P.Pat:$b))),
++              (!cast<MxInst>("FCMP64s_"#AM) $a, P.Op:$b)>;
++  }
++}
++}
++
++let Predicates = [HasFPU881] in {
++// The number is only rounded when it leaves the FPU.
++def : Pat<(f32 (fpround f64:$v)), (FLD32s_d (FST64s_d $v))>;
++def : Pat<(f32 (sint_to_fp i32:$v)), (FLD32s_d (FST64s_d (FLD64l_d MxDRD32:$v)))>;
++foreach AM = MxFLoadModes in {
++defvar L = !cast<MxOpBundle>("MxOp32AddrMode_"#AM);
++def : Pat<(f32 (sint_to_fp (i32 (load L.Pat:$a)))),
++          (FLD32s_d (FST64s_d (!cast<MxInst>("FLD64l_"#AM) L.Op:$a)))>;
++}
++def : Pat<(f32 (MxFExact f32:$v)), (FLD32s_d (FST32s_d $v))>;
++def : Pat<(f64 (MxFExact f64:$v)), (FROUND64_P $v)>;
++foreach AM = MxFStoreModes in {
++defvar P = !cast<MxOpBundle>("MxOp32AddrMode_"#AM);
++let AddedComplexity = 1 in
++def : Pat<(store (f32 (sint_to_fp i32:$v)), P.Pat:$a),
++          (!cast<MxInst>("FST32s_"#AM) P.Op:$a, (FLD32l_d MxDRD32:$v))>;
++}
++}
++let Predicates = [HasFPU40] in {
++def : Pat<(f32 (MxFExact f32:$v)), (FSMOV32fp_fp $v)>;
++def : Pat<(f64 (MxFExact f64:$v)), (FDMOV64fp_fp $v)>;
++def : Pat<(f32 (sint_to_fp i32:$v)), (FSLD32l_d MxDRD32:$v)>;
++def : Pat<(f32 (fpround f64:$v)),
++          (FSMOV32fp_fp (COPY_TO_REGCLASS $v, FPDR32))>;
++foreach AM = MxFLoadModes in {
++defvar P = !cast<MxOpBundle>("MxOp32AddrMode_"#AM);
++def : Pat<(f32 (sint_to_fp (i32 (load P.Pat:$a)))),
++          (!cast<MxInst>("FSLD32l_"#AM) P.Op:$a)>;
++def : Pat<(f32 (fpround (f64 (load P.Pat:$a)))),
++          (!cast<MxInst>("FSLD32d_"#AM) P.Op:$a)>;
++}
++}
++let Predicates = [HasFINT] in {
++def : Pat<(i32 (fp_to_sint f64:$v)), (FST64l_d (FINTRZ64fp_fp $v))>;
++def : Pat<(i32 (fp_to_sint f32:$v)), (FST32l_d (FINTRZ32fp_fp $v))>;
++def : Pat<(f64 (ftrunc f64:$v)), (FINTRZ64fp_fp $v)>;
++def : Pat<(f32 (ftrunc f32:$v)), (FINTRZ32fp_fp $v)>;
++foreach N = [frint, fnearbyint] in {
++def : Pat<(f64 (N f64:$v)), (FINT64fp_fp $v)>;
++def : Pat<(f32 (N f32:$v)), (FINT32fp_fp $v)>;
++}
++}
++
++// Operations, with the rounding of the FPU
++multiclass MxFOpPat<SDNode N, string OP, ValueType T, string RND> {
++  defvar SIZE = !if(!eq(T, f32), 32, 64);
++  defvar FMT = !if(!eq(T, f32), "s", "d");
++  defvar I = "F"#!toupper(RND)#OP#SIZE;
++  def : Pat<(T (N T:$a, T:$b)), (!cast<MxInst>(I#"fp_fp") $a, $b)>;
++  let AddedComplexity = 1 in
++  def : Pat<(T (N T:$a, MxFImmS:$b)), (!cast<MxInst>(I#"s_i") $a, (MxFBits32 $b))>;
++  if !eq(SIZE, 64) then
++  def : Pat<(T (N T:$a, MxFImmD:$b)), (!cast<MxInst>(I#"d_i") $a, (MxFBits64 $b))>;
++  // An integer in float needs rounding first, unless it is short.
++  if !eq(SIZE, 64) then
++  def : Pat<(T (N T:$a, (T (sint_to_fp i32:$b)))),
++            (!cast<MxInst>(I#"l_d") $a, MxDRD32:$b)>;
++  def : Pat<(T (N T:$a, (T (sint_to_fp i16:$b)))),
++            (!cast<MxInst>(I#"w_d") $a, MxDRD16:$b)>;
++  foreach AM = MxFLoadModes in {
++    defvar P32 = !cast<MxOpBundle>("MxOp32AddrMode_"#AM);
++    defvar P16 = !cast<MxOpBundle>("MxOp16AddrMode_"#AM);
++    def : Pat<(T (N T:$a, (T (load P32.Pat:$b)))),
++              (!cast<MxInst>(I#FMT#"_"#AM) $a, P32.Op:$b)>;
++    def : Pat<(T (N T:$a, (T (sint_to_fp (i16 (load P16.Pat:$b)))))),
++              (!cast<MxInst>(I#"w_"#AM) $a, P16.Op:$b)>;
++    if !eq(SIZE, 64) then {
++      def : Pat<(f64 (N f64:$a, (f64 (extloadf32 P32.Pat:$b)))),
++                (!cast<MxInst>(I#"s_"#AM) $a, P32.Op:$b)>;
++      def : Pat<(f64 (N f64:$a, (f64 (sint_to_fp (i32 (load P32.Pat:$b)))))),
++                (!cast<MxInst>(I#"l_"#AM) $a, P32.Op:$b)>;
++    }
++  }
++}
++multiclass MxFUnPat<SDNode N, string OP, ValueType T, string RND> {
++  defvar SIZE = !if(!eq(T, f32), 32, 64);
++  def : Pat<(T (N T:$a)), (!cast<MxInst>("F"#!toupper(RND)#OP#SIZE#"fp_fp") $a)>;
++}
++foreach R40 = [0, 1] in
++let Predicates = [!if(R40, HasFPU40, HasFPU881)] in
++foreach T = [f32, f64] in {
++  defvar RND = !if(R40, !if(!eq(T, f32), "s", "d"), "");
++  defm : MxFOpPat<fadd, "ADD", T, RND>;
++  defm : MxFOpPat<fsub, "SUB", T, RND>;
++  defm : MxFOpPat<fmul, "MUL", T, RND>;
++  defm : MxFOpPat<fdiv, "DIV", T, RND>;
++  defm : MxFUnPat<fsqrt, "SQRT", T, RND>;
++  defm : MxFUnPat<fneg,  "NEG",  T, RND>;
++  defm : MxFUnPat<fabs,  "ABS",  T, RND>;
++}
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 219c51376..060d53a90 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -48,41 +48,6 @@ M68kInstrInfo::M68kInstrInfo(const M68kSubtarget &STI)
+                        M68k::RET),
+       Subtarget(STI), RI(STI) {}
+ 
+-static M68k::CondCode getCondFromBranchOpc(unsigned BrOpc) {
+-  switch (BrOpc) {
+-  default:
+-    return M68k::COND_INVALID;
+-  case M68k::Beq8:
+-    return M68k::COND_EQ;
+-  case M68k::Bne8:
+-    return M68k::COND_NE;
+-  case M68k::Blt8:
+-    return M68k::COND_LT;
+-  case M68k::Ble8:
+-    return M68k::COND_LE;
+-  case M68k::Bgt8:
+-    return M68k::COND_GT;
+-  case M68k::Bge8:
+-    return M68k::COND_GE;
+-  case M68k::Bcs8:
+-    return M68k::COND_CS;
+-  case M68k::Bls8:
+-    return M68k::COND_LS;
+-  case M68k::Bhi8:
+-    return M68k::COND_HI;
+-  case M68k::Bcc8:
+-    return M68k::COND_CC;
+-  case M68k::Bmi8:
+-    return M68k::COND_MI;
+-  case M68k::Bpl8:
+-    return M68k::COND_PL;
+-  case M68k::Bvs8:
+-    return M68k::COND_VS;
+-  case M68k::Bvc8:
+-    return M68k::COND_VC;
+-  }
+-}
+-
+ bool M68kInstrInfo::AnalyzeBranchImpl(MachineBasicBlock &MBB,
+                                       MachineBasicBlock *&TBB,
+                                       MachineBasicBlock *&FBB,
+@@ -269,7 +234,7 @@ unsigned M68kInstrInfo::removeBranch(MachineBasicBlock &MBB,
+     if (I->isDebugValue())
+       continue;
+     if (I->getOpcode() != M68k::BRA8 &&
+-        getCondFromBranchOpc(I->getOpcode()) == M68k::COND_INVALID)
++        M68k::GetCondFromBranchOpc(I->getOpcode()) == M68k::COND_INVALID)
+       break;
+     // Remove the branch.
+     I->eraseFromParent();
+@@ -805,7 +770,7 @@ bool M68kInstrInfo::isPCRelRegisterOperandLegal(
+ static MachineBasicBlock::iterator
+ findCopyPlaceWithoutCCR(const M68kRegisterInfo &RI, MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator MI, Register DstReg,
+-                        Register SrcReg) {
++                        Register SrcReg, Register Flags = M68k::CCR) {
+   for (auto I = MI; I != MBB.begin();) {
+     --I;
+     if (I->isDebugInstr())
+@@ -814,8 +779,8 @@ findCopyPlaceWithoutCCR(const M68kRegisterInfo &RI, MachineBasicBlock &MBB,
+         I->readsRegister(DstReg, &RI) || I->modifiesRegister(DstReg, &RI) ||
+         I->modifiesRegister(SrcReg, &RI))
+       return MBB.end();
+-    if (I->modifiesRegister(M68k::CCR, &RI))
+-      return I->readsRegister(M68k::CCR, &RI) ? MBB.end() : I;
++    if (I->modifiesRegister(Flags, &RI))
++      return I->readsRegister(Flags, &RI) ? MBB.end() : I;
+   }
+   return MBB.end();
+ }
+@@ -1047,6 +1012,39 @@ void M68kInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+     return;
+   }
+ 
++  if (M68k::FPDR80RegClass.contains(DstReg, SrcReg)) {
++    LiveRegUnits Live(RI);
++    Live.addLiveOuts(MBB);
++    for (auto I = MBB.end(); I != MI;) {
++      --I;
++      if (I != MI && !I->isDebugInstr())
++        Live.stepBackward(*I);
++    }
++    if (Live.available(M68k::FPS)) {
++      BuildMI(MBB, MI, DL, get(M68k::FMOV80fp_fp), DstReg)
++          .addReg(SrcReg, getKillRegState(KillSrc));
++      return;
++    }
++    // FMOVE changes the condition of a comparison. Move it before that.
++    auto Place = findCopyPlaceWithoutCCR(RI, MBB, MI, DstReg, SrcReg, M68k::FPS);
++    if (Place != MBB.end()) {
++      BuildMI(MBB, Place, DL, get(M68k::FMOV80fp_fp), DstReg).addReg(SrcReg);
++      if (MI->getNumOperands() > 2)
++        BuildMI(MBB, MI, DL, get(TargetOpcode::KILL), DstReg).addReg(DstReg);
++      return;
++    }
++    // FMOVEM does not change it.
++    BuildMI(MBB, MI, DL, get(M68k::FMOVM80em))
++        .addReg(M68k::SP)
++        .addImm(1 << RI.getEncodingValue(SrcReg))
++        .addReg(SrcReg, RegState::Implicit | getKillRegState(KillSrc));
++    BuildMI(MBB, MI, DL, get(M68k::FMOVM80mo))
++        .addImm(0x80 >> RI.getEncodingValue(DstReg))
++        .addReg(M68k::SP)
++        .addReg(DstReg, RegState::ImplicitDefine);
++    return;
++  }
++
+   // First deal with the normal symmetric copies.
+   if (M68k::XR32RegClass.contains(DstReg, SrcReg))
+     Opc = M68k::MOV32rr;
+@@ -1151,6 +1149,14 @@ unsigned getLoadStoreRegOpcode(unsigned Reg, const TargetRegisterClass *RC,
+     if (M68k::XR64RegClass.hasSubClassEq(RC))
+       return load ? M68k::MOVM64mp_P : M68k::MOVM64pm_P;
+     llvm_unreachable("Unknown 8-byte regclass");
++  case 12:
++    if (M68k::FPDR32RegClass.hasSubClassEq(RC))
++      return load ? M68k::FMOVM32mp_P : M68k::FMOVM32pm_P;
++    if (M68k::FPDR64RegClass.hasSubClassEq(RC))
++      return load ? M68k::FMOVM64mp_P : M68k::FMOVM64pm_P;
++    if (M68k::FPDR80RegClass.hasSubClassEq(RC))
++      return load ? M68k::FMOVM80mp_P : M68k::FMOVM80pm_P;
++    llvm_unreachable("Unknown 12-byte regclass");
+   }
+ }
+ 
+@@ -1171,7 +1177,7 @@ bool M68kInstrInfo::getStackSlotRange(const TargetRegisterClass *RC,
+                                       unsigned SubIdx, unsigned &Size,
+                                       unsigned &Offset,
+                                       const MachineFunction &MF) const {
+-  if (M68k::XR64RegClass.hasSubClassEq(RC))
++  if (M68k::XR64RegClass.hasSubClassEq(RC) || RI.getSpillSize(*RC) == 12)
+     return TargetInstrInfo::getStackSlotRange(RC, SubIdx, Size, Offset, MF);
+   // The slot size must be the maximum size so we can easily use MOVEM.L
+   Size = 4;
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.h b/llvm/lib/Target/M68k/M68kInstrInfo.h
+index 37f7b20bf..799610391 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.h
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.h
+@@ -49,13 +49,36 @@ enum CondCode {
+   COND_GT = 14, // Greater Than
+   COND_LE = 15, // Less or Equal
+   LAST_VALID_COND = COND_LE,
++  // Predicates of the FPU, 16 more than their code
++  COND_FEQ = 17,
++  COND_FOGT = 18,
++  COND_FOGE = 19,
++  COND_FOLT = 20,
++  COND_FOLE = 21,
++  COND_FOGL = 22,
++  COND_FOR = 23,
++  COND_FUN = 24,
++  COND_FUEQ = 25,
++  COND_FUGT = 26,
++  COND_FUGE = 27,
++  COND_FULT = 28,
++  COND_FULE = 29,
++  COND_FNE = 30,
+   COND_INVALID
+ };
+ 
+ // FIXME would be nice tablegen to generate these predicates and converters
+ // mb tag based
+ 
++/// Whether this is a condition of the FPU, in FPS and not in CCR.
++static inline bool IsFPCond(M68k::CondCode CC) {
++  return CC >= M68k::COND_FEQ && CC <= M68k::COND_FNE;
++}
++
+ static inline M68k::CondCode GetOppositeBranchCondition(M68k::CondCode CC) {
++  // The opposite predicate has all bits inverted.
++  if (IsFPCond(CC))
++    return M68k::CondCode(16 + ((CC - 16) ^ 15));
+   switch (CC) {
+   default:
+     llvm_unreachable("Illegal condition code!");
+@@ -126,6 +149,34 @@ static inline unsigned GetCondBranchFromCond(M68k::CondCode CC) {
+     return M68k::Bvs8;
+   case M68k::COND_VC:
+     return M68k::Bvc8;
++  case M68k::COND_FEQ:
++    return M68k::FBeq16;
++  case M68k::COND_FOGT:
++    return M68k::FBogt16;
++  case M68k::COND_FOGE:
++    return M68k::FBoge16;
++  case M68k::COND_FOLT:
++    return M68k::FBolt16;
++  case M68k::COND_FOLE:
++    return M68k::FBole16;
++  case M68k::COND_FOGL:
++    return M68k::FBogl16;
++  case M68k::COND_FOR:
++    return M68k::FBor16;
++  case M68k::COND_FUN:
++    return M68k::FBun16;
++  case M68k::COND_FUEQ:
++    return M68k::FBueq16;
++  case M68k::COND_FUGT:
++    return M68k::FBugt16;
++  case M68k::COND_FUGE:
++    return M68k::FBuge16;
++  case M68k::COND_FULT:
++    return M68k::FBult16;
++  case M68k::COND_FULE:
++    return M68k::FBule16;
++  case M68k::COND_FNE:
++    return M68k::FBne16;
+   }
+ }
+ 
+@@ -161,6 +212,34 @@ static inline M68k::CondCode GetCondFromBranchOpc(unsigned Opcode) {
+     return M68k::COND_VS;
+   case M68k::Bvc8:
+     return M68k::COND_VC;
++  case M68k::FBeq16:
++    return M68k::COND_FEQ;
++  case M68k::FBogt16:
++    return M68k::COND_FOGT;
++  case M68k::FBoge16:
++    return M68k::COND_FOGE;
++  case M68k::FBolt16:
++    return M68k::COND_FOLT;
++  case M68k::FBole16:
++    return M68k::COND_FOLE;
++  case M68k::FBogl16:
++    return M68k::COND_FOGL;
++  case M68k::FBor16:
++    return M68k::COND_FOR;
++  case M68k::FBun16:
++    return M68k::COND_FUN;
++  case M68k::FBueq16:
++    return M68k::COND_FUEQ;
++  case M68k::FBugt16:
++    return M68k::COND_FUGT;
++  case M68k::FBuge16:
++    return M68k::COND_FUGE;
++  case M68k::FBult16:
++    return M68k::COND_FULT;
++  case M68k::FBule16:
++    return M68k::COND_FULE;
++  case M68k::FBne16:
++    return M68k::COND_FNE;
+   }
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index a7c306452..d049dd9f6 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -904,5 +904,6 @@ include "M68kInstrBits.td"
+ include "M68kInstrArithmetic.td"
+ include "M68kInstrControl.td"
+ include "M68kInstrAtomics.td"
++include "M68kInstrFPU.td"
+ 
+ include "M68kInstrCompiler.td"
+diff --git a/llvm/lib/Target/M68k/M68kMachineFunction.h b/llvm/lib/Target/M68k/M68kMachineFunction.h
+index 2fefbb49c..453e7fef2 100644
+--- a/llvm/lib/Target/M68k/M68kMachineFunction.h
++++ b/llvm/lib/Target/M68k/M68kMachineFunction.h
+@@ -29,6 +29,8 @@ class M68kMachineFunctionInfo : public MachineFunctionInfo {
+   /// Size of the callee-saved register portion of the stack frame in bytes.
+   unsigned CalleeSavedFrameSize = 0;
+ 
++  std::optional<int> FPControlFrameIndex;
++
+   /// Number of bytes function pops on return (in addition to the space used by
+   /// the return address).  Used on windows platform for stdcall & fastcall
+   /// name decoration
+@@ -78,6 +80,12 @@ public:
+   void setRestoreBasePointer(const MachineFunction *MF);
+   int getRestoreBasePointerOffset() const { return RestoreBasePointerOffset; }
+ 
++  /// Where an interrupt handler saves FPCR, FPSR and FPIAR
++  std::optional<int> getFPControlFrameIndex() const {
++    return FPControlFrameIndex;
++  }
++  void setFPControlFrameIndex(int FI) { FPControlFrameIndex = FI; }
++
+   unsigned getCalleeSavedFrameSize() const { return CalleeSavedFrameSize; }
+   void setCalleeSavedFrameSize(unsigned bytes) { CalleeSavedFrameSize = bytes; }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index 026101dc6..cb6ba704b 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -59,15 +59,17 @@ M68kRegisterInfo::M68kRegisterInfo(const M68kSubtarget &ST)
+ 
+ const MCPhysReg *
+ M68kRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
++  bool HasFPU = MF->getSubtarget<M68kSubtarget>().atLeastM68881();
+   if (MF->getFunction().getCallingConv() == CallingConv::M68k_INTR)
+-    return CSR_Interrupt_SaveList;
+-  return CSR_STD_SaveList;
++    return HasFPU ? CSR_Interrupt_FPU_SaveList : CSR_Interrupt_SaveList;
++  return HasFPU ? CSR_FPU_SaveList : CSR_STD_SaveList;
+ }
+ 
+ const uint32_t *
+ M68kRegisterInfo::getCallPreservedMask(const MachineFunction &MF,
+                                        CallingConv::ID) const {
+-  return CSR_STD_RegMask;
++  return MF.getSubtarget<M68kSubtarget>().atLeastM68881() ? CSR_FPU_RegMask
++                                                          : CSR_STD_RegMask;
+ }
+ 
+ const uint32_t *M68kRegisterInfo::getNoPreservedMask() const {
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.td b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+index 7e95fb068..057e77601 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.td
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+@@ -141,12 +141,12 @@ let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<64,64,32>]> in {
+ let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<32,32,32>]> in
+ def SPC  : MxRegClass<[i32], 32, (add SP)>;
+ 
+-// Floating Point Data Registers
+-let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<32,32,32>]> in
++// Floating Point Data Registers. They are spilled with all their bits.
++let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<32,96,32>]> in
+ def FPDR32 : MxRegClass<[f32], 32, (sequence "FP%u", 0, 7)>;
+-let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<64,64,32>]> in
++let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<64,96,32>]> in
+ def FPDR64 : MxRegClass<[f64], 32, (add FPDR32)>;
+-let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<80,128,32>]> in
++let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<80,96,32>]> in
+ def FPDR80 : MxRegClass<[f80], 32, (add FPDR32)>;
+ 
+ let CopyCost = -1, isAllocatable = 0 in {
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.h b/llvm/lib/Target/M68k/M68kSubtarget.h
+index 9ac929214..82e3be116 100644
+--- a/llvm/lib/Target/M68k/M68kSubtarget.h
++++ b/llvm/lib/Target/M68k/M68kSubtarget.h
+@@ -88,6 +88,8 @@ public:
+   bool atLeastM68030() const { return SubtargetKind >= M30; }
+   bool atLeastM68040() const { return SubtargetKind >= M40; }
+   bool atLeastM68060() const { return SubtargetKind >= M60; }
++  bool isM68040() const { return SubtargetKind == M40; }
++  bool isM68060() const { return SubtargetKind == M60; }
+ 
+   /// Floating point support
+   bool hasFPU() const { return FPUKind.has_value(); }
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+index 41b1614c2..ce08d95b0 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -195,6 +195,24 @@ static unsigned getRelaxedOpcodeBranch(unsigned Op) {
+     return M68k::Ble32;
+   case M68k::Bvs16:
+     return M68k::Bvs32;
++#define FPU(CC)                                                                \
++  case M68k::FB##CC##16:                                                       \
++    return M68k::FB##CC##32;
++    FPU(eq)
++    FPU(ogt)
++    FPU(oge)
++    FPU(olt)
++    FPU(ole)
++    FPU(ogl)
++    FPU(or)
++    FPU(un)
++    FPU(ueq)
++    FPU(ugt)
++    FPU(uge)
++    FPU(ult)
++    FPU(ule)
++    FPU(ne)
++#undef FPU
+   }
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h b/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h
+index 68f9b4e42..12861949f 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kBaseInfo.h
+@@ -97,7 +97,7 @@ template <typename value_t> value_t swapWord(value_t Val) {
+   for (unsigned i = 0U; i != NumWords; ++i) {
+     uint16_t Part = (Val >> (i * 16)) & 0xFFFF;
+     Part = support::endian::byte_swap(Part, llvm::endianness::big);
+-    NewVal |= (Part << (i * 16));
++    NewVal |= static_cast<value_t>(Part) << (i * 16);
+   }
+   return NewVal;
+ }
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
+index 2476c7073..196b4430e 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
+@@ -33,6 +33,7 @@
+ #include "llvm/MC/MCInstrInfo.h"
+ #include "llvm/MC/MCSymbol.h"
+ #include "llvm/Support/ErrorHandling.h"
++#include "llvm/Support/Format.h"
+ #include "llvm/Support/raw_ostream.h"
+ 
+ using namespace llvm;
+@@ -86,6 +87,56 @@ void M68kInstPrinter::printImmediate(const MCInst *MI, unsigned opNum,
+     llvm_unreachable("Unknown immediate kind");
+ }
+ 
++// GNU as takes the bits of a floating point constant only in hexadecimal.
++void M68kInstPrinter::printFPImm32(const MCInst *MI, unsigned opNum,
++                                   raw_ostream &O) {
++  const MCOperand &MO = MI->getOperand(opNum);
++  if (!MO.isImm())
++    return printImmediate(MI, opNum, O);
++  O << '#' << format_hex(static_cast<uint32_t>(MO.getImm()), 10);
++}
++
++void M68kInstPrinter::printFPImm64(const MCInst *MI, unsigned opNum,
++                                   raw_ostream &O) {
++  const MCOperand &MO = MI->getOperand(opNum);
++  if (!MO.isImm())
++    return printImmediate(MI, opNum, O);
++  O << '#' << format_hex(static_cast<uint64_t>(MO.getImm()), 18);
++}
++
++static void printFPRegisters(uint8_t Mask, raw_ostream &O) {
++  if (!Mask) {
++    O << "#0";
++    return;
++  }
++  bool First = true;
++  for (int I = 0; I != 8; ++I) {
++    if (!(Mask >> I & 1))
++      continue;
++    int Last = I;
++    while (Mask >> (Last + 1) & 1)
++      ++Last;
++    if (!First)
++      O << '/';
++    First = false;
++    O << "%fp" << I;
++    if (Last != I)
++      O << (Last == I + 1 ? "/" : "-") << "%fp" << Last;
++    I = Last;
++  }
++}
++
++void M68kInstPrinter::printFPMask(const MCInst *MI, unsigned opNum,
++                                  raw_ostream &O) {
++  printFPRegisters(
++      reverseBits(static_cast<uint8_t>(MI->getOperand(opNum).getImm())), O);
++}
++
++void M68kInstPrinter::printFPMaskPD(const MCInst *MI, unsigned opNum,
++                                    raw_ostream &O) {
++  printFPRegisters(MI->getOperand(opNum).getImm(), O);
++}
++
+ void M68kInstPrinter::printMoveMask(const MCInst *MI, unsigned opNum,
+                                     raw_ostream &O) {
+   unsigned Mask = MI->getOperand(opNum).getImm();
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h
+index cce38fe06..d1119919f 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h
+@@ -48,7 +48,12 @@ public:
+ private:
+   void printOperand(const MCInst *MI, unsigned opNum, raw_ostream &O);
+   void printImmediate(const MCInst *MI, unsigned opNum, raw_ostream &O);
++  void printFPImm32(const MCInst *MI, unsigned opNum, raw_ostream &O);
++  void printFPImm64(const MCInst *MI, unsigned opNum, raw_ostream &O);
+   /// Print register mask for MOVEM instruction in order D0-D7,A0-A7
++  /// FMOVEM.X: bit 7 is %fp0, or bit 0 with a predecrement.
++  void printFPMask(const MCInst *MI, unsigned opNum, raw_ostream &O);
++  void printFPMaskPD(const MCInst *MI, unsigned opNum, raw_ostream &O);
+   void printMoveMask(const MCInst *MI, unsigned opNum, raw_ostream &O);
+   /// Print register mask for MOVEM instruction in order A7-A0,D7-D0
+   void printMoveMaskR(const MCInst *MI, unsigned opNum, raw_ostream &O);
+diff --git a/llvm/test/CodeGen/M68k/fpu-flags.ll b/llvm/test/CodeGen/M68k/fpu-flags.ll
+new file mode 100644
+index 000000000..34cf3b084
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/fpu-flags.ll
+@@ -0,0 +1,24 @@
++; RUN: llc -mtriple=m68k -mcpu=M68040 -verify-machineinstrs < %s | FileCheck %s
++
++; The select with a condition of the FPU makes new blocks. The flags of the
++; integer unit are live there, and what sets them must stay.
++; CHECK-LABEL: flags:
++; CHECK:     {{fs[a-z]+}} [[A:%d[0-7]]]
++; CHECK:     {{fs[a-z]+}} [[B:%d[0-7]]]
++; CHECK:     or.b [[A]], [[B]]
++; CHECK:     {{b(ne|eq)}}
++define double @flags(double %a, double %b, double %c, double %d, double %x, double %y, double %z) nounwind {
++  %1 = fcmp oeq double %a, %b
++  %2 = fcmp olt double %c, %d
++  %or = select i1 %1, i1 true, i1 %2
++  %3 = fcmp ult double %x, %y
++  %e = fadd double %x, %y
++  %u = select i1 %3, double %e, double %x
++  %f = fadd double %z, 5.0e-1
++  %r = select i1 %or, double %f, double %z
++  %g = fadd double %y, 2.0
++  %s = select i1 %or, double %u, double %g
++  %t = fadd double %r, %s
++  %w = fadd double %t, %u
++  ret double %w
++}
+diff --git a/llvm/test/CodeGen/M68k/fpu-interrupt.ll b/llvm/test/CodeGen/M68k/fpu-interrupt.ll
+new file mode 100644
+index 000000000..d286b3f21
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/fpu-interrupt.ll
+@@ -0,0 +1,44 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc -mtriple=m68k -mcpu=M68040 -verify-machineinstrs < %s | FileCheck %s
++
++; An interrupt can come between any two instructions, so the handler saves the
++; registers of the FPU and its control registers.
++@x = global double 0.0
++define cc101 void @handler(ptr %frame) nounwind {
++; CHECK-LABEL: handler:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %a0, -(%sp)
++; CHECK-NEXT:    lea (-24,%sp), %sp
++; CHECK-NEXT:    fmovem.x %fp0, (12,%sp) | 24-byte Folded Spill
++; CHECK-NEXT:    fmovem.l %fpcr/%fpsr/%fpiar, (0,%sp) | 12-byte Folded Spill
++; CHECK-NEXT:    lea (x,%pc), %a0
++; CHECK-NEXT:    fmove.d (%a0), %fp0
++; CHECK-NEXT:    fdmul.x %fp0, %fp0
++; CHECK-NEXT:    fmove.d %fp0, (%a0)
++; CHECK-NEXT:    fmovem.l (0,%sp), %fpcr/%fpsr/%fpiar | 12-byte Folded Reload
++; CHECK-NEXT:    fmovem.x (12,%sp), %fp0 | 24-byte Folded Reload
++; CHECK-NEXT:    lea (24,%sp), %sp
++; CHECK-NEXT:    move.l (%sp)+, %a0
++; CHECK-NEXT:    rte
++  %a = load volatile double, ptr @x
++  %b = fmul double %a, %a
++  store volatile double %b, ptr @x
++  ret void
++}
++declare void @g()
++define cc101 void @call(ptr %frame) nounwind {
++; CHECK-LABEL: call:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    movem.l %d0-%d1/%a0-%a1, -(%sp) | 20-byte Folded Spill
++; CHECK-NEXT:    lea (-36,%sp), %sp
++; CHECK-NEXT:    fmovem.x %fp0/%fp1, (12,%sp) | 36-byte Folded Spill
++; CHECK-NEXT:    fmovem.l %fpcr/%fpsr/%fpiar, (0,%sp) | 12-byte Folded Spill
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    fmovem.l (0,%sp), %fpcr/%fpsr/%fpiar | 12-byte Folded Reload
++; CHECK-NEXT:    fmovem.x (12,%sp), %fp0/%fp1 | 36-byte Folded Reload
++; CHECK-NEXT:    lea (36,%sp), %sp
++; CHECK-NEXT:    movem.l (%sp)+, %d0-%d1/%a0-%a1 | 20-byte Folded Reload
++; CHECK-NEXT:    rte
++  call void @g()
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/fpu-library.ll b/llvm/test/CodeGen/M68k/fpu-library.ll
+new file mode 100644
+index 000000000..0492e47ac
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/fpu-library.ll
+@@ -0,0 +1,63 @@
++; NOTE: Every one of these is a call; there used to be no pattern for them on
++; the CPUs with an FPU.
++; RUN: llc -mtriple=m68k-linux-gnu -mcpu=M68020 -mattr=+isa-68881 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=m68k-linux-gnu -mcpu=M68040 -verify-machineinstrs < %s | FileCheck %s
++; RUN: llc -mtriple=m68k-linux-gnu -mcpu=M68060 -verify-machineinstrs < %s | FileCheck %s
++
++define double @math(double %a, double %b) nounwind {
++; CHECK-LABEL: math:
++; CHECK-DAG:     jsr sin
++; CHECK-DAG:     jsr cos
++; CHECK-DAG:     jsr pow
++  %s = call double @llvm.sin.f64(double %a)
++  %c = call double @llvm.cos.f64(double %b)
++  %t = fadd double %s, %c
++  %p = call double @llvm.pow.f64(double %t, double %b)
++  ret double %p
++}
++
++define float @mathf(float %a, float %b) nounwind {
++; CHECK-LABEL: mathf:
++; CHECK-DAG:     jsr sinf
++; CHECK-DAG:     jsr cosf
++; CHECK-DAG:     jsr powf
++  %s = call float @llvm.sin.f32(float %a)
++  %c = call float @llvm.cos.f32(float %b)
++  %t = fadd float %s, %c
++  %p = call float @llvm.pow.f32(float %t, float %b)
++  ret float %p
++}
++
++define double @half_to_double(ptr %p) nounwind {
++; CHECK-LABEL: half_to_double:
++; CHECK:         jsr __extendhfsf2
++  %h = load half, ptr %p
++  %d = fpext half %h to double
++  ret double %d
++}
++
++define void @to_half(ptr %p, float %f, double %d) nounwind {
++; CHECK-LABEL: to_half:
++; CHECK:         jsr __truncsfhf2
++; CHECK:         jsr __truncdfhf2
++  %a = fptrunc float %f to half
++  store volatile half %a, ptr %p
++  %b = fptrunc double %d to half
++  store volatile half %b, ptr %p
++  ret void
++}
++
++define float @half_to_float_strict(ptr %p) nounwind strictfp {
++; CHECK-LABEL: half_to_float_strict:
++; CHECK:         jsr __extendhfsf2
++  %h = load half, ptr %p
++  %f = call float @llvm.experimental.constrained.fpext.f32.f16(half %h, metadata !"fpexcept.strict") strictfp
++  ret float %f
++}
++
++define i1 @compare_strict(double %a, double %b) nounwind strictfp {
++; CHECK-LABEL: compare_strict:
++; CHECK:         fcmp
++  %c = call i1 @llvm.experimental.constrained.fcmp.f64(double %a, double %b, metadata !"olt", metadata !"fpexcept.strict") strictfp
++  ret i1 %c
++}
+diff --git a/llvm/test/CodeGen/M68k/fpu-spill.ll b/llvm/test/CodeGen/M68k/fpu-spill.ll
+new file mode 100644
+index 000000000..af87fd94c
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/fpu-spill.ll
+@@ -0,0 +1,11 @@
++; RUN: llc -mtriple=m68k -mcpu=M68020 -mattr=+isa-68881 -verify-machineinstrs < %s | FileCheck %s
++
++; A spill keeps all 80 bits, and FMOVEM does not change the condition codes.
++; CHECK-LABEL: f:
++; CHECK: fmovem.x %fp0, ({{[0-9]+}},%sp) | 12-byte Folded Spill
++; CHECK: fmovem.x ({{[0-9]+}},%sp), %fp0 | 12-byte Folded Reload
++define double @f(double %a, double %b) nounwind {
++  %s = fadd double %a, %b
++  call void asm sideeffect "", "~{fp0},~{fp1},~{fp2},~{fp3},~{fp4},~{fp5},~{fp6},~{fp7}"()
++  ret double %s
++}
+diff --git a/llvm/test/CodeGen/M68k/fpu.ll b/llvm/test/CodeGen/M68k/fpu.ll
+new file mode 100644
+index 000000000..6604e1088
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/fpu.ll
+@@ -0,0 +1,506 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc -mtriple=m68k -mcpu=M68020 -mattr=+isa-68881 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,M68881
++; RUN: llc -mtriple=m68k -mcpu=M68040 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,M68040
++; RUN: llc -mtriple=m68k -mcpu=M68060 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,M68060
++
++define double @add(double %a, double %b) nounwind {
++; M68881-LABEL: add:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fadd.d (12,%sp), %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: add:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.d (4,%sp), %fp0
++; M68040-NEXT:    fdadd.d (12,%sp), %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: add:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.d (4,%sp), %fp0
++; M68060-NEXT:    fdadd.d (12,%sp), %fp0
++; M68060-NEXT:    rts
++  %r = fadd double %a, %b
++  ret double %r
++}
++define float @muls(float %a, float %b) nounwind {
++; M68881-LABEL: muls:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.s (4,%sp), %fp0
++; M68881-NEXT:    fmul.s (8,%sp), %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: muls:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.s (4,%sp), %fp0
++; M68040-NEXT:    fsmul.s (8,%sp), %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: muls:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.s (4,%sp), %fp0
++; M68060-NEXT:    fsmul.s (8,%sp), %fp0
++; M68060-NEXT:    rts
++  %r = fmul float %a, %b
++  ret float %r
++}
++define double @div_const(double %a) nounwind {
++; M68881-LABEL: div_const:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fdiv.d #0x3fb999999999999a, %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: div_const:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.d (4,%sp), %fp0
++; M68040-NEXT:    fddiv.d #0x3fb999999999999a, %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: div_const:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.d (4,%sp), %fp0
++; M68060-NEXT:    fddiv.d #0x3fb999999999999a, %fp0
++; M68060-NEXT:    rts
++  %r = fdiv double %a, 1.0e-1
++  ret double %r
++}
++define double @sqrt(double %a) nounwind {
++; M68881-LABEL: sqrt:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fsqrt.x %fp0, %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: sqrt:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.d (4,%sp), %fp0
++; M68040-NEXT:    fdsqrt.x %fp0, %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: sqrt:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.d (4,%sp), %fp0
++; M68060-NEXT:    fdsqrt.x %fp0, %fp0
++; M68060-NEXT:    rts
++  %r = call double @llvm.sqrt.f64(double %a)
++  ret double %r
++}
++define float @round_to_float(double %a) nounwind {
++; M68881-LABEL: round_to_float:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fmove.s %fp0, %d0
++; M68881-NEXT:    fmove.s %d0, %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: round_to_float:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fsmove.d (4,%sp), %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: round_to_float:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fsmove.d (4,%sp), %fp0
++; M68060-NEXT:    rts
++  %r = fptrunc double %a to float
++  ret float %r
++}
++
++define float @from_i32(i32 %a) nounwind {
++; M68881-LABEL: from_i32:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.l (4,%sp), %fp0
++; M68881-NEXT:    fmove.s %fp0, %d0
++; M68881-NEXT:    fmove.s %d0, %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: from_i32:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fsmove.l (4,%sp), %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: from_i32:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fsmove.l (4,%sp), %fp0
++; M68060-NEXT:    rts
++  %r = sitofp i32 %a to float
++  ret float %r
++}
++define double @from_u32(i32 %a) nounwind {
++; M68881-LABEL: from_u32:
++; M68881:       | %bb.0:
++; M68881-NEXT:    subq.l #8, %sp
++; M68881-NEXT:    move.l (12,%sp), (4,%sp)
++; M68881-NEXT:    move.l #1127219200, (%sp)
++; M68881-NEXT:    fmove.s #0xd9800000, %fp0
++; M68881-NEXT:    fadd.d (0,%sp), %fp0
++; M68881-NEXT:    addq.l #8, %sp
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: from_u32:
++; M68040:       | %bb.0:
++; M68040-NEXT:    subq.l #8, %sp
++; M68040-NEXT:    move.l (12,%sp), (4,%sp)
++; M68040-NEXT:    move.l #1127219200, (%sp)
++; M68040-NEXT:    fmove.s #0xd9800000, %fp0
++; M68040-NEXT:    fdadd.d (0,%sp), %fp0
++; M68040-NEXT:    addq.l #8, %sp
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: from_u32:
++; M68060:       | %bb.0:
++; M68060-NEXT:    subq.l #8, %sp
++; M68060-NEXT:    move.l (12,%sp), (4,%sp)
++; M68060-NEXT:    move.l #1127219200, (%sp)
++; M68060-NEXT:    fmove.s #0xd9800000, %fp0
++; M68060-NEXT:    fdadd.d (0,%sp), %fp0
++; M68060-NEXT:    addq.l #8, %sp
++; M68060-NEXT:    rts
++  %r = uitofp i32 %a to double
++  ret double %r
++}
++; The library returns 64 bits of precision.
++define double @from_i64(i64 %a) nounwind {
++; M68881-LABEL: from_i64:
++; M68881:       | %bb.0:
++; M68881-NEXT:    move.l (8,%sp), -(%sp)
++; M68881-NEXT:    move.l (8,%sp), -(%sp)
++; M68881-NEXT:    jsr __floatdidf
++; M68881-NEXT:    addq.l #8, %sp
++; M68881-NEXT:    fmove.d %fp0, -(%sp)
++; M68881-NEXT:    fmove.d (%sp)+, %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: from_i64:
++; M68040:       | %bb.0:
++; M68040-NEXT:    move.l (8,%sp), -(%sp)
++; M68040-NEXT:    move.l (8,%sp), -(%sp)
++; M68040-NEXT:    jsr __floatdidf
++; M68040-NEXT:    addq.l #8, %sp
++; M68040-NEXT:    fdmove.x %fp0, %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: from_i64:
++; M68060:       | %bb.0:
++; M68060-NEXT:    move.l (8,%sp), -(%sp)
++; M68060-NEXT:    move.l (8,%sp), -(%sp)
++; M68060-NEXT:    jsr __floatdidf
++; M68060-NEXT:    addq.l #8, %sp
++; M68060-NEXT:    fdmove.x %fp0, %fp0
++; M68060-NEXT:    rts
++  %r = sitofp i64 %a to double
++  ret double %r
++}
++define double @add_i16(double %a, ptr %p) nounwind {
++; M68881-LABEL: add_i16:
++; M68881:       | %bb.0:
++; M68881-NEXT:    move.l (12,%sp), %a0
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fadd.w (%a0), %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: add_i16:
++; M68040:       | %bb.0:
++; M68040-NEXT:    move.l (12,%sp), %a0
++; M68040-NEXT:    fmove.d (4,%sp), %fp0
++; M68040-NEXT:    fdadd.w (%a0), %fp0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: add_i16:
++; M68060:       | %bb.0:
++; M68060-NEXT:    move.l (12,%sp), %a0
++; M68060-NEXT:    fmove.d (4,%sp), %fp0
++; M68060-NEXT:    fdadd.w (%a0), %fp0
++; M68060-NEXT:    rts
++  %i = load i16, ptr %p
++  %f = sitofp i16 %i to double
++  %r = fadd double %a, %f
++  ret double %r
++}
++define i32 @to_i32(double %a) nounwind {
++; M68881-LABEL: to_i32:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fintrz.x %fp0, %fp0
++; M68881-NEXT:    fmove.l %fp0, %d0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: to_i32:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.d (4,%sp), %fp0
++; M68040-NEXT:    fmove.l %fpcr, %d1
++; M68040-NEXT:    move.l %d1, %d0
++; M68040-NEXT:    and.l #-49, %d0
++; M68040-NEXT:    or.l #16, %d0
++; M68040-NEXT:    fmove.l %d0, %fpcr
++; M68040-NEXT:    fmove.l %fp0, %d0
++; M68040-NEXT:    fmove.l %d1, %fpcr
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: to_i32:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.d (4,%sp), %fp0
++; M68060-NEXT:    fintrz.x %fp0, %fp0
++; M68060-NEXT:    fmove.l %fp0, %d0
++; M68060-NEXT:    rts
++  %r = fptosi double %a to i32
++  ret i32 %r
++}
++define i16 @to_i16(float %a) nounwind {
++; M68881-LABEL: to_i16:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.s (4,%sp), %fp0
++; M68881-NEXT:    fintrz.x %fp0, %fp0
++; M68881-NEXT:    fmove.l %fp0, %d0
++; M68881-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: to_i16:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.s (4,%sp), %fp0
++; M68040-NEXT:    fmove.l %fpcr, %d1
++; M68040-NEXT:    move.l %d1, %d0
++; M68040-NEXT:    and.l #-49, %d0
++; M68040-NEXT:    or.l #16, %d0
++; M68040-NEXT:    fmove.l %d0, %fpcr
++; M68040-NEXT:    fmove.l %fp0, %d0
++; M68040-NEXT:    fmove.l %d1, %fpcr
++; M68040-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: to_i16:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.s (4,%sp), %fp0
++; M68060-NEXT:    fintrz.x %fp0, %fp0
++; M68060-NEXT:    fmove.l %fp0, %d0
++; M68060-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68060-NEXT:    rts
++  %r = fptosi float %a to i16
++  ret i16 %r
++}
++define double @trunc(double %a) nounwind {
++; M68881-LABEL: trunc:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fintrz.x %fp0, %fp0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: trunc:
++; M68040:       | %bb.0:
++; M68040-NEXT:    move.l (8,%sp), -(%sp)
++; M68040-NEXT:    move.l (8,%sp), -(%sp)
++; M68040-NEXT:    jsr trunc
++; M68040-NEXT:    addq.l #8, %sp
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: trunc:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.d (4,%sp), %fp0
++; M68060-NEXT:    fintrz.x %fp0, %fp0
++; M68060-NEXT:    rts
++  %r = call double @llvm.trunc.f64(double %a)
++  ret double %r
++}
++
++define i1 @less(double %a, double %b) nounwind {
++; M68881-LABEL: less:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.d (4,%sp), %fp0
++; M68881-NEXT:    fcmp.d (12,%sp), %fp0
++; M68881-NEXT:    fsolt %d0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: less:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.d (4,%sp), %fp0
++; M68040-NEXT:    fcmp.d (12,%sp), %fp0
++; M68040-NEXT:    fsolt %d0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: less:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.d (4,%sp), %fp0
++; M68060-NEXT:    fcmp.d (12,%sp), %fp0
++; M68060-NEXT:    moveq #0, %d1
++; M68060-NEXT:    moveq #-1, %d0
++; M68060-NEXT:    fjolt .LBB12_2
++; M68060-NEXT:  | %bb.1:
++; M68060-NEXT:    move.b %d1, %d0
++; M68060-NEXT:  .LBB12_2:
++; M68060-NEXT:    rts
++  %r = fcmp olt double %a, %b
++  ret i1 %r
++}
++define i1 @one(float %a, float %b) nounwind {
++; M68881-LABEL: one:
++; M68881:       | %bb.0:
++; M68881-NEXT:    fmove.s (4,%sp), %fp0
++; M68881-NEXT:    fcmp.s (8,%sp), %fp0
++; M68881-NEXT:    fsogl %d0
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: one:
++; M68040:       | %bb.0:
++; M68040-NEXT:    fmove.s (4,%sp), %fp0
++; M68040-NEXT:    fcmp.s (8,%sp), %fp0
++; M68040-NEXT:    fsogl %d0
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: one:
++; M68060:       | %bb.0:
++; M68060-NEXT:    fmove.s (4,%sp), %fp0
++; M68060-NEXT:    fcmp.s (8,%sp), %fp0
++; M68060-NEXT:    moveq #0, %d1
++; M68060-NEXT:    moveq #-1, %d0
++; M68060-NEXT:    fjogl .LBB13_2
++; M68060-NEXT:  | %bb.1:
++; M68060-NEXT:    move.b %d1, %d0
++; M68060-NEXT:  .LBB13_2:
++; M68060-NEXT:    rts
++  %r = fcmp one float %a, %b
++  ret i1 %r
++}
++define double @select(double %a, double %b, double %x, double %y) nounwind {
++; CHECK-LABEL: select:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    fmove.d (12,%sp), %fp0
++; CHECK-NEXT:    fmove.d (4,%sp), %fp1
++; CHECK-NEXT:    fcmp.x %fp0, %fp1
++; CHECK-NEXT:    fjuge .LBB14_1
++; CHECK-NEXT:  | %bb.2:
++; CHECK-NEXT:    lea (28,%sp), %a0
++; CHECK-NEXT:    fmove.d (%a0), %fp0
++; CHECK-NEXT:    rts
++; CHECK-NEXT:  .LBB14_1:
++; CHECK-NEXT:    lea (20,%sp), %a0
++; CHECK-NEXT:    fmove.d (%a0), %fp0
++; CHECK-NEXT:    rts
++  %c = fcmp uge double %a, %b
++  %r = select i1 %c, double %x, double %y
++  ret double %r
++}
++declare void @g()
++define void @branch(double %a) nounwind {
++; CHECK-LABEL: branch:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    ftst.d (4,%sp)
++; CHECK-NEXT:    fjule .LBB15_2
++; CHECK-NEXT:  | %bb.1: | %yes
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:  .LBB15_2: | %no
++; CHECK-NEXT:    rts
++  %c = fcmp ogt double %a, 0.0
++  br i1 %c, label %yes, label %no
++yes:
++  call void @g()
++  br label %no
++no:
++  ret void
++}
++
++; Two integers are faster and do not change a NaN.
++define void @copy(ptr %p, ptr %q) nounwind {
++; CHECK-LABEL: copy:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.l (4,%a0), %d0
++; CHECK-NEXT:    move.l (8,%sp), %a1
++; CHECK-NEXT:    move.l (%a0), (%a1)+
++; CHECK-NEXT:    move.l %d0, (%a1)+
++; CHECK-NEXT:    rts
++  %a = load double, ptr %p
++  store double %a, ptr %q
++  ret void
++}
++define void @store_const(ptr %p) nounwind {
++; CHECK-LABEL: store_const:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.l #1072693248, (%a0)+
++; CHECK-NEXT:    clr.l (%a0)+
++; CHECK-NEXT:    rts
++  store double 1.0, ptr %p
++  ret void
++}
++
++; The value is in a register that the call preserves, with all 80 bits.
++declare double @h(double)
++define double @saved(double %a) {
++; M68881-LABEL: saved:
++; M68881:         .cfi_startproc
++; M68881-NEXT:  | %bb.0:
++; M68881-NEXT:    lea (-12,%sp), %sp
++; M68881-NEXT:    .cfi_def_cfa_offset 16
++; M68881-NEXT:    fmovem.x %fp2, (0,%sp) | 24-byte Folded Spill
++; M68881-NEXT:    .cfi_offset %fp2, -16
++; M68881-NEXT:    move.l (20,%sp), -(%sp)
++; M68881-NEXT:    .cfi_adjust_cfa_offset 4
++; M68881-NEXT:    move.l (20,%sp), -(%sp)
++; M68881-NEXT:    .cfi_adjust_cfa_offset 4
++; M68881-NEXT:    jsr h
++; M68881-NEXT:    addq.l #8, %sp
++; M68881-NEXT:    .cfi_adjust_cfa_offset -8
++; M68881-NEXT:    fmove.x %fp0, %fp2
++; M68881-NEXT:    subq.l #8, %sp
++; M68881-NEXT:    .cfi_adjust_cfa_offset 8
++; M68881-NEXT:    fmove.d %fp2, (%sp)
++; M68881-NEXT:    jsr h
++; M68881-NEXT:    fadd.x %fp2, %fp0
++; M68881-NEXT:    fmovem.x (8,%sp), %fp2 | 24-byte Folded Reload
++; M68881-NEXT:    lea (20,%sp), %sp
++; M68881-NEXT:    rts
++;
++; M68040-LABEL: saved:
++; M68040:         .cfi_startproc
++; M68040-NEXT:  | %bb.0:
++; M68040-NEXT:    lea (-12,%sp), %sp
++; M68040-NEXT:    .cfi_def_cfa_offset 16
++; M68040-NEXT:    fmovem.x %fp2, (0,%sp) | 24-byte Folded Spill
++; M68040-NEXT:    .cfi_offset %fp2, -16
++; M68040-NEXT:    move.l (20,%sp), -(%sp)
++; M68040-NEXT:    .cfi_adjust_cfa_offset 4
++; M68040-NEXT:    move.l (20,%sp), -(%sp)
++; M68040-NEXT:    .cfi_adjust_cfa_offset 4
++; M68040-NEXT:    jsr h
++; M68040-NEXT:    addq.l #8, %sp
++; M68040-NEXT:    .cfi_adjust_cfa_offset -8
++; M68040-NEXT:    fmove.x %fp0, %fp2
++; M68040-NEXT:    subq.l #8, %sp
++; M68040-NEXT:    .cfi_adjust_cfa_offset 8
++; M68040-NEXT:    fmove.d %fp2, (%sp)
++; M68040-NEXT:    jsr h
++; M68040-NEXT:    fdadd.x %fp2, %fp0
++; M68040-NEXT:    fmovem.x (8,%sp), %fp2 | 24-byte Folded Reload
++; M68040-NEXT:    lea (20,%sp), %sp
++; M68040-NEXT:    rts
++;
++; M68060-LABEL: saved:
++; M68060:         .cfi_startproc
++; M68060-NEXT:  | %bb.0:
++; M68060-NEXT:    lea (-12,%sp), %sp
++; M68060-NEXT:    .cfi_def_cfa_offset 16
++; M68060-NEXT:    fmovem.x %fp2, (0,%sp) | 24-byte Folded Spill
++; M68060-NEXT:    .cfi_offset %fp2, -16
++; M68060-NEXT:    move.l (20,%sp), -(%sp)
++; M68060-NEXT:    .cfi_adjust_cfa_offset 4
++; M68060-NEXT:    move.l (20,%sp), -(%sp)
++; M68060-NEXT:    .cfi_adjust_cfa_offset 4
++; M68060-NEXT:    jsr h
++; M68060-NEXT:    addq.l #8, %sp
++; M68060-NEXT:    .cfi_adjust_cfa_offset -8
++; M68060-NEXT:    fmove.x %fp0, %fp2
++; M68060-NEXT:    subq.l #8, %sp
++; M68060-NEXT:    .cfi_adjust_cfa_offset 8
++; M68060-NEXT:    fmove.d %fp2, (%sp)
++; M68060-NEXT:    jsr h
++; M68060-NEXT:    fdadd.x %fp2, %fp0
++; M68060-NEXT:    fmovem.x (8,%sp), %fp2 | 24-byte Folded Reload
++; M68060-NEXT:    lea (20,%sp), %sp
++; M68060-NEXT:    rts
++  %b = call double @h(double %a)
++  %c = call double @h(double %b)
++  %r = fadd double %b, %c
++  ret double %r
++}
+diff --git a/llvm/test/MC/Disassembler/M68k/fp-data.txt b/llvm/test/MC/Disassembler/M68k/fp-data.txt
+index 4e953793c..7824aa16a 100644
+--- a/llvm/test/MC/Disassembler/M68k/fp-data.txt
++++ b/llvm/test/MC/Disassembler/M68k/fp-data.txt
+@@ -8,3 +8,29 @@
+ 
+ # CHECK: fdmove.x %fp3, %fp0
+ 0xf2 0x00 0x0c 0x44
++# CHECK: fmove.d (8,%a6), %fp0
++0xf2 0x2e 0x54 0x00 0x00 0x08
++
++# CHECK: fadd.w %d3, %fp1
++0xf2 0x03 0x50 0xa2
++
++# CHECK: fdmul.d #0x3fb999999999999a, %fp2
++0xf2 0x3c 0x55 0x67 0x3f 0xb9 0x99 0x99 0x99 0x99 0x99 0x9a
++
++# CHECK: fcmp.s #0x3fc00000, %fp0
++0xf2 0x3c 0x44 0x38 0x3f 0xc0 0x00 0x00
++
++# CHECK: fsogt %d2
++0xf2 0x42 0x00 0x02
++
++# CHECK: fmovem.x %fp2-%fp7, -(%sp)
++0xf2 0x27 0xe0 0xfc
++
++# CHECK: fmovem.x (12,%sp), %fp2/%fp3/%fp5
++0xf2 0x2f 0xd0 0x34 0x00 0x0c
++
++# CHECK: fmove.l %d0, %fpcr
++0xf2 0x00 0x90 0x00
++
++# CHECK: fmove.l %fpsr, %d1
++0xf2 0x01 0xa8 0x00
+diff --git a/llvm/test/MC/M68k/fpu-invalid.s b/llvm/test/MC/M68k/fpu-invalid.s
+new file mode 100644
+index 000000000..636ae6ac6
+--- /dev/null
++++ b/llvm/test/MC/M68k/fpu-invalid.s
+@@ -0,0 +1,20 @@
++| RUN: not llvm-mc -triple=m68k -mcpu=M68020 -mattr=+isa-68881 %s -o /dev/null 2>&1 | FileCheck %s
++
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++fsadd.x %fp0, %fp1
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++fadd.d %d0, %fp1
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++fadd.x %a0, %fp1
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++fadd.l %fp0, %fp1
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++fadd.x %fp0:%fp1, %fp2
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error: different kinds of registers
++fmovem.x %fp0/%d1, -(%sp)
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++fmovem.x %fp2, (%a0)+
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++movem.l %fp2/%fp3, -(%sp)
++| CHECK: :[[@LINE+1]]:{{[0-9]+}}: error:
++fmove.x %fp0, (4,%pc)
+diff --git a/llvm/test/MC/M68k/fpu-operands.s b/llvm/test/MC/M68k/fpu-operands.s
+new file mode 100644
+index 000000000..00c099d7a
+--- /dev/null
++++ b/llvm/test/MC/M68k/fpu-operands.s
+@@ -0,0 +1,45 @@
++| RUN: llvm-mc -triple=m68k -mcpu=M68020 -mattr=+isa-68881 -filetype=obj %s | llvm-objdump -s - | FileCheck %s
++| RUN: not llvm-mc -triple=m68k -mcpu=M68020 %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOFPU
++| NOFPU: error:
++
++| The operands that the instructions in the .td files do not have. The bytes are
++| those of GNU as.
++| CHECK: 0000 f2224098 f2355098 2004f203 5898f218
++| CHECK-NEXT: 0010 4922f23c 41220000 0005f23c 5122fffe
++| CHECK-NEXT: 0020 f200048e f20005b2 f2005e32 f2276a00
++| CHECK-NEXT: 0030 f2067200 f201b000 f2108800 f2088400
++| CHECK-NEXT: 0040 f227bc00 f21f9800 f227e0fc f21fd03f
++| CHECK-NEXT: 0050 f210f090 f227e810 f228d040 000cf327
++| CHECK-NEXT: 0060 f35ff280 0000f258 0002f27c 0001f27a
++| CHECK-NEXT: 0070 000e0003 f2490000 fffcf210 7500f238
++| CHECK-NEXT: 0080 44281234
++fabs.l -(%a2), %fp1
++fabs.w (4,%a5,%d2.w), %fp1
++fabs.b %d3, %fp1
++fadd.x (%a0)+, %fp2
++fadd.l #5, %fp2
++fadd.w #-2, %fp2
++fsin.x %fp1
++fsincos.x %fp1, %fp2:%fp3
++fmovecr.x #0x32, %fp4
++fmove.x %fp4, -(%a7)
++fmove.w %fp4, %d6
++fmove.l %fpcr, %d1
++fmove.l (%a0), %fpsr
++fmove.l %a0, %fpiar
++fmovem.l %fpcr/%fpsr/%fpiar, -(%sp)
++fmovem.l (%sp)+, %fpcr/%fpsr
++fmovem.x %fp2-%fp7, -(%sp)
++fmovem.x (%sp)+, %fp2-%fp7
++fmovem.x %fp0/%fp3, (%a0)
++fmovem.x %d1, -(%sp)
++fmovem.x (12,%a0), %fp1
++fsave -(%sp)
++frestore (%sp)+
++fnop
++fsogt (%a0)+
++ftrapeq
++ftrapne.w #3
++fdbf %d1, .
++fmoved %fp2, (%a0)
++fsub.s (0x1234).w, %fp0
+-- 
+2.53.0
+

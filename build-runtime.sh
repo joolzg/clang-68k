@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the runtime libraries for programs compiled with our clang:
-#   libclang_softfp.a    68020+ Linux: float/double helpers returning in %fp0
+#   libclang_softfp.a    68020+ with -msoft-float: float/double helpers returning in
+#                        %d0. Programs that use the FPU do not need it.
 #   libclang_rt68000.a   68000/68010, no FPU: 32-bit multiply/divide, 64-bit and
 #                        float/double helpers, and memcpy & co.
 # usage: build-runtime.sh [output folder]
@@ -20,7 +21,7 @@ int=(muldi3 divdi3 moddi3 udivdi3 umoddi3 udivmoddi4 divmoddi4 ashldi3 ashrdi3
      ctzdi2 ffssi2 ffsdi2 popcountsi2 popcountdi2 paritysi2 paritydi2 bswapsi2
      bswapdi2)
 cc() { # output, cpu, source
-  "$bin/clang" --target=m68k-linux-gnu -mcpu="$2" -O2 -fno-pic -Xclang -mcmodel=large \
+  "$bin/clang" --target=m68k-linux-gnu -mcpu="$2" -msoft-float -O2 -fno-pic -Xclang -mcmodel=large \
     -fomit-frame-pointer -fno-builtin -ffreestanding -w -c "$3" -o "$1" 2>"$1.err" ||
     { echo "FAILED $3 ($2): $(grep -m1 -E 'error|Assertion|UNREACHABLE' "$1.err")"; exit 1; }
 }
