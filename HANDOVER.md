@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 31 December 2026: patches 0001 to 0031 for LLVM 23.1.8, all tests in the
+State of 31 December 2026: patches 0001 to 0033 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -41,6 +41,8 @@ All paths are in `llvm-project/llvm/lib/Target/M68k`.
 | `M68kInstrFPU.td` | New. Everything of the FPU except the instructions between two registers |
 | `M68kSelectionDAGInfo.cpp` | `memcpy` and `memset` of a constant size |
 | `M68kLoopCounter.cpp` | New. Before instruction selection: counts loops down, for `dbra` |
+| `M68kNarrowMultiply.cpp` | New. Before instruction selection: 16-bit multiplications if nothing uses the upper half |
+| `M68kExpandPseudo.cpp` | Shifts by a constant, additions with carry and others that become several instructions |
 | `M68kCCRCopies.cpp` | New. Tests a value again instead of saving the condition codes |
 | `M68kPushArguments.cpp` | New. Before register allocation: pushes the arguments of calls, or leaves them in reserved space |
 | `M68kAutoIncrement.cpp` | New. `(a0)+` and `-(a0)`, after register allocation; `M68kPointerSteps` prepares it |
@@ -60,10 +62,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 236 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 240 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 280 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 44 pass |
+| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 320 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 60 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
 | Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
@@ -139,6 +141,13 @@ Newer sources give other numbers, with the same compiler too.
   writes `%b1` or `%w1` while the rest is needed has the operand `implicit $d1`; keep it when an instruction is
   moved, copied or changed, and never replace such an instruction by one that writes 32 bits. X86 has artificial
   registers for the upper bits; the same for M68k would be the thorough solution.
+- **Shifts by a constant.** They are expanded in `PreprocessISelDAG`, not in a DAG combine: LLVM's own combines turn
+  the rotation back into a shift, and the compiler then never ends. Give every compiler run a `timeout` when you
+  change this.
+- **Known zeros.** `removeClears` in `M68kPeephole.cpp` follows over all blocks which upper bits are zero. A new
+  instruction that writes a part of a register must be right in `getWrittenBits`.
+- **`asm` in tests.** An `asm` that reads or writes memory through a pointer needs "memory" in its clobbers, or the
+  test fails at -O3 with every compiler.
 - **Debug instructions.** Passes must skip them, or `-g` changes the code or crashes.
 - **The stack pointer moves.** Between the pushes and the release after a call, offsets from
   `sp` are different. `getSPAdjust` in `M68kInstrInfo.cpp` must know every instruction
@@ -181,10 +190,17 @@ Newer sources give other numbers, with the same compiler too.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
-   Doom for the ST is a better test of this than the games: reported on 31 December 2026, not measured here,
-   128 pictures take 414.2 million cycles with clang and 325.8 million with gcc. That was a build of the same
-   morning. Its `settings` in `g_game.c` needs a starting value (`= { 0 }`): it is used without one, and clang
-   then turns the messages off. That is a mistake in this version of Doom, not in the compiler.
+   Doom for the ST is a better test of this than the games. 128 pictures take 345.0 million cycles with clang and
+   325.8 million with gcc (413.2 million before patch 0033). The harness is in `local/doom/`, which is not in git:
+   `all.sh` measures Doom, zlib and CoreMark, `h/prof.py` compares cycles for each function and `h/lines.py` for
+   each source line. What costs most compared with gcc, in million cycles:
+   - `V_DrawPatchNotScaled` 5.7: too few registers, and a jump table for 4 cases where gcc compares.
+   - `R_RenderPlayerView` with `R_Subsector` 3.8, `R_DrawColumnSprite` 2.0, `R_DrawColumnFlat` 1.1,
+     `R_DrawMaskedColumn` 1.0.
+   - Ideas: jump tables only from 5 cases, memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
+     (zlib is 13% to 21% slower than with gcc).
+   `settings` in `g_game.c` of this version of Doom needs a starting value (`= { 0 }`): it is used without one, and clang
+   then turns the messages off. That is a mistake in Doom, not in the compiler.
 5. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
    compiler uses, such as `clr`, `tst`, `addq` and `pea` with an absolute address.
 6. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
