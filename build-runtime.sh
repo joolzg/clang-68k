@@ -26,10 +26,14 @@ cc() { # output, cpu, source
 }
 export -f cc
 { for f in "${fp[@]}"; do echo "fp/$f.o 68020 $src/$f.c"; done
-  for f in "${fp[@]}" "${int[@]}"; do echo "00/$f.o 68000 $src/$f.c"; done
+  for f in "${fp[@]}" "${int[@]}"; do
+    [[ $f =~ ^(add|sub|mul|div)[ds]f3$ ]] || echo "00/$f.o 68000 $src/$f.c"
+  done
   echo "00/mem.o 68000 $root/runtime/mem.c"
 } | xargs -P 8 -L1 bash -c 'cc "$tmp/$0" "$1" "$2"'
-m68k-linux-gnu-as -m68000 "$root/runtime/int68000.S" -o "$tmp/00/int68000.o"
+for f in int68000 float68000 double68000; do
+  m68k-linux-gnu-as -m68000 "$root/runtime/$f.S" -o "$tmp/00/$f.o"
+done
 rm -f "$out/libclang_softfp.a" "$out/libclang_rt68000.a"
 "$bin/llvm-ar" rcs "$out/libclang_softfp.a" "$tmp"/fp/*.o
 "$bin/llvm-ar" rcs "$out/libclang_rt68000.a" "$tmp"/00/*.o

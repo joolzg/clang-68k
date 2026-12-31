@@ -153,14 +153,15 @@ been submitted upstream.
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
   than 32 KB, accesses to globals, loops, combined words and interrupt handlers on the 68000: 40 of 40 pass.
+- Software floating point against a PC, `tests/softfloat.sh`, on a 68000 and a 68020: 8 of 8 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 
 | | 68000 -O0 | 68000 -O2 | 68020 -O0 | 68020 -O2 |
 |---|---|---|---|---|
 | Pass | 1550 | 1553 | 1617 | 1601 |
-| Rejected by clang, mostly GCC-only extensions | 47 | 48 | 52 | 52 |
-| Skipped, also fails with gcc here | 88 | 89 | 23 | 34 |
+| Rejected by clang, mostly GCC-only extensions | 51 | 52 | 52 | 52 |
+| Skipped, also fails with gcc here | 84 | 85 | 23 | 34 |
 | Compiler error or crash | 0 | 0 | 0 | 0 |
 | Runs but gives a wrong result, or takes too long | 13 | 11 | 9 | 15 |
 | Does not link | 4 | 1 | 1 | 0 |
@@ -187,6 +188,20 @@ The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
 [Musashi](https://github.com/kstenerud/Musashi), and a gcc that supports `-m68000`:
 see [HANDOVER.md](HANDOVER.md), which also explains how to change the compiler and
 what is planned.
+
+## Software floating point on the 68000
+
+The library gives the same bits as the hardware of a PC, also for infinity, NaN and denormals
+(`tests/softfloat.sh`). Cycles for one operation, with about 145 for the loop around it:
+
+| | clang | gcc 16.2 |
+|---|---|---|
+| `double` addition | 1034 | 1450 |
+| `double` multiplication | 2198 | 6460 |
+| `double` division | 3284 | 4520 |
+| `float` addition | 904 | 1102 |
+| `float` multiplication | 1198 | 2286 |
+| `float` division | 1468 | 2170 |
 
 ## Known problems
 

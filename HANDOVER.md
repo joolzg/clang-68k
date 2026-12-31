@@ -63,6 +63,7 @@ not installed.
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
 | Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 260 pass |
 | Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 40 pass |
+| Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | GCC's test suite, 68000 | `tests/m68000/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | GCC's test suite, 68020 | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | Same code with and without `-g` | compile the suite twice and compare | only `builtin-prefetch-2` differs |
@@ -134,8 +135,14 @@ Newer sources give other numbers, with the same compiler too.
 
 ## What is next
 
-1. **Floating point.** Check software and hardware floating point on all CPUs. So far the compiler
-   uses the FPU only to return values; `-m68881` arithmetic was not tested.
+1. **Floating point**, checked on 31 December 2026:
+   - Software floating point is correct: 1.2 million random cases, with infinity, NaN and denormals, give the
+     same bits as the PC for all 26 kinds of operation, on the 68000 and 68020 at -O0 and -O2.
+   - On the 68000, addition, subtraction, multiplication and division are in assembly since then
+     (`runtime/float68000.S`, `runtime/double68000.S`), and faster than gcc's library; the table is in the
+     README. Comparisons and conversions still come from compiler-rt. The 68020 library is all compiler-rt.
+   - The FPU is never used for arithmetic, not even with `-m68881` or `-mcpu=68040`; everything calls the software
+     routines. `-m68881 -mcpu=68000` returns values in `%fp0`. `-m68882` is not accepted.
 2. **ColdFire.** Not supported at all, in LLVM either. Planned after the floating-point check.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
