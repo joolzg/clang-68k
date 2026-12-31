@@ -11,8 +11,8 @@ gcc=m68k-linux-gnu-gcc
 flags="-fno-pic -Xclang -mcmodel=large"
 # Soft-float helpers built by clang; libgcc returns doubles in %fp0 instead.
 rt="${RT-$here/../install/lib/m68k/libclang_softfp.a}"
-# The last thirteen check themselves.
-tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c unwind.cpp"
+# The last fourteen check themselves.
+tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c guarded.c unwind.cpp"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 
@@ -37,7 +37,8 @@ one() { # src opt cpu
   echo "PASS $id"
 }
 
-for src in $tests; do for opt in -O0 -O1 -O2 -Os -O2+-g; do for cpu in 68020 68040; do
+for src in $tests; do cpus="68020 68040"; [[ $src == guarded.c ]] && cpus="68000 68010 68020 68030 68040 68060"
+  for opt in -O0 -O1 -O2 -Os -O2+-g; do for cpu in $cpus; do
   one "$src" "$opt" "$cpu" &
 done; done; wait; done | sort | tee "$out/results"
 ! grep -q ^FAIL "$out/results"

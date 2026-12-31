@@ -129,17 +129,19 @@ for calls in loops.
 | 0024 | Interrupt handlers (`__attribute__((interrupt))`) changed `%d0`, `%d1`, `%a0` and `%a1`, and returned with `rts` if they ended with a call; gcc's name `interrupt_handler` was ignored. A function with an aligned and a variable-length array changed its caller's `%a4` |
 | 0025 | Shared libraries and position-independent programs with C++ exceptions needed text relocations. Backport of [#235347](https://github.com/llvm/llvm-project/pull/235347) |
 | 0026 | Wrong addresses if a 16-bit value was combined with a high word, for example in the index of an array with elements of 73728 bytes. A bug in 0010; Phoenix crashed when the mothership appeared |
+| 0027 | Found with GCC's tests. Wrong results: aligning the stack overwrote an argument in `%d0` in a `static` function with an aligned local variable; a 32-bit division (68020 and later) was moved in front of the check for zero. Crashes: some selections between two vectors, and some multiplications with a negative constant |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024 and 0026 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 and 0027 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 213 of 213 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 217 of 217 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040: 170 of 170 pass. One of them tests C++ exceptions.
+  68020 and 68040, and one program for all CPUs from 68000 to 68060: 200 of 200 pass. One of them
+  tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
 - Assembler: 1950 instructions of the 68000 that GNU as accepts, in all sizes and
@@ -149,7 +151,7 @@ been submitted upstream.
   GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
-  than 32 KB, accesses to globals, loops, combined words and interrupt handlers on the 68000: 28 of 28 pass.
+  than 32 KB, accesses to globals, loops, combined words and interrupt handlers on the 68000: 32 of 32 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 
@@ -175,6 +177,11 @@ were not investigated. The rejections include some of `memclr` and
 `memcpy-a1` to `-a8`, which took longer than the 20-second limit on a busy machine.
 With a limit of 200 seconds they pass on both CPUs at -O0 and -O2.
 
+GCC's other tests (`gcc.target/m68k`, `c-torture/compile`, `gcc.dg/torture` and `g++.dg/torture`) were
+run for all CPUs from 68000 to 68060 at -O0 and -O2: 4793 files compiled, and 1325 programs run in qemu. What
+still fails is listed in [HANDOVER.md](HANDOVER.md). GNU as, limited to one CPU at a time, accepts the output of a sixth
+of the GCC programs at -O2 and -Os for each CPU.
+
 The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
 [Musashi](https://github.com/kstenerud/Musashi), and a gcc that supports `-m68000`:
 see [HANDOVER.md](HANDOVER.md), which also explains how to change the compiler and
@@ -182,6 +189,7 @@ what is planned.
 
 ## Known problems
 
+- ColdFire is not supported, only the 68000, 68010, 68020, 68030, 68040 and 68060.
 - `long double` is the same as `double`. In gcc it has 12 bytes, so do not use it
   in calls between the two.
 - A struct with a bit-field that is exactly as wide as a machine type and already
@@ -194,6 +202,14 @@ what is planned.
 - With `-fPIC` or `-fPIE` on the 68000, a branch over more than 32 KB is rejected with
   "branch target out of range", because `jmp` needs a fixed address. `bra.w` and other
   branches with an explicit size in assembly are never made longer.
+- Inline assembly: the constraints `p` and `Q` are only accepted for simple addresses,
+  and some operands that need two registers are rejected. Global variables in a fixed register
+  (`register int x __asm__("%a4")`) are not supported.
+- `__builtin_clear_padding` on a C++ object with a virtual base class damages the object. This is
+  a bug of clang 23 on other processors too.
+- For the 68000 and 68010 use a C library built for them. One for the 68020 returns `float` and
+  `double` in `%fp0`, so `sqrt` and others give wrong results.
+- Software floating point always rounds to nearest; `fesetround` has no effect on it.
 - Nothing was run on real hardware.
 
 ## Licence

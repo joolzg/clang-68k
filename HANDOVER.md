@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 30 December 2026: patches 0001 to 0026 for LLVM 23.1.8, all tests in the
+State of 31 December 2026: patches 0001 to 0027 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -59,10 +59,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 213 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 217 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040 | `tests/run.sh` | 170 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 28 pass |
+| Programs, 68020 and 68040; `guarded.c` on all CPUs | `tests/run.sh` | 200 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 32 pass |
 | GCC's test suite, 68000 | `tests/m68000/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | GCC's test suite, 68020 | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | Same code with and without `-g` | compile the suite twice and compare | only `builtin-prefetch-2` differs |
@@ -114,6 +114,8 @@ Newer sources give other numbers, with the same compiler too.
 - **Interrupt handlers.** They preserve all registers, so `%d0`, `%d1`, `%a0` and `%a1` are only free
   there if they are saved. `LiveRegUnits` knows that; code that looks for a free register in
   another way must check it, also in the prologue.
+- **Arguments in registers.** `static` functions get arguments in `%d0`, `%d1`, `%a0` and `%a1`. Code in
+  the prologue must check that a register is not live into the function before using it.
 - **Debug instructions.** Passes must skip them, or `-g` changes the code or crashes.
 - **The stack pointer moves.** Between the pushes and the release after a call, offsets from
   `sp` are different. `getSPAdjust` in `M68kInstrInfo.cpp` must know every instruction
@@ -128,20 +130,59 @@ Newer sources give other numbers, with the same compiler too.
 
 ## What is next
 
-1. **`long double`** has 8 bytes instead of gcc's 12.
-2. **Speed of the games.** What is left is spread over many functions. `main` and
+1. **Open 68000 bugs**, as patch 0028: inline assembly with the constraints `p` and `Q`, operands in two
+   registers and floating-point values, and global register variables. See the table below.
+2. **Floating point.** Check software and hardware floating point on all CPUs. So far the compiler
+   uses the FPU only to return values; `-m68881` arithmetic was not tested.
+3. **ColdFire.** Not supported at all, in LLVM either. Planned after the floating-point check.
+4. **`long double`** has 8 bytes instead of gcc's 12.
+5. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
-3. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
+6. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
    compiler uses, such as `clr`, `tst`, `addq` and `pea` with an absolute address.
-4. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
+7. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
    that do not link.
-5. **Not done at all:** a run on real hardware, and sending the patches upstream.
+8. **Not done at all:** a run on real hardware, and sending the patches upstream.
 
-LLVM's issues with the label `backend:m68k` were checked on 30 December 2026. 28 of the 40 open
-reports were read. The other 12 are only known by their titles: FPU support, MIT syntax,
-disassembler tests and lists of tasks. Of the reports of wrong code and crashes, only the two in
+### Bugs found, not fixed
+
+**Order of work: bugs that affect the 68000 first, then the other processors.** Find out for every
+bug which CPUs it affects. A new bug on the 68000 goes ahead of other work, ColdFire included.
+All bugs in this table affect the 68000 too.
+
+All were found with GCC's tests on 30 and 31 December 2026. The names are files in GCC's `gcc/testsuite`.
+
+| Test | What happens | Where |
+|---|---|---|
+| `gcc.dg/torture/pr84682-1`, `-3` | "Could not match memory address": constraint `p` in inline assembly | M68k |
+| `gcc.c-torture/compile/pr96998` | The same for constraint `Q` with a base and an index register | M68k |
+| `gcc.dg/torture/pr84682-2` | "Do not know how to soften this operator's operand" at -O0: floating-point value in inline assembly | not investigated |
+| `gcc.target/m68k/slp-ice` | "Named registers not implemented": global variable in a fixed register | M68k |
+| `gcc.c-torture/compile/20000804-1`, `pr35318`, `pr55921` and others | "could not allocate output register for constraint 'r'", or an input register: operands that do not fit in one register | M68k |
+| `gcc.c-torture/compile/pr117358` | "Broken module found" from -O1: a wrong declaration of `snprintf` with `const` | probably clang in general, clang 21 is fine |
+| `g++.dg/torture/builtin-clear-padding-5`, `-2` | `__builtin_clear_padding` clears the table pointer of a virtual base class. `-5` crashes in x86-64 code from this clang as well | clang in general |
+
+Not bugs, but easy to take for one:
+
+- A 68000 or 68010 program linked with a C library for the 68020 gets wrong results from functions such as `sqrt`: that
+  library returns `float` and `double` in `%fp0`, the 68000 expects them in `%d0`. This is why
+  `pr69355` and `pr41094` fail here on those CPUs.
+- `fp-uint64-convert-double-1` and `-2`: software floating point always rounds to nearest and ignores
+  `fesetround`. GCC runs them only with an FPU. Look at this again with the FPU check.
+- `g++.dg/torture/pr120098` needs about 20 seconds in qemu.
+- `builtin-math-7`, `pr91155`, `pr85334`, `pr100382`, `inf-compare-3` and `-4`, `pr69776-2`, `pr57359-2`, `pr26763-2`, `pta-ptrarith-3`,
+  `setjmp-3` and `-4` also fail with clang on the PC. `pr77745` fails because of clang's rules for type aliasing.
+
+LLVM's issues with the label `backend:m68k` were checked on 30 December 2026. All 40 open ones were
+read, about 20 of the 46 closed ones, and the code samples of all 86 were compiled. Only the two in
 patch 0018 were still wrong here. #181481, 16-bit GOT offsets that overflow in large shared
 libraries, was not tried. The titles of the changes to the backend on LLVM's main branch since July
 were read too; of the ones that were tested, only #235347 was missing (patch 0025).
 The broken interrupt handlers (patch 0024) are not in that list.
+
+GCC's bug list cannot be read by a program. Its regression tests were used instead: besides
+`c-torture/execute` also `gcc.target/m68k`, `c-torture/compile`, `gcc.dg/torture` and `g++.dg/torture`. They
+found the bugs of patch 0027, so run them for every patch.
+
+
 Rebasing onto LLVM's main branch was considered and decided against for now: stay on 23.1.8.

@@ -1,0 +1,328 @@
+From ab09af6e59e6772e182756d106137359540858bc Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:15:39 +0100
+Subject: [PATCH] [M68k] Keep register arguments when aligning the stack, and
+ three more fixes
+
+Found with GCC's regression tests.
+
+- Aligning the stack used D0 as a temporary register, but the fast calling
+  convention can pass an argument there. Use D1, or do it on the stack.
+- Divisions of 32 bits were moved out of the check for a zero divisor, which
+  gave a trap that is not in the source. Mark them as having side effects.
+- A select between all-ones and zero vectors crashed: the flags result of the
+  subtraction had the wrong type.
+- A signed 16 x 16 bit multiplication with a negative constant could crash.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ llvm/lib/Target/M68k/M68kFrameLowering.cpp    | 25 ++++---
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  2 +-
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   | 15 +++-
+ .../CodeGen/M68k/Arith/division-guarded.ll    | 54 ++++++++++++++
+ .../M68k/Arith/mul-negative-immediate.ll      | 14 ++++
+ .../CodeGen/M68k/stack-realign-arguments.ll   | 70 +++++++++++++++++++
+ llvm/test/CodeGen/M68k/vector-select-mask.ll  | 20 ++++++
+ 7 files changed, 186 insertions(+), 14 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Arith/division-guarded.ll
+ create mode 100644 llvm/test/CodeGen/M68k/Arith/mul-negative-immediate.ll
+ create mode 100644 llvm/test/CodeGen/M68k/stack-realign-arguments.ll
+ create mode 100644 llvm/test/CodeGen/M68k/vector-select-mask.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+index dd8714ec3..c649d2a7f 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -193,9 +193,11 @@ static unsigned findDeadCallerSavedReg(MachineBasicBlock &MBB,
+ }
+ 
+ static bool isRegLiveIn(MachineBasicBlock &MBB, unsigned Reg) {
++  const TargetRegisterInfo *TRI =
++      MBB.getParent()->getSubtarget().getRegisterInfo();
+   return llvm::any_of(MBB.liveins(),
+-                      [Reg](MachineBasicBlock::RegisterMaskPair RegMask) {
+-                        return RegMask.PhysReg == Reg;
++                      [&](MachineBasicBlock::RegisterMaskPair RegMask) {
++                        return TRI->regsOverlap(RegMask.PhysReg, Reg);
+                       });
+ }
+ 
+@@ -219,9 +221,17 @@ void M68kFrameLowering::BuildStackAlignAND(MachineBasicBlock &MBB,
+                                            uint64_t MaxAlign) const {
+   uint64_t Val = -MaxAlign;
+ 
+-  // An interrupt handler has not saved any register yet, so do it on the stack.
+-  if (MBB.getParent()->getFunction().getCallingConv() ==
+-      CallingConv::M68k_INTR) {
++  // AND does not support address registers, so a data register is needed. It
++  // must not hold an argument: the fast calling convention uses D0 and D1.
++  unsigned Tmp = M68k::D0;
++  if (isRegLiveIn(MBB, Tmp))
++    Tmp = M68k::D1;
++
++  // Without a free register do it on the stack. An interrupt handler has not
++  // saved any register yet.
++  if (isRegLiveIn(MBB, Tmp) ||
++      MBB.getParent()->getFunction().getCallingConv() ==
++          CallingConv::M68k_INTR) {
+     BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32er))
+         .addReg(M68k::SP)
+         .addReg(Reg)
+@@ -239,11 +249,6 @@ void M68kFrameLowering::BuildStackAlignAND(MachineBasicBlock &MBB,
+   unsigned AndOp = M68k::AND32di;
+   unsigned MovOp = M68k::MOV32rr;
+ 
+-  // This function is normally used with SP which is Address Register, but AND,
+-  // or any other logical instructions in M68k do not support ARs so we need
+-  // to use a temp Data Register to perform the op.
+-  unsigned Tmp = M68k::D0;
+-
+   BuildMI(MBB, MBBI, DL, TII.get(MovOp), Tmp)
+       .addReg(Reg)
+       .setMIFlag(MachineInstr::FrameSetup);
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 0d52c39f3..1b372b4f3 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -2472,7 +2472,7 @@ SDValue M68kTargetLowering::LowerSELECT(SDValue Op, SelectionDAG &DAG) const {
+       if (isNullConstant(Y) &&
+           (isAllOnesConstant(Op1) == (CondCode == M68k::COND_NE))) {
+ 
+-        SDVTList VTs = DAG.getVTList(CmpOp0.getValueType(), MVT::i32);
++        SDVTList VTs = DAG.getVTList(CmpOp0.getValueType(), MVT::i8);
+ 
+         SDValue Neg =
+             DAG.getNode(M68kISD::SUB, DL, VTs,
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index ce5966490..b09856bca 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -812,15 +812,24 @@ multiclass MxDiMuOp<string MN, bits<4> CMD> {
+   def "U"#NAME#"d32i16" : MxDiMuOp_DI<MN#"u", CMD, /*SIGNED*/false, MxDRD32, Mxi16imm>;
+ }
+ 
++// A division by zero traps, so a division must not be moved to a place where it
++// was not executed before.
++let hasSideEffects = 1 in {
+ defm DIV : MxDiMuOp<"div", 0x8>;
+ 
+ def SDIVd32d32 : MxDiMuOp_DD_Long<"divs.l", sdiv, 0x131, /*SIGNED*/true, /*IS_DIV*/true>;
+ def UDIVd32d32 : MxDiMuOp_DD_Long<"divu.l", udiv, 0x131, /*SIGNED*/false, /*IS_DIV*/true>;
++} // let hasSideEffects = 1
+ 
+ // This is used to cast immediates to 16-bits for operations which don't
+ // support smaller immediate sizes.
+ def as_i16imm : SDNodeXForm<imm, [{
+-  return CurDAG->getTargetConstant(N->getSExtValue(), SDLoc(N), MVT::i16);
++  return CurDAG->getTargetConstant(N->getAPIntValue().sextOrTrunc(16), SDLoc(N),
++                                   MVT::i16);
++}]>;
++def as_zext_i16imm : SDNodeXForm<imm, [{
++  return CurDAG->getTargetConstant(N->getAPIntValue().zextOrTrunc(16), SDLoc(N),
++                                   MVT::i16);
+ }]>;
+ 
+ // RR i8
+@@ -873,7 +882,7 @@ def : Pat<(sdiv i8:$dst, Mxi8immSExt8:$opd),
+ 
+ def : Pat<(udiv i8:$dst, Mxi8immSExt8:$opd),
+           (EXTRACT_SUBREG
+-            (UDIVd32i16 (MOVZXd32d8 $dst), (as_i16imm $opd)),
++            (UDIVd32i16 (MOVZXd32d8 $dst), (as_zext_i16imm $opd)),
+              MxSubRegIndex8Lo)>;
+ 
+ def : Pat<(srem i8:$dst, Mxi8immSExt8:$opd),
+@@ -883,7 +892,7 @@ def : Pat<(srem i8:$dst, Mxi8immSExt8:$opd),
+ 
+ def : Pat<(urem i8:$dst, Mxi8immSExt8:$opd),
+           (EXTRACT_SUBREG
+-            (SWAP32d (UDIVd32i16 (MOVZXd32d8 $dst), (as_i16imm $opd))),
++            (SWAP32d (UDIVd32i16 (MOVZXd32d8 $dst), (as_zext_i16imm $opd))),
+              MxSubRegIndex8Lo)>;
+ 
+ // RI i16
+diff --git a/llvm/test/CodeGen/M68k/Arith/division-guarded.ll b/llvm/test/CodeGen/M68k/Arith/division-guarded.ll
+new file mode 100644
+index 000000000..097709be6
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Arith/division-guarded.ll
+@@ -0,0 +1,54 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68020 | FileCheck %s
++
++; A division by zero traps, so the division must stay behind its check.
++
++define i32 @guarded(ptr %p, i32 %n, i32 %x, i32 %d) nounwind {
++; CHECK-LABEL: guarded:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    movem.l %d2-%d4, -(%sp) | 16-byte Folded Spill
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.l (28,%sp), %d1
++; CHECK-NEXT:    move.l (24,%sp), %d2
++; CHECK-NEXT:    move.l (20,%sp), %d3
++; CHECK-NEXT:    move.l (16,%sp), %a0
++; CHECK-NEXT:    bra .LBB0_1
++; CHECK-NEXT:  .LBB0_3: | %next
++; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; CHECK-NEXT:    addq.l #4, %a0
++; CHECK-NEXT:    subq.l #1, %d3
++; CHECK-NEXT:    beq .LBB0_4
++; CHECK-NEXT:  .LBB0_1: | %loop
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    tst.l (%a0)
++; CHECK-NEXT:    beq .LBB0_3
++; CHECK-NEXT:  | %bb.2: | %div
++; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; CHECK-NEXT:    move.l %d2, %d4
++; CHECK-NEXT:    divs.l %d1, %d4
++; CHECK-NEXT:    add.l %d4, %d0
++; CHECK-NEXT:    bra .LBB0_3
++; CHECK-NEXT:  .LBB0_4: | %exit
++; CHECK-NEXT:    movem.l (%sp)+, %d2-%d4 | 16-byte Folded Reload
++; CHECK-NEXT:    rts
++entry:
++  br label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %i1, %next ]
++  %s = phi i32 [ 0, %entry ], [ %s1, %next ]
++  %a = getelementptr i32, ptr %p, i32 %i
++  %v = load volatile i32, ptr %a
++  %c = icmp eq i32 %v, 0
++  br i1 %c, label %next, label %div
++div:
++  %q = sdiv i32 %x, %d
++  %t = add i32 %s, %q
++  br label %next
++next:
++  %s1 = phi i32 [ %s, %loop ], [ %t, %div ]
++  %i1 = add i32 %i, 1
++  %e = icmp eq i32 %i1, %n
++  br i1 %e, label %exit, label %loop
++exit:
++  ret i32 %s1
++}
+diff --git a/llvm/test/CodeGen/M68k/Arith/mul-negative-immediate.ll b/llvm/test/CodeGen/M68k/Arith/mul-negative-immediate.ll
+new file mode 100644
+index 000000000..a6e6de44a
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Arith/mul-negative-immediate.ll
+@@ -0,0 +1,14 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 | FileCheck %s
++
++define i32 @mul(i16 %x) nounwind {
++; CHECK-LABEL: mul:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    ext.l %d0
++; CHECK-NEXT:    muls #-1234, %d0
++; CHECK-NEXT:    rts
++  %a = sext i16 %x to i32
++  %r = mul i32 %a, -1234
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/stack-realign-arguments.ll b/llvm/test/CodeGen/M68k/stack-realign-arguments.ll
+new file mode 100644
+index 000000000..e8fde07ec
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/stack-realign-arguments.ll
+@@ -0,0 +1,70 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 | FileCheck %s
++
++; Aligning the stack must not overwrite arguments in D0 and D1.
++
++declare void @use(ptr)
++
++define internal fastcc i32 @one_free(ptr %a, ptr %b, i32 %c) nounwind noinline {
++; CHECK-LABEL: one_free:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    link.w %a6, #-64
++; CHECK-NEXT:    move.l %sp, %d1
++; CHECK-NEXT:    and.l #-16, %d1
++; CHECK-NEXT:    move.l %d1, %sp
++; CHECK-NEXT:    move.l %d2, (-4,%a6) | 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    lea (16,%sp), %a0
++; CHECK-NEXT:    move.l %a0, (%sp)
++; CHECK-NEXT:    jsr use
++; CHECK-NEXT:    move.l %d2, %d0
++; CHECK-NEXT:    move.l (-4,%a6), %d2 | 8-byte Folded Reload
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %t = alloca [32 x i8], align 16
++  call void @use(ptr %t)
++  ret i32 %c
++}
++
++define internal fastcc i32 @none_free(ptr %a, ptr %b, i32 %c, i32 %d) nounwind noinline {
++; CHECK-LABEL: none_free:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    link.w %a6, #-64
++; CHECK-NEXT:    move.l %sp, -(%sp)
++; CHECK-NEXT:    and.l #-16, (%sp)
++; CHECK-NEXT:    move.l (%sp), %sp
++; CHECK-NEXT:    move.l %d2, (-4,%a6) | 8-byte Folded Spill
++; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    lea (16,%sp), %a0
++; CHECK-NEXT:    move.l %a0, (%sp)
++; CHECK-NEXT:    add.l %d1, %d2
++; CHECK-NEXT:    jsr use
++; CHECK-NEXT:    move.l %d2, %d0
++; CHECK-NEXT:    move.l (-4,%a6), %d2 | 8-byte Folded Reload
++; CHECK-NEXT:    unlk %a6
++; CHECK-NEXT:    rts
++  %t = alloca [32 x i8], align 16
++  call void @use(ptr %t)
++  %r = add i32 %c, %d
++  ret i32 %r
++}
++
++define i32 @caller(ptr %a, i32 %c, i32 %d) nounwind {
++; CHECK-LABEL: caller:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.l (8,%sp), %d2
++; CHECK-NEXT:    move.l (12,%sp), %d0
++; CHECK-NEXT:    move.l %d2, %a0
++; CHECK-NEXT:    move.l %d2, %a1
++; CHECK-NEXT:    jsr one_free
++; CHECK-NEXT:    move.l (16,%sp), %d1
++; CHECK-NEXT:    move.l %d2, %a0
++; CHECK-NEXT:    move.l %d2, %a1
++; CHECK-NEXT:    jsr none_free
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++  %x = call fastcc i32 @one_free(ptr %a, ptr %a, i32 %c)
++  %y = call fastcc i32 @none_free(ptr %a, ptr %a, i32 %x, i32 %d)
++  ret i32 %y
++}
+diff --git a/llvm/test/CodeGen/M68k/vector-select-mask.ll b/llvm/test/CodeGen/M68k/vector-select-mask.ll
+new file mode 100644
+index 000000000..9c1233897
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/vector-select-mask.ll
+@@ -0,0 +1,20 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 | FileCheck %s
++
++; The flags result of the subtraction had the wrong type.
++
++define void @mask(i32 %x, ptr %y) nounwind {
++; CHECK-LABEL: mask:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    neg.l %d0
++; CHECK-NEXT:    subx.l %d0, %d0
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l %d0, (%a0)+
++; CHECK-NEXT:    move.l %d0, (%a0)+
++; CHECK-NEXT:    rts
++  %c = icmp eq i32 %x, 0
++  %r = select i1 %c, <2 x i32> zeroinitializer, <2 x i32> splat (i32 -1)
++  store <2 x i32> %r, ptr %y
++  ret void
++}
+-- 
+2.53.0
+
