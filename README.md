@@ -4,7 +4,7 @@ Scripts and patches to build clang 23.1.8 with LLVM's experimental M68k backend,
 including fixes for several bugs that made the stock release generate wrong code.
 
 **Status: experimental.** C and simple C++ work in our tests on 68000 (Atari ST,
-Amiga) and on 68020/68040 Linux. Two complete Atari ST games run when built with
+Amiga), on 68020/68040 Linux and on ColdFire. Two complete Atari ST games run when built with
 it. Read [Known problems](#known-problems) before relying on it.
 
 **If you built a version without patch 0013, rebuild.** It contains bugs that
@@ -46,6 +46,19 @@ programs. `-fno-pic -Xclang -mcmodel=large` avoids that.
 The 68020 and 68030 use a 68881 or 68882, the 68040 and 68060 their own FPU. `-m68881` does this for a 68000
 as well. As with gcc, a 68881 calculates with 80 bits and rounds only when it stores a number. With `-msoft-float`
 no FPU is needed: then link `install/lib/m68k/libclang_softfp.a` and a C library that was built the same way.
+
+### ColdFire
+
+    install/bin/clang --target=m68k-linux-gnu -mcpu=5206 -O2 -ffreestanding -msoft-float \
+      -fno-pic -Xclang -mcmodel=large -c program.c
+    m68k-linux-gnu-ld -T your.ld startup.o program.o install/lib/m68k/libclang_rtcf.a
+
+`-mcpu=` takes all 102 ColdFire names of gcc, from `51` to `548x`, and defines the same macros. The hardware
+division and the additional instructions of ISA_A+, ISA_B and ISA_C are used if the CPU has them. The FPU of the
+5470 to 5485 is not used yet: compile everything with `-msoft-float`, also with gcc, so that all files
+return `float` and `double` in `%d0`. `libclang_rtcf.a` has the same functions as the library for the 68000.
+
+### C++
 
 C++ exceptions work on Linux since patch 0016. There is no C++ library or exception
 support for a bare 68000: use `-fno-exceptions -fno-rtti` there.
@@ -136,17 +149,19 @@ for calls in loops.
 | 0028 | Inline assembly as with gcc: `long long` and `double` in two consecutive registers (`%0` and `%R0`), `float` in a register, the constraints `p` and `Q` for all addresses. Global variables in a register, such as `register int x __asm__("%a4")` |
 
 | 0029 | The FPU was never used for calculations, only to return results: now arithmetic, comparisons, conversions, square roots, constants and copies use it, `%fp2` to `%fp7` are kept in calls, and interrupt handlers save its registers. Inline assembly with the constraint `f` and `%fp0` to `%fp7`; all instructions of the 68881 and of the FPU of the 68040 in the assembler; `-m68882` |
+| 0030 | Six bugs on all CPUs, the 68000 too, found with random programs. Wrong results: a constant for the low byte or word of a register cleared the rest of it, as in `x << 10 \| (unsigned char)(1 << n)`; a register whose upper byte was still needed was used for a 16-bit calculation; the upper word was lost if a word was copied between a comparison and its use; `subx.l` with an address register; and in functions with more than 32 KB of local variables a copy could overwrite the result of a comparison. A crash at -O0 with 64-bit arithmetic |
+| 0031 | ColdFire: all CPUs of gcc, without the FPU. The assembler rejects what such a CPU does not have. The long multiplications and divisions with two registers (`mulu.l %d1,%d2:%d3`) or a memory operand, also for the 68020 and later |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0029 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0031 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 226 of 226 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 236 of 236 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 270 of 270 pass. One of them
+  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 280 of 280 pass. One of them
   tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
@@ -194,6 +209,18 @@ run for all CPUs from 68000 to 68060 at -O0 and -O2: 4793 files compiled, and 13
 still fails is listed in [HANDOVER.md](HANDOVER.md). GNU as, limited to one CPU at a time, accepts the output of a sixth
 of the GCC programs at -O2 and -Os for each CPU.
 
+`tests/random-int.py` makes random programs with 8 to 64-bit arithmetic and compares them with the compiler of the
+PC. It found the bugs of patch 0030; since then 4800 programs for the 68000, 68020, 68040, 68060 and three ColdFire
+CPUs at -O0 to -O3 and -Os give no difference.
+
+ColdFire was tested with qemu, against gcc:
+
+- The same GCC programs with `tests/coldfire/torture.sh` for a 5206 at -O0, -O1, -O2 and -O3, a 5208 at -Os and a
+  5475 at -O0 and -O2: 1557 of 1702 pass on the 5206 at -O2, and every failure is one that the 68000 has too, or
+  comes from a compiler flag that the test needs. GNU as accepts the output of all of them for the CPU.
+- `c-torture/compile` and the other suites for the 5206 and 5475: the same files compile as for the 68000.
+- Size at -Os for the 5206, an eighth of the GCC programs: 67940 bytes, gcc 67910.
+
 The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
 [Musashi](https://github.com/kstenerud/Musashi), and a gcc that supports `-m68000`:
 see [HANDOVER.md](HANDOVER.md), which also explains how to change the compiler and
@@ -215,7 +242,9 @@ The library gives the same bits as the hardware of a PC, also for infinity, NaN 
 
 ## Known problems
 
-- ColdFire is not supported, only the 68000, 68010, 68020, 68030, 68040 and 68060.
+- ColdFire: the FPU of the 5470 to 5485 is not used, and the MAC units only with a separate file for GNU as.
+- The CPU32 (68332 and others) and the Fido are not supported.
+- GNU as does not accept the `-S` output of `-fPIC`: it does not know `@GOTPCREL`. Compile to an object file.
 - `long double` is the same as `double`. In gcc it has 12 bytes, so do not use it
   in calls between the two.
 - A struct with a bit-field that is exactly as wide as a machine type and already

@@ -1,0 +1,453 @@
+From 1298e154ac57261aab9be416c6e7a4d83a11ec53 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:04:03 +0100
+Subject: [PATCH] [M68k] Fix six bugs with parts of registers and CCR
+
+Random programs found these. All affect the 68000 as well as later CPUs.
+
+Wrong results:
+- ExpandMOVI made MOVEQ of every constant for the low byte or word of a
+  register, also when the rest of the register is still needed, as in
+  (x << 10) | (unsigned char)(1 << n).
+- The register coalescer joined a register whose low word is changed with one
+  whose bits 8 to 15 are still needed, if only the low byte is written again
+  later. Both parts have the same lane on M68k. A def of a smaller part does not
+  repair the damage to a larger one any more.
+- A copy to the low word of a register that is made while CCR is live lost the
+  operand that says that the rest of the register is still needed. Then the
+  register looked free, and a constant was loaded into it.
+- SUBX for a condition could have an address register, which was encoded as a
+  data register.
+- With a stack frame of more than 32 KB, MOVEA for the offset of a slot was
+  marked as changing CCR. A copy between a comparison and its branch then
+  overwrote the result of the comparison.
+
+A crash at -O0: the combined ADDX and SUBX had another type for the flags than
+the original node.
+---
+ llvm/lib/CodeGen/RegisterCoalescer.cpp        | 30 ++++++++++++-
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     | 12 ++---
+ llvm/lib/Target/M68k/M68kInstrControl.td      |  4 +-
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        | 29 ++++++++++--
+ llvm/lib/Target/M68k/M68kRegisterInfo.cpp     |  9 ++--
+ llvm/test/CodeGen/M68k/addx-flags-type.ll     | 16 +++++++
+ llvm/test/CodeGen/M68k/coalesce-low-byte.mir  | 25 +++++++++++
+ llvm/test/CodeGen/M68k/copy-low-word-ccr.mir  | 44 +++++++++++++++++++
+ llvm/test/CodeGen/M68k/large-frame-ccr.mir    | 40 +++++++++++++++++
+ .../CodeGen/M68k/move-immediate-low-part.ll   | 30 +++++++++++++
+ llvm/test/CodeGen/M68k/subx-data-register.ll  | 24 ++++++++++
+ 11 files changed, 245 insertions(+), 18 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/addx-flags-type.ll
+ create mode 100644 llvm/test/CodeGen/M68k/coalesce-low-byte.mir
+ create mode 100644 llvm/test/CodeGen/M68k/copy-low-word-ccr.mir
+ create mode 100644 llvm/test/CodeGen/M68k/large-frame-ccr.mir
+ create mode 100644 llvm/test/CodeGen/M68k/move-immediate-low-part.ll
+ create mode 100644 llvm/test/CodeGen/M68k/subx-data-register.ll
+
+diff --git a/llvm/lib/CodeGen/RegisterCoalescer.cpp b/llvm/lib/CodeGen/RegisterCoalescer.cpp
+index fa1616e57..d6741cb0c 100644
+--- a/llvm/lib/CodeGen/RegisterCoalescer.cpp
++++ b/llvm/lib/CodeGen/RegisterCoalescer.cpp
+@@ -2662,6 +2662,10 @@ private:
+   /// This does not include partial redefinitions of Reg.
+   bool usesLanes(const MachineInstr &MI, Register, unsigned, LaneBitmask) const;
+ 
++  /// Number of low bits of the joined register that the instruction that defines
++  /// \p VNI writes, or the maximum if it writes all of them.
++  unsigned getWrittenSize(const VNInfo *VNI) const;
++
+   /// Determine if ValNo is a copy of a value number in LR or Other.LR that will
+   /// be pruned:
+   ///
+@@ -3151,6 +3155,21 @@ bool JoinVals::mapValues(JoinVals &Other) {
+   return true;
+ }
+ 
++unsigned JoinVals::getWrittenSize(const VNInfo *VNI) const {
++  const MachineInstr *DefMI =
++      VNI->isPHIDef() ? nullptr : Indexes->getInstructionFromIndex(VNI->def);
++  if (!DefMI)
++    return ~0u;
++  unsigned Size = 0;
++  for (const MachineOperand &MO : DefMI->all_defs()) {
++    if (MO.getReg() != Reg)
++      continue;
++    unsigned Idx = TRI->composeSubRegIndices(SubIdx, MO.getSubReg());
++    Size = std::max(Size, Idx ? TRI->getSubRegIdxSize(Idx) : ~0u);
++  }
++  return Size;
++}
++
+ bool JoinVals::taintExtent(
+     unsigned ValNo, LaneBitmask TaintedLanes, JoinVals &Other,
+     SmallVectorImpl<std::pair<SlotIndex, LaneBitmask>> &TaintExtent) {
+@@ -3182,9 +3201,16 @@ bool JoinVals::taintExtent(
+     if (++OtherI == Other.LR.end() || OtherI->start >= MBBEnd)
+       break;
+ 
+-    // Lanes written by the new def are no longer tainted.
++    // Lanes written by the new def are no longer tainted. A lane that does not
++    // cover its sub-registers stands for registers of different sizes, such as
++    // the low byte and the low word on M68k. A def of the smaller one leaves the
++    // rest of the larger one tainted.
+     const Val &OV = Other.Vals[OtherI->valno->id];
+-    TaintedLanes &= ~OV.WriteLanes;
++    LaneBitmask CleanLanes = OV.WriteLanes;
++    if (OV.RedefVNI &&
++        Other.getWrittenSize(OtherI->valno) < getWrittenSize(VNI))
++      CleanLanes &= TRI->getCoveringLanes();
++    TaintedLanes &= ~CleanLanes;
+     if (!OV.RedefVNI)
+       break;
+   } while (TaintedLanes.any());
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 891d913ce..ff65e6b0d 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -4213,10 +4213,8 @@ static SDValue combineM68kBrCond(SDNode *N, SelectionDAG &DAG,
+ static SDValue combineSUBX(SDNode *N, SelectionDAG &DAG) {
+   SDValue Flags = combineCarryThroughADD(N->getOperand(2));
+   if (Flags && (Flags = getFlagsWithX(Flags, DAG))) {
+-    MVT VT = N->getSimpleValueType(0);
+-    SDVTList VTs = DAG.getVTList(VT, MVT::i32);
+-    return DAG.getNode(M68kISD::SUBX, SDLoc(N), VTs, N->getOperand(0),
+-                       N->getOperand(1), Flags);
++    return DAG.getNode(M68kISD::SUBX, SDLoc(N), N->getVTList(),
++                       N->getOperand(0), N->getOperand(1), Flags);
+   }
+ 
+   return SDValue();
+@@ -4227,10 +4225,8 @@ static SDValue combineADDX(SDNode *N, SelectionDAG &DAG,
+                            TargetLowering::DAGCombinerInfo &DCI) {
+   SDValue Flags = combineCarryThroughADD(N->getOperand(2));
+   if (Flags && (Flags = getFlagsWithX(Flags, DAG))) {
+-    MVT VT = N->getSimpleValueType(0);
+-    SDVTList VTs = DAG.getVTList(VT, MVT::i32);
+-    return DAG.getNode(M68kISD::ADDX, SDLoc(N), VTs, N->getOperand(0),
+-                       N->getOperand(1), Flags);
++    return DAG.getNode(M68kISD::ADDX, SDLoc(N), N->getVTList(),
++                       N->getOperand(0), N->getOperand(1), Flags);
+   }
+ 
+   return SDValue();
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index 138890a44..d05fbed47 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -454,8 +454,8 @@ def SETCS_C8d : MxPseudo<(outs MxDRD8:$dst), (ins),
+                          [(set MxDRD8:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
+ def SETCS_C16d : MxPseudo<(outs MxDRD16:$dst), (ins),
+                           [(set MxDRD16:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
+-def SETCS_C32d : MxPseudo<(outs MxXRD32:$dst), (ins),
+-                          [(set MxXRD32:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
++def SETCS_C32d : MxPseudo<(outs MxDRD32:$dst), (ins),
++                          [(set MxDRD32:$dst, (MxSetCC_C MxCONDcs, CCR))]>;
+ } // Uses = [CCR], Defs = [CCR], isPseudo = 1
+ 
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index 060d53a90..4324c3c89 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -337,6 +337,17 @@ bool M68kInstrInfo::ExpandMOVI(MachineInstrBuilder &MIB, MVT MVTSize) const {
+ 
+   LLVM_DEBUG(dbgs() << "Expand " << *MIB.getInstr() << " to ");
+ 
++  // The register allocator adds a use of the full register if the bits above
++  // the constant are still needed. MOVEQ would change them.
++  if (SReg != Reg && !IsAddressReg &&
++      any_of(MIB->operands(), [&](const MachineOperand &MO) {
++        return MO.isReg() && MO.isUse() && !MO.isUndef() && MO.getReg() == SReg;
++      })) {
++    LLVM_DEBUG(dbgs() << "MOVE to a part of the register\n");
++    MIB->setDesc(get(MVTSize == MVT::i8 ? M68k::MOV8di : M68k::MOV16ri));
++    return true;
++  }
++
+   // Sign extention doesn't matter if we only use the bottom 8 bits
+   if (MVTSize == MVT::i8 || (!IsAddressReg && Imm >= -128 && Imm <= 127)) {
+     LLVM_DEBUG(dbgs() << "MOVEQ\n");
+@@ -888,6 +899,16 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+         .addReg(SrcReg, getKillRegState(KillSrc));
+   };
+ 
++  // A copy to a part of a register reads the rest of it. Register units do not
++  // tell the parts apart, so the register would look free before the copy.
++  // lowerCopy adds these operands only to the last instruction made here.
++  auto AddUses = [&](const MachineInstrBuilder &Move) {
++    for (const MachineOperand &MO : drop_begin(MI->operands(), 2))
++      if (MO.isReg() && MO.isUse() && !MO.isUndef() &&
++          RI.regsOverlap(MO.getReg(), DstReg))
++        Move.addReg(MO.getReg(), RegState::Implicit);
++  };
++
+   // Find out what is live right after the copy; MI is the COPY being lowered.
+   LiveRegUnits Live(RI);
+   Live.addLiveOuts(MBB);
+@@ -915,7 +936,9 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+   auto Place = findCopyPlaceWithoutCCR(RI, MBB, MI, DstReg, SrcReg);
+   if (Place != MBB.end()) {
+     // The register is still used after the new place.
+-    BuildMI(MBB, Place, DL, TII.get(Opc), DstReg).addReg(SrcReg);
++    MachineInstrBuilder Move =
++        BuildMI(MBB, Place, DL, TII.get(Opc), DstReg).addReg(SrcReg);
++    AddUses(Move);
+     // lowerCopy adds the implicit operands of the copy to the instruction
+     // before it. That must not be one that has nothing to do with it.
+     if (MI->getNumOperands() > 2)
+@@ -976,7 +999,7 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+       continue;
+     BuildMI(MBB, MI, DL, TII.get(UseSR ? M68k::MOV16ds : M68k::MOV16dc), Reg)
+         .addReg(FlagsReg);
+-    EmitMove();
++    AddUses(EmitMove());
+     BuildMI(MBB, MI, DL, TII.get(M68k::MOV16cd), M68k::CCR)
+         .addReg(Reg, RegState::Kill);
+     return;
+@@ -989,7 +1012,7 @@ static void emitCopyPreservingCCR(const M68kInstrInfo &TII,
+   BuildMI(MBB, MI, DL, TII.get(UseSR ? M68k::MOV16es : M68k::MOV16ec))
+       .addReg(M68k::SP)
+       .addReg(FlagsReg);
+-  EmitMove();
++  AddUses(EmitMove());
+   BuildMI(MBB, MI, DL, TII.get(M68k::MOV16co), M68k::CCR).addReg(M68k::SP);
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index cb6ba704b..1650eb143 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -263,9 +263,12 @@ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+       MF.getRegInfo().createVirtualRegister(&M68k::AR32_NOSPRegClass);
+   Register Addr =
+       MF.getRegInfo().createVirtualRegister(&M68k::AR32_NOSPRegClass);
+-  BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII->get(M68k::MOV32ai),
+-          Offset)
+-      .addImm(FIOffset + Imm);
++  MachineInstr *Load = BuildMI(*MI.getParent(), II, MI.getDebugLoc(),
++                               TII->get(M68k::MOV32ai), Offset)
++                           .addImm(FIOffset + Imm);
++  // MOVEA does not change CCR. A copy behind this would overwrite the CCR of a
++  // comparison before it if this looks like the end of that.
++  Load->removeOperand(Load->findRegisterDefOperandIdx(M68k::CCR, this));
+   BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII->get(M68k::LEA32f), Addr)
+       .addImm(0)
+       .addReg(BasePtr)
+diff --git a/llvm/test/CodeGen/M68k/addx-flags-type.ll b/llvm/test/CodeGen/M68k/addx-flags-type.ll
+new file mode 100644
+index 000000000..97cc27d0f
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/addx-flags-type.ll
+@@ -0,0 +1,16 @@
++; RUN: llc < %s -O0 -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; The carry of the comparison goes directly to ADDX. The new ADDX node had
++; another type for its flags than the old one, which stopped the compiler.
++
++define i32 @f(i64 %a) nounwind {
++; CHECK-LABEL: f:
++; CHECK:       addx.l
++; CHECK:       rts
++  %c = icmp ule i64 %a, -8911609226395313715
++  %z = zext i1 %c to i64
++  %s = sub i64 %z, 1
++  %h = lshr i64 %s, 37
++  %r = trunc i64 %h to i32
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/coalesce-low-byte.mir b/llvm/test/CodeGen/M68k/coalesce-low-byte.mir
+new file mode 100644
+index 000000000..039a98016
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/coalesce-low-byte.mir
+@@ -0,0 +1,25 @@
++# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=register-coalescer \
++# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
++
++# The bits 8 to 15 of a register have no lane of their own. A write of the low
++# byte does not repair the damage that a write of the low word does, so the two
++# registers must stay separate.
++
++# CHECK-LABEL: name: change_copy
++# CHECK:       [[B:%[0-9]+]]:dr32 = COPY $d0
++# CHECK-NEXT:  [[C:%[0-9]+]]:dr16 = COPY [[B]].MxSubRegIndex16Lo
++# CHECK-NEXT:  [[C]]:dr16 = AND16di [[C]]
++---
++name: change_copy
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $d0
++    %0:dr32 = COPY $d0
++    %1:dr16 = COPY %0.MxSubRegIndex16Lo
++    %1:dr16 = AND16di %1, 1, implicit-def dead $ccr
++    $wd1 = COPY %1
++    %0.MxSubRegIndex8Lo:dr32 = MOV8di 5, implicit-def dead $ccr
++    $d0 = COPY %0
++    RET 0, $d0, $wd1
++...
+diff --git a/llvm/test/CodeGen/M68k/copy-low-word-ccr.mir b/llvm/test/CodeGen/M68k/copy-low-word-ccr.mir
+new file mode 100644
+index 000000000..2fb89a532
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/copy-low-word-ccr.mir
+@@ -0,0 +1,44 @@
++# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=postrapseudos,m68k-peephole \
++# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
++
++# The copy to the low word of %d1 is moved before OR, because it would change
++# CCR. The upper word of %d1 is still needed, so %d1 is not free for the
++# constant of EOR.
++
++# CHECK-LABEL: name: f
++# CHECK:       $d1 = SWAP32d $d1
++# CHECK-NOT:   $d1 =
++# CHECK:       $wd1 = MOV16rr $wd2{{.*}}implicit $d1
++---
++name: f
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $d0, $d1, $d2, $d3
++    $d1 = SWAP32d $d1, implicit-def dead $ccr
++    $d0 = XOR32di $d0, 1, implicit-def dead $ccr
++    $d0 = OR32dd $d0, $d3, implicit-def $ccr
++    $wd1 = COPY $wd2, implicit $d1, implicit-def $d1
++    $bd0 = SETd8eq implicit $ccr
++    RET 0, $d0, $d1
++...
++
++# The copy cannot be moved here, so CCR is saved.
++
++# CHECK-LABEL: name: save_ccr
++# CHECK:       $d1 = SWAP32d $d1
++# CHECK-NOT:   $d1 =
++# CHECK:       $wd1 = MOV16rr $wd2{{.*}}implicit $d1
++---
++name: save_ccr
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $d0, $d1, $d2, $d3
++    $d1 = SWAP32d $d1, implicit-def dead $ccr
++    $d0 = XOR32di $d0, 1, implicit-def dead $ccr
++    $wd2 = MOV16rr $wd0, implicit-def $ccr
++    $wd1 = COPY $wd2, implicit $d1, implicit-def $d1
++    $bd0 = SETd8eq implicit $ccr
++    RET 0, $d0, $d1
++...
+diff --git a/llvm/test/CodeGen/M68k/large-frame-ccr.mir b/llvm/test/CodeGen/M68k/large-frame-ccr.mir
+new file mode 100644
+index 000000000..43dd90ef1
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/large-frame-ccr.mir
+@@ -0,0 +1,40 @@
++# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=prolog-epilog,postrapseudos \
++# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
++
++# The address of a slot that is out of reach of a 16-bit displacement is loaded
++# with MOVEA, which does not change CCR. The copy behind it must still see that
++# the branch needs the result of TST.
++
++# CHECK-LABEL: name: f
++# CHECK:       $d4 = MOV32rr $d1
++# CHECK:       TST32d $d0, implicit-def $ccr
++# CHECK-NOT:   MOV32rr
++# CHECK:       MOV32ai 100012
++# CHECK-NOT:   implicit-def $ccr
++# CHECK:       Beq8
++---
++name: f
++tracksRegLiveness: true
++frameInfo:
++  adjustsStack: false
++stack:
++  - { id: 0, size: 4, alignment: 2, type: spill-slot }
++  - { id: 1, size: 100000, alignment: 2 }
++  - { id: 2, size: 4, alignment: 2, type: spill-slot }
++body: |
++  bb.0:
++    successors: %bb.1, %bb.2
++    liveins: $d0, $d1
++    TST32d $d0, implicit-def $ccr
++    MOVM32pm_P 0, %stack.0, $d1
++    MOVM32pm_P 0, %stack.2, $d1
++    $d4 = COPY $d1
++    Beq8 %bb.2, implicit $ccr
++  bb.1:
++    liveins: $d1, $d4
++    $d0 = COPY $d4
++    RET 0, $d0
++  bb.2:
++    liveins: $d0, $d1, $d4
++    RET 0, $d0
++...
+diff --git a/llvm/test/CodeGen/M68k/move-immediate-low-part.ll b/llvm/test/CodeGen/M68k/move-immediate-low-part.ll
+new file mode 100644
+index 000000000..9b0bd750f
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/move-immediate-low-part.ll
+@@ -0,0 +1,30 @@
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; The constant 1 goes to the low byte or word of a register whose upper bits
++; hold the shifted value. MOVEQ would clear them.
++
++define i32 @byte(i32 %x, i8 zeroext %n) nounwind {
++; CHECK-LABEL: byte:
++; CHECK-NOT:   moveq #1,
++; CHECK:       move.b #1, [[R:%d[0-7]]]
++; CHECK-NEXT:  lsl.b {{%d[0-7]}}, [[R]]
++  %hi = shl i32 %x, 10
++  %m = and i8 %n, 7
++  %b = shl nuw i8 1, %m
++  %lo = zext i8 %b to i32
++  %r = or disjoint i32 %hi, %lo
++  ret i32 %r
++}
++
++define i32 @word(i32 %x, i16 zeroext %n) nounwind {
++; CHECK-LABEL: word:
++; CHECK-NOT:   moveq #1,
++; CHECK:       move.w #1, [[R:%d[0-7]]]
++; CHECK-NEXT:  lsl.w {{%d[0-7]}}, [[R]]
++  %hi = shl i32 %x, 18
++  %m = and i16 %n, 15
++  %b = shl nuw i16 1, %m
++  %lo = zext i16 %b to i32
++  %r = or disjoint i32 %hi, %lo
++  ret i32 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/subx-data-register.ll b/llvm/test/CodeGen/M68k/subx-data-register.ll
+new file mode 100644
+index 000000000..96b9ba0f7
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/subx-data-register.ll
+@@ -0,0 +1,24 @@
++; RUN: llc < %s -mtriple=m68k -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=m68k -mcpu=M68020 -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=m68k -mcpu=M5206 -verify-machineinstrs | FileCheck %s
++
++; SUBX has no form with address registers: SUBX %a0, %a0 was encoded as
++; SUBX %d0, %d0, which destroyed %d0.
++
++@g = external global i16
++
++define void @f(i8 %a) nounwind {
++; CHECK-LABEL: f:
++; CHECK-NOT:   subx.l %a
++; CHECK:       subx.l [[REG:%d[0-7]]], [[REG]]
++; CHECK-NEXT:  move.l [[REG]], %a{{[0-7]}}
++  %c = icmp eq i8 %a, 0
++  %v = load i16, ptr @g
++  %e = zext i16 %v to i64
++  %r = select i1 %c, i64 -6, i64 %e
++  %h = lshr i64 %r, 32
++  %high = trunc nuw i64 %h to i32
++  %low = trunc i64 %r to i32
++  call void asm sideeffect "| $0 $1", "a,d"(i32 %high, i32 %low)
++  ret void
++}
+-- 
+2.53.0
+

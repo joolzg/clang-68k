@@ -4,13 +4,14 @@
 #                        %d0. Programs that use the FPU do not need it.
 #   libclang_rt68000.a   68000/68010, no FPU: 32-bit multiply/divide, 64-bit and
 #                        float/double helpers, and memcpy & co.
+#   libclang_rtcf.a      the same for every ColdFire CPU
 # usage: build-runtime.sh [output folder]
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 export bin="${BIN:-$root/install/bin}"; out="${1:-$root/install/lib/m68k}"
 export src="$root/llvm-project/compiler-rt/lib/builtins" root
 tmp="$(mktemp -d)"; export tmp; trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$out" "$tmp/fp" "$tmp/00"
+mkdir -p "$out" "$tmp/fp" "$tmp/00" "$tmp/cf"
 fp=(adddf3 addsf3 subdf3 subsf3 muldf3 mulsf3 divdf3 divsf3 negdf2 negsf2
     comparedf2 comparesf2 extendsfdf2 truncdfsf2 powidf2 powisf2
     fixdfsi fixsfsi fixdfdi fixsfdi fixunsdfsi fixunssfsi fixunsdfdi fixunssfdi
@@ -30,12 +31,17 @@ export -f cc
   for f in "${fp[@]}" "${int[@]}"; do
     [[ $f =~ ^(add|sub|mul|div)[ds]f3$ ]] || echo "00/$f.o 68000 $src/$f.c"
   done
+  for f in "${fp[@]}" "${int[@]}" divsi3 modsi3 udivsi3 umodsi3; do
+    echo "cf/$f.o 5206 $src/$f.c"
+  done
   echo "00/mem.o 68000 $root/runtime/mem.c"
-} | xargs -P 8 -L1 bash -c 'cc "$tmp/$0" "$1" "$2"'
+  echo "cf/mem.o 5206 $root/runtime/mem.c"
+} | xargs -P "${JOBS:-4}" -L1 bash -c 'cc "$tmp/$0" "$1" "$2"'
 for f in int68000 float68000 double68000; do
   m68k-linux-gnu-as -m68000 "$root/runtime/$f.S" -o "$tmp/00/$f.o"
 done
-rm -f "$out/libclang_softfp.a" "$out/libclang_rt68000.a"
+rm -f "$out"/libclang_{softfp,rt68000,rtcf}.a
 "$bin/llvm-ar" rcs "$out/libclang_softfp.a" "$tmp"/fp/*.o
 "$bin/llvm-ar" rcs "$out/libclang_rt68000.a" "$tmp"/00/*.o
-echo "built $out/libclang_softfp.a and libclang_rt68000.a"
+"$bin/llvm-ar" rcs "$out/libclang_rtcf.a" "$tmp"/cf/*.o
+echo "built libclang_softfp.a, libclang_rt68000.a and libclang_rtcf.a in $out"

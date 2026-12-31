@@ -1,8 +1,13 @@
 /* The few C library functions the tests need. */
 typedef __SIZE_TYPE__ size_t;
+#ifdef __mcoldfire__ /* see ../coldfire/start.S */
+void exit(int);
+int putchar(int);
+#else
 void exit(int c) { *(volatile long *)0xf00000 = c; for (;;); }
-void abort(void) { exit(77); }
 int putchar(int c) { *(volatile char *)0xf00004 = c; return c; }
+#endif
+void abort(void) { exit(77); }
 int puts(const char *s) { while (*s) putchar(*s++); putchar('\n'); return 0; }
 size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 int strcmp(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return (unsigned char)*a - (unsigned char)*b; }

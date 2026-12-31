@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 31 December 2026: patches 0001 to 0028 for LLVM 23.1.8, all tests in the
+State of 31 December 2026: patches 0001 to 0031 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -60,15 +60,17 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 226 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 236 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 270 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 40 pass |
+| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 280 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 44 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
 | Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
 | GCC's test suite, 68000 | `tests/m68000/torture.sh <dir> <results> -O0 -O2` | the table in the README |
 | GCC's test suite, 68020; `CPU=68040` for another | `tests/torture.sh <dir> <results> -O0 -O2` | the table in the README |
+| GCC's test suite, ColdFire | `tests/coldfire/torture.sh <dir> <results> 5206 -O2`, also 5208 and 5475 | 1557 pass, the others see README |
+| Random programs with integers, all CPUs | `RT=<folder of the runtime libraries> tests/random-int.py 1 500`; other numbers give other programs. A bug may need thousands | 0 failures |
 | Same code with and without `-g` | compile the suite twice and compare | only `builtin-prefetch-2` differs |
 | Games | `bench/`, see below | same state as gcc |
 
@@ -122,8 +124,21 @@ Newer sources give other numbers, with the same compiler too.
   the prologue must check that a register is not live into the function before using it.
 - **Register pairs.** 64-bit operands of inline assembly are the only use of the classes `DR64` and `AR64`.
   `tryInlineAsm` in `M68kISelDAGToDAG.cpp` makes them, because LLVM would take two unrelated registers.
+- **QEMU can be wrong.** QEMU 10.2.1 miscalculates some blocks with `extb.l`, `smi`, `lsr.l` and `cmp.b` on the 68020 and
+  later, also in code from gcc. If a result is wrong, try `qemu-m68k -one-insn-per-tb` before you look for a mistake in the
+  compiler. `tests/random-int.py` always uses it.
 - **Global register variables.** `isReservedByUser` in `M68kRegisterInfo.cpp` looks for them in the module. Functions
   must not save and restore these registers.
+- **ColdFire.** It is a subset of the 68020, but `atLeastM68010()` and `atLeastM68020()` are false for it. Ask for
+  `isColdFire()`, `hasMul32()` or `hasDiv32()`. A new instruction that it lacks needs the predicate `IsM680x0`. Code
+  that makes an instruction without a pattern (`BuildMI`, `setDesc`) must check the CPU itself; if it does not, the
+  compiler stops with "Attempting to emit ... instruction". Bytes and words are legal types there, but
+  `LowerNarrow` does their arithmetic with 32 bits.
+- **Parts of registers.** LLVM has no name for the upper bits of a register: bits 0 to 7 and 0 to 15 have the same
+  lane, and all parts of `%d1` the same register unit. That caused three of the bugs of patch 0030. An instruction that
+  writes `%b1` or `%w1` while the rest is needed has the operand `implicit $d1`; keep it when an instruction is
+  moved, copied or changed, and never replace such an instruction by one that writes 32 bits. X86 has artificial
+  registers for the upper bits; the same for M68k would be the thorough solution.
 - **Debug instructions.** Passes must skip them, or `-g` changes the code or crashes.
 - **The stack pointer moves.** Between the pushes and the release after a call, offsets from
   `sp` are different. `getSPAdjust` in `M68kInstrInfo.cpp` must know every instruction
@@ -156,10 +171,20 @@ Newer sources give other numbers, with the same compiler too.
    - On the 68000, addition, subtraction, multiplication and division are in assembly since then
      (`runtime/float68000.S`, `runtime/double68000.S`), and faster than gcc's library; the table is in the
      README. Comparisons and conversions still come from compiler-rt. The 68020 library is all compiler-rt.
-2. **ColdFire.** Not supported at all, in LLVM either. This is the next step.
+2. **ColdFire** works since 31 December 2026, without the FPU. The CPUs are in
+   `llvm/include/llvm/TargetParser/M68kTargetParser.def` and, with their features, in `M68k.td`. What is left:
+   - The FPU of the V4e core (5470 to 5485): registers of 64 bits, no `.x`, `fmovem.d`, fewer addressing modes.
+   - `mov3q`, `cmp.b` and `cmp.w`, `bcc.l`, and `move.b`/`move.w` of a constant to `(d16,An)` of ISA_B. The assembler
+     knows the last three, the compiler does not use them.
+   - The library divides with loops from compiler-rt. Assembly like `runtime/int68000.S` would be faster.
+   - The MAC units in the assembler. The CPU32, which is not a ColdFire, is not supported either.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
+   Doom for the ST is a better test of this than the games: reported on 31 December 2026, not measured here,
+   128 pictures take 414.2 million cycles with clang and 325.8 million with gcc. That was a build of the same
+   morning. Its `settings` in `g_game.c` needs a starting value (`= { 0 }`): it is used without one, and clang
+   then turns the messages off. That is a mistake in this version of Doom, not in the compiler.
 5. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
    compiler uses, such as `clr`, `tst`, `addq` and `pea` with an absolute address.
 6. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
