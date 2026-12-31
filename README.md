@@ -66,14 +66,14 @@ in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
 |---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 21406 | -21.9% |
-| Galaga, C code only (bytes) | 64328 | 51854 | -19.4% |
+| Phoenix, C code only (bytes) | 27424 | 21404 | -22.0% |
+| Galaga, C code only (bytes) | 64328 | 51778 | -19.5% |
 | Phoenix, code and constants (bytes) | 74548 | 69040 | -7.4% |
-| Galaga, code and constants (bytes) | 106728 | 95264 | -10.7% |
+| Galaga, code and constants (bytes) | 106728 | 95192 | -10.8% |
 | Phoenix, cycles per frame without key presses | 56340 | 56974 | +1.1% |
-| Galaga, cycles per frame without key presses | 116570 | 115754 | -0.7% |
+| Galaga, cycles per frame without key presses | 116570 | 115643 | -0.8% |
 | Phoenix, cycles per frame, whole run with key presses | 86151 | 89418 | +3.8% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 166221 | +2.1% |
+| Galaga, cycles per frame, whole run with key presses | 162820 | 166097 | +2.0% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
@@ -130,17 +130,18 @@ for calls in loops.
 | 0025 | Shared libraries and position-independent programs with C++ exceptions needed text relocations. Backport of [#235347](https://github.com/llvm/llvm-project/pull/235347) |
 | 0026 | Wrong addresses if a 16-bit value was combined with a high word, for example in the index of an array with elements of 73728 bytes. A bug in 0010; Phoenix crashed when the mothership appeared |
 | 0027 | Found with GCC's tests. Wrong results: aligning the stack overwrote an argument in `%d0` in a `static` function with an aligned local variable; a 32-bit division (68020 and later) was moved in front of the check for zero. Crashes: some selections between two vectors, and some multiplications with a negative constant |
+| 0028 | Inline assembly as with gcc: `long long` and `double` in two consecutive registers (`%0` and `%R0`), `float` in a register, the constraints `p` and `Q` for all addresses. Global variables in a register, such as `register int x __asm__("%a4")` |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 and 0027 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0028 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 217 of 217 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 219 of 219 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040, and one program for all CPUs from 68000 to 68060: 200 of 200 pass. One of them
+  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 260 of 260 pass. One of them
   tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
@@ -151,14 +152,14 @@ been submitted upstream.
   GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
-  than 32 KB, accesses to globals, loops, combined words and interrupt handlers on the 68000: 32 of 32 pass.
+  than 32 KB, accesses to globals, loops, combined words and interrupt handlers on the 68000: 40 of 40 pass.
 - GCC's `gcc.c-torture/execute` (1702 programs), `tests/torture.sh` on a 68020 and
   `tests/m68000/torture.sh` on an emulated 68000:
 
 | | 68000 -O0 | 68000 -O2 | 68020 -O0 | 68020 -O2 |
 |---|---|---|---|---|
-| Pass | 1549 | 1552 | 1616 | 1600 |
-| Rejected by clang, mostly GCC-only extensions | 48 | 49 | 53 | 53 |
+| Pass | 1550 | 1553 | 1617 | 1601 |
+| Rejected by clang, mostly GCC-only extensions | 47 | 48 | 52 | 52 |
 | Skipped, also fails with gcc here | 88 | 89 | 23 | 34 |
 | Compiler error or crash | 0 | 0 | 0 | 0 |
 | Runs but gives a wrong result, or takes too long | 13 | 11 | 9 | 15 |
@@ -202,9 +203,10 @@ what is planned.
 - With `-fPIC` or `-fPIE` on the 68000, a branch over more than 32 KB is rejected with
   "branch target out of range", because `jmp` needs a fixed address. `bra.w` and other
   branches with an explicit size in assembly are never made longer.
-- Inline assembly: the constraints `p` and `Q` are only accepted for simple addresses,
-  and some operands that need two registers are rejected. Global variables in a fixed register
-  (`register int x __asm__("%a4")`) are not supported.
+- Inline assembly: operands of more than 64 bits cannot be in registers.
+- A global variable in a register (`register int x __asm__("%a4")`) can use `%d2` to `%d7` and `%a2` to `%a6`, and
+  has at most 32 bits. As with gcc, all files that are called between its uses must keep the register. `%a4`
+  and `%a6` are not possible in functions that need them for the stack frame; the compiler reports that.
 - `__builtin_clear_padding` on a C++ object with a virtual base class damages the object. This is
   a bug of clang 23 on other processors too.
 - For the 68000 and 68010 use a C library built for them. One for the 68020 returns `float` and

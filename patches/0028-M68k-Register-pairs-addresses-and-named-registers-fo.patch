@@ -1,0 +1,793 @@
+From a903c63626a3af529754bc4cf241b6126391e2de Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 02:41:10 +0100
+Subject: [PATCH] [M68k] Register pairs, addresses and named registers for
+ GCC-style assembly
+
+- 64-bit operands of inline assembly with the constraints "r", "d" and "a" get
+  two consecutive registers. %0 is the first one and %R0 the second, as in GCC.
+- Accept float operands in registers.
+- Support the constraint "p", and "Q" for all addresses.
+- Support global register variables in D2-D7 and A2-A6. Their registers are
+  reserved in the whole module, and functions do not save and restore them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ clang/lib/Basic/Targets/M68k.h                |   6 +
+ llvm/lib/Target/M68k/M68kAsmPrinter.cpp       |  28 ++++
+ llvm/lib/Target/M68k/M68kExpandPseudo.cpp     |   2 +
+ llvm/lib/Target/M68k/M68kFrameLowering.cpp    |  15 ++
+ llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp     | 145 +++++++++++++++++-
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  44 ++++++
+ llvm/lib/Target/M68k/M68kISelLowering.h       |  15 ++
+ llvm/lib/Target/M68k/M68kInstrData.td         |   6 +
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        |  24 ++-
+ llvm/lib/Target/M68k/M68kRegisterInfo.cpp     |  39 ++++-
+ llvm/lib/Target/M68k/M68kRegisterInfo.h       |   6 +
+ llvm/lib/Target/M68k/M68kRegisterInfo.td      |  14 ++
+ .../CodeGen/M68k/global-register-variable.ll  |  57 +++++++
+ .../test/CodeGen/M68k/inline-asm-registers.ll | 106 +++++++++++++
+ 14 files changed, 498 insertions(+), 9 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/global-register-variable.ll
+ create mode 100644 llvm/test/CodeGen/M68k/inline-asm-registers.ll
+
+diff --git a/clang/lib/Basic/Targets/M68k.h b/clang/lib/Basic/Targets/M68k.h
+index b787f8f79..19c1322e8 100644
+--- a/clang/lib/Basic/Targets/M68k.h
++++ b/clang/lib/Basic/Targets/M68k.h
+@@ -49,6 +49,12 @@ public:
+   ArrayRef<const char *> getGCCRegNames() const override;
+   ArrayRef<TargetInfo::GCCRegAlias> getGCCRegAliases() const override;
+   std::string convertConstraint(const char *&Constraint) const override;
++  bool validateGlobalRegisterVariable(StringRef RegName, unsigned RegSize,
++                                      bool &HasSizeMismatch) const override {
++    // A register has 32 bits, and smaller variables use a part of it.
++    HasSizeMismatch = RegSize > 32;
++    return true;
++  }
+   bool validateAsmConstraint(const char *&Name,
+                              TargetInfo::ConstraintInfo &info) const override;
+   std::optional<std::string> handleAsmEscapedChar(char EscChar) const override;
+diff --git a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+index 1cf7a9def..d3c0ddbf2 100644
+--- a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
++++ b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+@@ -40,6 +40,10 @@ void M68kAsmPrinter::printOperand(const MachineInstr *MI, int OpNum,
+   switch (MO.getType()) {
+   case MachineOperand::MO_Register: {
+     Register Reg = MO.getReg();
++    // A pair is written as its first register.
++    if (M68k::XR64RegClass.contains(Reg))
++      Reg = MF->getSubtarget().getRegisterInfo()->getSubReg(
++          Reg, M68k::MxSubRegIndex32Hi);
+     if (Reg.isValid())
+       OS << "%" << M68kInstPrinter::getRegisterName(Reg);
+     break;
+@@ -75,6 +79,23 @@ bool M68kAsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+     return false;
+   }
+ 
++  // %R0 is the second register of a 64-bit operand.
++  const MachineOperand &MO = MI->getOperand(OpNo);
++  if (ExtraCode[0] == 'R' && !ExtraCode[1] && MO.isReg()) {
++    MCRegister Reg = MO.getReg();
++    if (M68k::XR64RegClass.contains(Reg))
++      Reg = MF->getSubtarget().getRegisterInfo()->getSubReg(
++          Reg, M68k::MxSubRegIndex32Lo);
++    else if (M68k::DR32RegClass.contains(Reg) && Reg != M68k::D7)
++      Reg = M68k::DR32RegClass.getRegister(Reg.id() - M68k::D0 + 1);
++    else if (M68k::AR32_NOSPRegClass.contains(Reg) && Reg != M68k::A6)
++      Reg = M68k::AR32RegClass.getRegister(Reg.id() - M68k::A0 + 1);
++    else
++      return true;
++    OS << "%" << M68kInstPrinter::getRegisterName(Reg);
++    return false;
++  }
++
+   // Fallback to the default implementation.
+   return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, OS);
+ }
+@@ -117,6 +138,13 @@ bool M68kAsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,
+   const MachineOperand &MO = MI->getOperand(OpNo);
+   switch (MO.getType()) {
+   case MachineOperand::MO_Immediate:
++    // The constraint "p" is the address itself, but %a0 is what it points to.
++    if (InlineAsm::Flag(MI->getOperand(OpNo - 1).getImm())
++                .getMemoryConstraintID() == InlineAsm::ConstraintCode::p &&
++        !ExtraCode) {
++      printOperand(MI, OpNo + 1, OS);
++      return false;
++    }
+     // Immediate value that goes here is the addressing mode kind we set
+     // in M68kDAGToDAGISel::SelectInlineAsmMemoryOperand.
+     using namespace M68k;
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index 79d8fc764..558624e2f 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -216,6 +216,7 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+   case M68k::MOVM16pm_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM16pm), /*IsRM=*/false);
+   case M68k::MOVM32pm_P:
++  case M68k::MOVM64pm_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM32pm), /*IsRM=*/false);
+ 
+   case M68k::MOVM8mj_P:
+@@ -228,6 +229,7 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+   case M68k::MOVM16mp_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM16mp), /*IsRM=*/true);
+   case M68k::MOVM32mp_P:
++  case M68k::MOVM64mp_P:
+     return TII->ExpandMOVEM(MIB, TII->get(M68k::MOVM32mp), /*IsRM=*/true);
+ 
+   case M68k::CMP32xr:
+diff --git a/llvm/lib/Target/M68k/M68kFrameLowering.cpp b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+index c649d2a7f..3e8a9ff51 100644
+--- a/llvm/lib/Target/M68k/M68kFrameLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kFrameLowering.cpp
+@@ -844,6 +844,21 @@ void M68kFrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                              RegScavenger *RS) const {
+   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
+ 
++  // The value of a global register variable must reach the caller.
++  for (MCPhysReg Reg : M68k::XR32RegClass) {
++    if (!SavedRegs.test(Reg) && Reg != TRI->getBaseRegister() &&
++        Reg != M68k::A6)
++      continue;
++    if (!TRI->isReservedByUser(MF, Reg))
++      continue;
++    SavedRegs.reset(Reg);
++    if ((Reg == M68k::A6 && hasFP(MF)) ||
++        (Reg == TRI->getBaseRegister() && TRI->hasBasePointer(MF)))
++      reportFatalUsageError(Twine("register ") + TRI->getName(Reg) +
++                            " is reserved, but the function " + MF.getName() +
++                            " needs it for its stack frame");
++  }
++
+   MachineFrameInfo &MFI = MF.getFrameInfo();
+ 
+   M68kMachineFunctionInfo *M68kFI = MF.getInfo<M68kMachineFunctionInfo>();
+diff --git a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+index 354a24e7c..66f7c306e 100644
+--- a/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
++++ b/llvm/lib/Target/M68k/M68kISelDAGToDAG.cpp
+@@ -329,6 +329,7 @@ private:
+   bool SelectPCIBD(SDNode *Parent, SDValue N, SDValue &Imm, SDValue &Index,
+                    SDValue &Scale);
+ 
++  bool tryInlineAsm(SDNode *Node);
+   bool SelectInlineAsmMemoryOperand(const SDValue &Op,
+                                     InlineAsm::ConstraintCode ConstraintID,
+                                     std::vector<SDValue> &OutOps) override;
+@@ -909,6 +910,12 @@ void M68kDAGToDAGISel::Select(SDNode *Node) {
+     return;
+   }
+ 
++  case ISD::INLINEASM:
++  case ISD::INLINEASM_BR:
++    if (tryInlineAsm(Node))
++      return;
++    break;
++
+   case M68kISD::GLOBAL_BASE_REG:
+     ReplaceNode(Node, getGlobalBaseReg());
+     return;
+@@ -1293,6 +1300,125 @@ bool M68kDAGToDAGISel::SelectARI(SDNode *Parent, SDValue N, SDValue &Base) {
+   return false;
+ }
+ 
++/// SelectionDAG puts a 64-bit operand into two unrelated registers, but code for
++/// GCC expects consecutive ones: it uses %0 and %R0, or MOVEM. Replace them by a
++/// register pair.
++bool M68kDAGToDAGISel::tryInlineAsm(SDNode *Node) {
++  SDLoc DL(Node);
++  MachineRegisterInfo &MRI = MF->getRegInfo();
++  bool HasGlue = Node->getGluedNode();
++  unsigned NumOps = Node->getNumOperands() - HasGlue;
++  SDValue Glue = HasGlue ? Node->getOperand(NumOps) : SDValue();
++  std::vector<SDValue> Ops;
++  // For each operand of the assembly the class of its register pair, or null
++  SmallVector<const TargetRegisterClass *, 8> Pairs;
++  bool Changed = false;
++
++  for (unsigned I = 0; I != NumOps; ++I) {
++    Ops.push_back(Node->getOperand(I));
++    if (I < InlineAsm::Op_FirstOperand)
++      continue;
++    auto *C = dyn_cast<ConstantSDNode>(Node->getOperand(I));
++    if (!C)
++      continue;
++    InlineAsm::Flag Flag(C->getZExtValue());
++    unsigned NumRegs = Flag.getNumOperandRegisters();
++    const TargetRegisterClass *Pair = nullptr;
++    unsigned DefIdx = 0, RC;
++    bool IsTied = Flag.isUseOperandTiedToDef(DefIdx);
++    bool IsDef = Flag.isRegDefKind() || Flag.isRegDefEarlyClobberKind();
++    if (NumRegs == 2 && (IsDef || Flag.isRegUseKind())) {
++      if (IsTied)
++        Pair = Pairs[DefIdx];
++      else if (Flag.hasRegClassConstraint(RC))
++        Pair = RC == M68k::DR32RegClassID   ? &M68k::DR64RegClass
++               : RC == M68k::AR32RegClassID ? &M68k::AR64RegClass
++                                            : nullptr;
++    }
++    Pairs.push_back(Pair);
++    if (!Pair) {
++      for (unsigned N = 0; N != NumRegs; ++N)
++        Ops.push_back(Node->getOperand(++I));
++      continue;
++    }
++
++    Register High = cast<RegisterSDNode>(Node->getOperand(I + 1))->getReg();
++    Register Low = cast<RegisterSDNode>(Node->getOperand(I + 2))->getReg();
++    I += 2;
++    Register Reg = MRI.createVirtualRegister(Pair);
++    if (IsDef) {
++      // Replace the copies from High and Low behind the assembly.
++      auto findCopy = [&](Register From) {
++        SDNode *Copy = Node->getGluedUser();
++        while (Copy && (Copy->getOpcode() != ISD::CopyFromReg ||
++                        cast<RegisterSDNode>(Copy->getOperand(1))->getReg() !=
++                            From))
++          Copy = Copy->getGluedUser();
++        if (!Copy)
++          reportFatalUsageError("unsupported 64-bit output of inline assembly");
++        return Copy;
++      };
++      SDNode *Old = findCopy(High);
++      SDValue Copy = CurDAG->getCopyFromReg(Old->getOperand(0), DL, Reg,
++                                            MVT::Untyped, Old->getOperand(2));
++      ReplaceUses(SDValue(Old, 0),
++                  CurDAG->getTargetExtractSubreg(M68k::MxSubRegIndex32Hi, DL,
++                                                 MVT::i32, Copy));
++      ReplaceUses(SDValue(Old, 1), Copy.getValue(1));
++      ReplaceUses(SDValue(Old, 2), Copy.getValue(2));
++      Old = findCopy(Low);
++      ReplaceUses(SDValue(Old, 0),
++                  CurDAG->getTargetExtractSubreg(M68k::MxSubRegIndex32Lo, DL,
++                                                 MVT::i32, Copy));
++      ReplaceUses(SDValue(Old, 1), Old->getOperand(0));
++      ReplaceUses(SDValue(Old, 2), Old->getOperand(2));
++    } else {
++      // Get the values that are copied to High and Low before the assembly.
++      SDValue Chain = Ops[InlineAsm::Op_InputChain];
++      auto findValue = [&](Register To) {
++        SDNode *Copy = Glue.getNode();
++        while (Copy && (Copy->getOpcode() != ISD::CopyToReg ||
++                        cast<RegisterSDNode>(Copy->getOperand(1))->getReg() !=
++                            To))
++          Copy = Copy->getGluedNode();
++        if (!Copy)
++          reportFatalUsageError("unsupported 64-bit input of inline assembly");
++        return Copy->getOperand(2);
++      };
++      SDValue Sequence[] = {
++          CurDAG->getTargetConstant(Pair->getID(), DL, MVT::i32),
++          findValue(High),
++          CurDAG->getTargetConstant(M68k::MxSubRegIndex32Hi, DL, MVT::i32),
++          findValue(Low),
++          CurDAG->getTargetConstant(M68k::MxSubRegIndex32Lo, DL, MVT::i32)};
++      SDValue Value(CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
++                                           MVT::Untyped, Sequence),
++                    0);
++      Chain = CurDAG->getCopyToReg(Chain, DL, Reg, Value, Glue);
++      Ops[InlineAsm::Op_InputChain] = Chain;
++      Glue = Chain.getValue(1);
++    }
++    InlineAsm::Flag NewFlag(Flag.getKind(), 1);
++    if (IsTied)
++      NewFlag.setMatchingOp(DefIdx);
++    else
++      NewFlag.setRegClass(Pair->getID());
++    Ops.back() = CurDAG->getTargetConstant(NewFlag, DL, MVT::i32);
++    Ops.push_back(CurDAG->getRegister(Reg, MVT::Untyped));
++    Changed = true;
++  }
++  if (!Changed)
++    return false;
++  if (Glue)
++    Ops.push_back(Glue);
++  SDValue New = CurDAG->getNode(Node->getOpcode(), DL,
++                                CurDAG->getVTList(MVT::Other, MVT::Glue), Ops);
++  ReplaceNode(Node, New.getNode());
++  // This handles the memory operands.
++  SelectCode(New.getNode());
++  return true;
++}
++
+ bool M68kDAGToDAGISel::SelectInlineAsmMemoryOperand(
+     const SDValue &Op, InlineAsm::ConstraintCode ConstraintID,
+     std::vector<SDValue> &OutOps) {
+@@ -1361,11 +1487,20 @@ bool M68kDAGToDAGISel::SelectInlineAsmMemoryOperand(
+     // 'j' addressing mode.
+     // TODO: Add support for 'o' and 'e' after their
+     // select functions are implemented.
+-    if (SelectARI(nullptr, Op, Base) && addKind(AMKind, AMK::j)) {
+-      OutOps.insert(OutOps.end(), {AMKind, inAddressRegister(Base)});
+-      return false;
+-    }
+-    return true;
++    addKind(AMKind, AMK::j);
++    if (!SelectARI(nullptr, Op, Base))
++      Base = Op;
++    OutOps.insert(OutOps.end(), {AMKind, inAddressRegister(Base)});
++    return false;
++  }
++  // An address. M68kAsmPrinter prints the register without parentheses.
++  case InlineAsm::ConstraintCode::p: {
++    if (Op.getValueType() != MVT::i32)
++      return true;
++    SDValue AMKind;
++    addKind(AMKind, AMK::j);
++    OutOps.insert(OutOps.end(), {AMKind, inAddressRegister(Op)});
++    return false;
+   }
+   // 'U': Address register indirect w/ constant offset addressing.
+   case InlineAsm::ConstraintCode::Um: {
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 1b372b4f3..d327385ac 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -3074,6 +3074,42 @@ M68kTargetLowering::getConstraintType(StringRef Constraint) const {
+   return TargetLowering::getConstraintType(Constraint);
+ }
+ 
++void M68kTargetLowering::ComputeConstraintToUse(AsmOperandInfo &OpInfo,
++                                                SDValue Op,
++                                                SelectionDAG *DAG) const {
++  TargetLowering::ComputeConstraintToUse(OpInfo, Op, DAG);
++  // Only a value with the size of a pointer can be an address. If there is a
++  // choice, use a register for others.
++  if (OpInfo.ConstraintType != C_Address || OpInfo.ConstraintVT == MVT::i32)
++    return;
++  for (const std::string &Code : OpInfo.Codes)
++    if (ConstraintType Type = getConstraintType(Code);
++        Type == C_RegisterClass || Type == C_Register) {
++      OpInfo.ConstraintCode = Code;
++      OpInfo.ConstraintType = Type;
++      return;
++    }
++}
++
++Register M68kTargetLowering::getRegisterByName(const char *RegName, LLT VT,
++                                               const MachineFunction &MF) const {
++  MCRegister Reg = M68kRegisterInfo::getRegisterByName(RegName);
++  if (!Reg)
++    return Register();
++  const M68kRegisterInfo *TRI = Subtarget.getRegisterInfo();
++  if (!TRI->getReservedRegs(MF).test(Reg))
++    reportFatalUsageError(Twine("register ") + RegName +
++                          " cannot be used for a global variable, because "
++                          "calls change it");
++  if (!VT.isValid() || VT.getSizeInBits() == 32)
++    return Reg;
++  if (VT.getSizeInBits() == 16)
++    return TRI->getSubReg(Reg, M68k::MxSubRegIndex16Lo);
++  if (VT.getSizeInBits() == 8 && M68k::DR32RegClass.contains(Reg))
++    return TRI->getSubReg(Reg, M68k::MxSubRegIndex8Lo);
++  return Register();
++}
++
+ void M68kTargetLowering::LowerAsmOperandForConstraint(SDValue Op,
+                                                       StringRef Constraint,
+                                                       std::vector<SDValue> &Ops,
+@@ -3198,11 +3234,16 @@ M68kTargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+     case 'r':
+     case 'd':
+       switch (VT.SimpleTy) {
++      case MVT::i1:
+       case MVT::i8:
+         return std::make_pair(0U, &M68k::DR8RegClass);
+       case MVT::i16:
+         return std::make_pair(0U, &M68k::DR16RegClass);
+       case MVT::i32:
++      case MVT::f32:
++      // M68kDAGToDAGISel::tryInlineAsm makes a pair of these.
++      case MVT::i64:
++      case MVT::f64:
+         return std::make_pair(0U, &M68k::DR32RegClass);
+       default:
+         break;
+@@ -3213,6 +3254,9 @@ M68kTargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+       case MVT::i16:
+         return std::make_pair(0U, &M68k::AR16RegClass);
+       case MVT::i32:
++      case MVT::f32:
++      case MVT::i64:
++      case MVT::f64:
+         return std::make_pair(0U, &M68k::AR32RegClass);
+       default:
+         break;
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index 9d1a8f367..fba7015cc 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -85,8 +85,23 @@ public:
+                                              unsigned JTI,
+                                              MCContext &Ctx) const override;
+ 
++  // A register pair counts as two registers.
++  const TargetRegisterClass *getRepRegClassFor(MVT VT) const override {
++    return TargetLowering::getRepRegClassFor(VT == MVT::Untyped ? MVT::i32
++                                                                : VT);
++  }
++  uint8_t getRepRegClassCostFor(MVT VT) const override {
++    return VT == MVT::Untyped ? 2 : TargetLowering::getRepRegClassCostFor(VT);
++  }
++
+   ConstraintType getConstraintType(StringRef ConstraintStr) const override;
+ 
++  void ComputeConstraintToUse(AsmOperandInfo &OpInfo, SDValue Op,
++                              SelectionDAG *DAG = nullptr) const override;
++
++  Register getRegisterByName(const char *RegName, LLT VT,
++                             const MachineFunction &MF) const override;
++
+   std::pair<unsigned, const TargetRegisterClass *>
+   getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+                                StringRef Constraint, MVT VT) const override;
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 06026ba25..96c015d62 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -391,6 +391,12 @@ def MOVM8mp_P : MxMOVEM_RM_Pseudo<MxType8d, MxType8.POp>;
+ def MOVM16mp_P : MxMOVEM_RM_Pseudo<MxType16r, MxType16.POp>;
+ def MOVM32mp_P : MxMOVEM_RM_Pseudo<MxType32r, MxType32.POp>;
+ 
++// Register pairs
++let mayStore = 1 in
++def MOVM64pm_P : MxPseudo<(outs), (ins MxType32.POp:$dst, XR64:$reg)>;
++let mayLoad = 1 in
++def MOVM64mp_P : MxPseudo<(outs XR64:$dst), (ins MxType32.POp:$src)>;
++
+ 
+ //===----------------------------------------------------------------------===//
+ // MOVE to/from SR/CCR
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index eb81482be..219c51376 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -674,7 +674,12 @@ bool M68kInstrInfo::ExpandMOVEM(MachineInstrBuilder &MIB,
+     Reg = MIB->getOperand(2).getReg();
+   }
+ 
+-  unsigned Mask = 1 << RI.getSpillRegisterOrder(Reg);
++  unsigned Mask;
++  if (M68k::XR64RegClass.contains(Reg))
++    Mask = 3 << RI.getSpillRegisterOrder(
++               RI.getSubReg(Reg, M68k::MxSubRegIndex32Hi));
++  else
++    Mask = 1 << RI.getSpillRegisterOrder(Reg);
+   if (IsRM) {
+     BuildMI(MBB, MI, DL, Desc)
+         .addImm(Mask)
+@@ -1031,6 +1036,17 @@ void M68kInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
+   const auto &Subtarget = MBB.getParent()->getSubtarget<M68kSubtarget>();
+   unsigned Opc = 0;
+ 
++  // Copy a register pair in the order that keeps the source.
++  if (M68k::XR64RegClass.contains(DstReg, SrcReg)) {
++    unsigned First = M68k::MxSubRegIndex32Hi, Second = M68k::MxSubRegIndex32Lo;
++    if (RI.getSubReg(DstReg, First) == RI.getSubReg(SrcReg, Second))
++      std::swap(First, Second);
++    for (unsigned Idx : {First, Second})
++      copyPhysReg(MBB, MI, DL, RI.getSubReg(DstReg, Idx),
++                  RI.getSubReg(SrcReg, Idx), KillSrc);
++    return;
++  }
++
+   // First deal with the normal symmetric copies.
+   if (M68k::XR32RegClass.contains(DstReg, SrcReg))
+     Opc = M68k::MOV32rr;
+@@ -1131,6 +1147,10 @@ unsigned getLoadStoreRegOpcode(unsigned Reg, const TargetRegisterClass *RC,
+     if (M68k::XR32RegClass.hasSubClassEq(RC))
+       return load ? M68k::MOVM32mp_P : M68k::MOVM32pm_P;
+     llvm_unreachable("Unknown 4-byte regclass");
++  case 8:
++    if (M68k::XR64RegClass.hasSubClassEq(RC))
++      return load ? M68k::MOVM64mp_P : M68k::MOVM64pm_P;
++    llvm_unreachable("Unknown 8-byte regclass");
+   }
+ }
+ 
+@@ -1151,6 +1171,8 @@ bool M68kInstrInfo::getStackSlotRange(const TargetRegisterClass *RC,
+                                       unsigned SubIdx, unsigned &Size,
+                                       unsigned &Offset,
+                                       const MachineFunction &MF) const {
++  if (M68k::XR64RegClass.hasSubClassEq(RC))
++    return TargetInstrInfo::getStackSlotRange(RC, SubIdx, Size, Offset, MF);
+   // The slot size must be the maximum size so we can easily use MOVEM.L
+   Size = 4;
+   Offset = 0;
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+index f56935d2d..026101dc6 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.cpp
+@@ -22,6 +22,7 @@
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
+ #include "llvm/IR/Function.h"
++#include "llvm/IR/Module.h"
+ #include "llvm/IR/Type.h"
+ #include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/Debug.h"
+@@ -122,6 +123,39 @@ int M68kRegisterInfo::getSpillRegisterOrder(unsigned Reg) const {
+   return Result;
+ }
+ 
++MCRegister M68kRegisterInfo::getRegisterByName(StringRef Name) {
++  Name.consume_front("%");
++  if (Name.equals_insensitive("sp"))
++    return M68k::SP;
++  if (Name.equals_insensitive("fp"))
++    return M68k::A6;
++  unsigned N;
++  if (Name.size() != 2 || Name.drop_front().getAsInteger(10, N) || N > 7)
++    return MCRegister();
++  if (toLower(Name[0]) == 'd')
++    return M68k::DR32RegClass.getRegister(N);
++  if (toLower(Name[0]) == 'a')
++    return M68k::AR32RegClass.getRegister(N);
++  return MCRegister();
++}
++
++bool M68kRegisterInfo::isReservedByUser(const MachineFunction &MF,
++                                        MCRegister Reg) const {
++  if (MF.getSubtarget<M68kSubtarget>().isRegisterReservedByUser(Reg))
++    return true;
++  // D0, D1, A0 and A1 have arguments and results, and calls change them.
++  if (is_contained({M68k::D0, M68k::D1, M68k::A0, M68k::A1}, Reg))
++    return false;
++  // Like GCC, reserve the register of a global register variable.
++  for (const NamedMDNode &MD : MF.getFunction().getParent()->named_metadata()) {
++    StringRef Name = MD.getName();
++    if (Name.consume_front("llvm.named.register.") &&
++        getRegisterByName(Name) == Reg)
++      return true;
++  }
++  return false;
++}
++
+ BitVector M68kRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
+   const M68kFrameLowering *TFI = getFrameLowering(MF);
+ 
+@@ -138,10 +172,9 @@ BitVector M68kRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
+   };
+ 
+   // Registers reserved by users
+-  for (size_t Reg = 0, Total = getNumRegs(); Reg != Total; ++Reg) {
+-    if (MF.getSubtarget<M68kSubtarget>().isRegisterReservedByUser(Reg))
++  for (MCPhysReg Reg : M68k::XR32RegClass)
++    if (isReservedByUser(MF, Reg))
+       setBitVector(Reg);
+-  }
+ 
+   setBitVector(M68k::PC);
+   setBitVector(M68k::SP);
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.h b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+index 970eb8f3e..ccec6df8c 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.h
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.h
+@@ -84,6 +84,12 @@ public:
+ 
+   BitVector getReservedRegs(const MachineFunction &MF) const override;
+ 
++  /// The register with the name \p Name as in "a4" or "%d6".
++  static MCRegister getRegisterByName(StringRef Name);
++
++  /// True if an option or a global register variable reserves \p Reg.
++  bool isReservedByUser(const MachineFunction &MF, MCRegister Reg) const;
++
+   bool requiresRegisterScavenging(const MachineFunction &MF) const override;
+   bool requiresFrameIndexScavenging(const MachineFunction &MF) const override;
+ 
+diff --git a/llvm/lib/Target/M68k/M68kRegisterInfo.td b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+index aaa263707..7e95fb068 100644
+--- a/llvm/lib/Target/M68k/M68kRegisterInfo.td
++++ b/llvm/lib/Target/M68k/M68kRegisterInfo.td
+@@ -27,6 +27,9 @@ class MxReg<string N, bits<16> ENC,
+ let Namespace = "M68k" in {
+   def MxSubRegIndex8Lo  : SubRegIndex<8, 0>;
+   def MxSubRegIndex16Lo : SubRegIndex<16, 0>;
++  // The registers of a pair. The first one has the high word, as in GCC.
++  def MxSubRegIndex32Lo : SubRegIndex<32, 0>;
++  def MxSubRegIndex32Hi : SubRegIndex<32, 32>;
+ }
+ 
+ multiclass MxDataRegister<int INDEX, string REG_NAME, list<string> ALTNAMES = []> {
+@@ -124,6 +127,17 @@ def XR16 : MxRegClass<[i16], 16, (add DR16, AR16)>;
+ let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<32,32,32>]> in
+ def XR32 : MxRegClass<[i32], 32, (add DR32, AR32)>;
+ 
++// Pairs of consecutive registers, for 64-bit operands of inline assembly
++def DPairs : RegisterTuples<[MxSubRegIndex32Hi, MxSubRegIndex32Lo],
++                            [(sequence "D%u", 0, 6), (sequence "D%u", 1, 7)]>;
++def APairs : RegisterTuples<[MxSubRegIndex32Hi, MxSubRegIndex32Lo],
++                            [(sequence "A%u", 0, 5), (sequence "A%u", 1, 6)]>;
++let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<64,64,32>]> in {
++  def DR64 : MxRegClass<[untyped], 32, (add DPairs)>;
++  def AR64 : MxRegClass<[untyped], 32, (add APairs)>;
++  def XR64 : MxRegClass<[untyped], 32, (add DR64, AR64)>;
++}
++
+ let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<32,32,32>]> in
+ def SPC  : MxRegClass<[i32], 32, (add SP)>;
+ 
+diff --git a/llvm/test/CodeGen/M68k/global-register-variable.ll b/llvm/test/CodeGen/M68k/global-register-variable.ll
+new file mode 100644
+index 000000000..d805981ae
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/global-register-variable.ll
+@@ -0,0 +1,57 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; %d2 and %a2 must not be used for other values, and not be restored.
++
++declare i32 @llvm.read_register.i32(metadata)
++declare i16 @llvm.read_register.i16(metadata)
++declare void @llvm.write_register.i32(metadata, i32)
++declare void @llvm.write_register.i16(metadata, i16)
++declare i32 @ext(i32)
++
++define void @next() nounwind {
++; CHECK-LABEL: next:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %a2, %d0
++; CHECK-NEXT:    addq.l #4, %d0
++; CHECK-NEXT:    move.l %d0, %a2
++; CHECK-NEXT:    move.w %d2, %d0
++; CHECK-NEXT:    addq.w #1, %d0
++; CHECK-NEXT:    move.w %d0, %d2
++; CHECK-NEXT:    rts
++  %p = call i32 @llvm.read_register.i32(metadata !0)
++  %q = add i32 %p, 4
++  call void @llvm.write_register.i32(metadata !0, i32 %q)
++  %w = call i16 @llvm.read_register.i16(metadata !1)
++  %v = add i16 %w, 1
++  call void @llvm.write_register.i16(metadata !1, i16 %v)
++  ret void
++}
++
++define i32 @other(i32 %a, ptr %p) nounwind {
++; CHECK-LABEL: other:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    movem.l %d3-%d4/%a3, -(%sp) | 16-byte Folded Spill
++; CHECK-NEXT:    move.l (16,%sp), %d4
++; CHECK-NEXT:    move.l %d4, -(%sp)
++; CHECK-NEXT:    jsr ext
++; CHECK-NEXT:    move.l %d0, %d3
++; CHECK-NEXT:    move.l (24,%sp), %a3
++; CHECK-NEXT:    move.l %d3, (%sp)
++; CHECK-NEXT:    jsr ext
++; CHECK-NEXT:    addq.l #4, %sp
++; CHECK-NEXT:    move.l %d3, (%a3)
++; CHECK-NEXT:    add.l %d4, %d0
++; CHECK-NEXT:    movem.l (%sp)+, %d3-%d4/%a3 | 16-byte Folded Reload
++; CHECK-NEXT:    rts
++  %x = call i32 @ext(i32 %a)
++  %y = call i32 @ext(i32 %x)
++  store i32 %x, ptr %p
++  %z = add i32 %a, %y
++  ret i32 %z
++}
++
++!llvm.named.register.a2 = !{!0}
++!llvm.named.register.\25d2 = !{!1}
++!0 = !{!"a2"}
++!1 = !{!"%d2"}
+diff --git a/llvm/test/CodeGen/M68k/inline-asm-registers.ll b/llvm/test/CodeGen/M68k/inline-asm-registers.ll
+new file mode 100644
+index 000000000..d7ed10f27
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/inline-asm-registers.ll
+@@ -0,0 +1,106 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; 64-bit operands need two consecutive registers: %0 is the first, %R0 the second.
++
++define i64 @negate(i64 %v) nounwind {
++; CHECK-LABEL: negate:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %d1
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    neg.l %d1
++; CHECK-NEXT:    negx.l %d0
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    rts
++  %r = call i64 asm "neg.l ${0:R}\0Anegx.l $0", "=d,0"(i64 %v)
++  ret i64 %r
++}
++
++define i64 @three(i64 %a, double %b, i64 %c) nounwind {
++; CHECK-LABEL: three:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    movem.l %d2-%d5, -(%sp) | 20-byte Folded Spill
++; CHECK-NEXT:    move.l (32,%sp), %d3
++; CHECK-NEXT:    move.l (28,%sp), %d2
++; CHECK-NEXT:    move.l (24,%sp), %d5
++; CHECK-NEXT:    move.l (20,%sp), %d4
++; CHECK-NEXT:    move.l (40,%sp), %d1
++; CHECK-NEXT:    move.l (36,%sp), %d0
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    | %d4 %d5 %d0 %d1 %d2 %d3
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    movem.l (%sp)+, %d2-%d5 | 20-byte Folded Reload
++; CHECK-NEXT:    rts
++  %r = call { i64, i64 } asm sideeffect "| $0 ${0:R} $1 ${1:R} $2 ${2:R}", "=&d,=&d,r,0,1"(double %b, i64 %a, i64 %c)
++  %x = extractvalue { i64, i64 } %r, 1
++  ret i64 %x
++}
++
++define void @address_registers(i64 %v, float %f) nounwind {
++; CHECK-LABEL: address_registers:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %a2, -(%sp)
++; CHECK-NEXT:    move.l (12,%sp), %a1
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (16,%sp), %a2
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    | %a0 %a1 %a2
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    move.l (%sp)+, %a2
++; CHECK-NEXT:    rts
++  call void asm sideeffect "| $0 ${0:R} $1", "a,a"(i64 %v, float %f)
++  ret void
++}
++
++define float @single(float %v) nounwind {
++; CHECK-LABEL: single:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    bchg #31, %d0
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    rts
++  %r = call float asm "bchg #31,$0", "=d,0"(float %v)
++  ret float %r
++}
++
++; Memory operands and pairs in the same statement
++define void @memory(ptr %p, i32 %i, i64 %v) nounwind {
++; CHECK-LABEL: memory:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    lsl.l #2, %d0
++; CHECK-NEXT:    add.l (4,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %a0
++; CHECK-NEXT:    move.l (16,%sp), %d1
++; CHECK-NEXT:    move.l (12,%sp), %d0
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    move.l %d0, (%a0)
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    rts
++  %q = getelementptr i32, ptr %p, i32 %i
++  call void asm sideeffect "move.l $1,$0", "=*Q,d"(ptr elementtype(i32) %q, i64 %v)
++  ret void
++}
++
++define void @address(ptr %p, i32 %i, i8 %c) nounwind {
++; CHECK-LABEL: address:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    lsl.l #2, %d0
++; CHECK-NEXT:    add.l (4,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %a0
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    | %a0 (%a0)
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    move.b (15,%sp), %d0
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    | %d0
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    rts
++  %q = getelementptr i32, ptr %p, i32 %i
++  call void asm sideeffect "| $0 ${0:a}", "p"(ptr %q)
++  call void asm sideeffect "| $0", "pir"(i8 %c)
++  ret void
++}
+-- 
+2.53.0
+

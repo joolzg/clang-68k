@@ -11,8 +11,11 @@ gcc=m68k-linux-gnu-gcc
 flags="-fno-pic -Xclang -mcmodel=large"
 # Soft-float helpers built by clang; libgcc returns doubles in %fp0 instead.
 rt="${RT-$here/../install/lib/m68k/libclang_softfp.a}"
-# The last fourteen check themselves.
-tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c guarded.c unwind.cpp"
+# The 68000 and 68010 return float and double in %d0. The C library is for the 68020, so programs
+# for them must not call its functions with such a result.
+rt00="${RT68000:-$here/../install/lib/m68k/libclang_rt68000.a}"
+# The last sixteen check themselves.
+tests="smoke.c cxx.cpp fp.c libm.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c guarded.c asmregs.c globalregs.c unwind.cpp"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 
@@ -29,7 +32,8 @@ one() { # src opt cpu
   [[ $1 == unwind.cpp ]] && extra=()
   if ! timeout 60 "$cc" --target=m68k-linux-gnu -mcpu="$3" ${2/+/ } "${extra[@]}" $flags -c "$here/$1" -o "$out/$id.o" 2>"$out/$id.err"; then
     echo "FAIL compile $id: $(grep -m1 -E 'error|Assertion|LLVM ERROR|UNREACHABLE' "$out/$id.err")"; return; fi
-  if ! m68k-linux-gnu-g++ -static "$out/$id.o" $rt -lm -o "$out/$id" 2>"$out/$id.err"; then
+  local lib="$rt"; [[ $3 == 680[01]0 ]] && lib="-Wl,-z,muldefs $rt00"
+  if ! m68k-linux-gnu-g++ -static "$out/$id.o" $lib -lm -o "$out/$id" 2>"$out/$id.err"; then
     echo "FAIL link $id: $(head -1 "$out/$id.err")"; return; fi
   timeout 20 "$qemu" "$out/$id" >"$out/$id.got"; local rc=$?
   if [[ $rc != 0 ]] || ! cmp -s "$out/$id.got" "$out/$1.want"; then
@@ -37,7 +41,7 @@ one() { # src opt cpu
   echo "PASS $id"
 }
 
-for src in $tests; do cpus="68020 68040"; [[ $src == guarded.c ]] && cpus="68000 68010 68020 68030 68040 68060"
+for src in $tests; do cpus="68020 68040"; [[ $src =~ ^(guarded|asmregs|globalregs)\.c$ ]] && cpus="68000 68010 68020 68030 68040 68060"
   for opt in -O0 -O1 -O2 -Os -O2+-g; do for cpu in $cpus; do
   one "$src" "$opt" "$cpu" &
 done; done; wait; done | sort | tee "$out/results"
