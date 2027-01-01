@@ -78,49 +78,54 @@ Plain `-g` works as well, but GNU objdump then reports a harmless "DWARF error".
 
 ## Compared with gcc
 
-Two Atari ST games in C and assembly, built by gcc 16.2 and by this clang with the
-same assembler files at -O2, on a cycle-counting 68000 emulator (`bench/`). Both
+Two Atari ST games in C and assembly, built by gcc and by this clang with the
+same assembler files at -O2, on a cycle-counting 68000 emulator (`bench/`), Musashi with
+its wrong instruction times corrected by comparison with Hatari. Both
 builds have the same game state after 1500 and 8000 frames, and both clang builds also run
 in Hatari (1 MB ST, TOS 1.04).
 
-| | gcc | clang | |
-|---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 21358 | -22.1% |
-| Galaga, C code only (bytes) | 64328 | 51968 | -19.2% |
-| Phoenix, code and constants (bytes) | 74548 | 68440 | -8.2% |
-| Galaga, code and constants (bytes) | 106728 | 94156 | -11.8% |
-| Phoenix, cycles per frame without key presses | 56340 | 56979 | +1.1% |
-| Galaga, cycles per frame without key presses | 116570 | 115043 | -1.3% |
-| Phoenix, cycles per frame, whole run with key presses | 86151 | 89123 | +3.4% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 166220 | +2.1% |
-| Doom for the ST, 128 pictures, million cycles | 325.8 | 334.2 | +2.6% |
-| CoreMark, 10 iterations, million cycles | 27.4 | 30.2 | +9.9% |
-| zlib, compress, million cycles | 174.2 | 196.7 | +12.9% |
-| zlib, uncompress, million cycles | 17.8 | 20.0 | +12.3% |
-| zlib, CRC-32, million cycles | 6.3 | 7.6 | +20.6% |
+"Stock gcc" is gcc 16.2.0 with two patches that it needs to build for the 68000. "Patched gcc" is a gcc 16.2.0 with 37 patches for
+better 68000 code, as of 1 January 2027; the goal is to be within 1% of it. Each % is clang compared with that gcc, and
+negative means that clang is smaller or faster.
+
+| | clang | patched gcc | | stock gcc | |
+|---|---|---|---|---|---|
+| Phoenix, code and constants (bytes) | 68432 | 72696 | -5.9% | 76196 | -10.2% |
+| Galaga, code and constants (bytes) | 94080 | 98576 | -4.6% | 112768 | -16.6% |
+| Phoenix, cycles per frame without key presses | 56958 | 56277 | +1.2% | 56712 | +0.4% |
+| Galaga, cycles per frame without key presses | 115366 | 113802 | +1.4% | 121897 | -5.4% |
+| Phoenix, cycles per frame, 1500 frames with key presses | 89085 | 85813 | +3.8% | 88457 | +0.7% |
+| Galaga, cycles per frame, 1500 frames with key presses | 166683 | 158967 | +4.9% | 172134 | -3.2% |
+| Phoenix, cycles per frame, 8000 frames with key presses | 75160 | 72629 | +3.5% | 74209 | +1.3% |
+| Galaga, cycles per frame, 8000 frames with key presses | 142875 | 139637 | +2.3% | 149897 | -4.7% |
+| Doom for the ST, 128 pictures, million cycles | 334.8 | 326.3 | +2.6% | 393.3 | -14.9% |
+| CoreMark, 10 iterations, million cycles | 30.4 | 27.4 | +11.1% | 32.6 | -6.8% |
+| zlib, compress, million cycles | 202.2 | 179.1 | +12.9% | 229.5 | -11.9% |
+| zlib, uncompress, million cycles | 20.8 | 18.7 | +11.4% | 21.4 | -2.7% |
+| zlib, CRC-32, million cycles | 7.6 | 6.3 | +20.6% | 9.3 | -17.8% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
-where possible. Doom, CoreMark and zlib are C only, at -O2 with the library of each compiler. Before patch 0033 Doom took
-413.2 million cycles with clang.
+where possible. Doom, CoreMark and zlib are C only, at -O2 with the library of each compiler. Before
+patch 0039 this table used the old instruction times and an older build of the patched gcc.
 
 At -O1 and -O2 this clang inlines less than on other targets, and unrolls loops only
 if the code hardly grows. `-O3`, or `inline` on a function, gives speed priority.
 `-mllvm -inline-threshold=225` restores the usual limit. The games are not part of
 this repository.
 
-Code size of the 1588 programs of GCC's test suite (see below) that both compilers
-accept, for the 68000:
+Code size of the 1589 programs of GCC's test suite (see below) that both compilers
+accept, for the 68000, compared with the patched gcc:
 
 | Size with gcc | -O2, clang compared with gcc |
 |---|---|
 | under 100 bytes | -1.7% |
-| 100 to 299 | -5.1% |
-| 300 to 999 | -17.7% |
-| 1000 and more | -19.3% |
-| All together | -15.3% |
+| 100 to 299 | -3.8% |
+| 300 to 999 | -15.5% |
+| 1000 and more | -14.8% |
+| All together | -11.9% |
 
-At -Os clang is 8.5% smaller in total. It pushes the arguments of calls like gcc, or
+At -Os clang is 7.2% smaller in total. It pushes the arguments of calls like gcc, or
 reserves space for them in the prologue where that is estimated to be faster, for example
 for calls in loops.
 
@@ -166,8 +171,9 @@ for calls in loops.
 | 0036 | Loops that contain other loops calculated addresses such as `a[i]` again with an index each time; now they step a pointer. Setting a bit-field read and wrote the whole long instead of one byte or word. At -Os long multiplications on the 68000 were not calls of the library, which made programs larger since patch 0033 |
 | 0037 | Slow loops with two exits, such as `memchr` and `strcmp`: now `cmp.b (a1)+,d1` and a correction where the pointer is still needed. In large functions a value was loaded and stored with two instructions instead of `move.b (a1,d1),(8,a0)`. A rare `if` with several assignments was replaced by selects, which are slow because these CPUs have no conditional move |
 | 0038 | Slow multiplications by constants on the 68000 and 68010: now the fastest mix of shifts and additions, or `mulu` or `muls`, by their cycles; `x*160` takes 32 in place of 44. Loops such as `while ((*d++ = *s++))` copy with `move.b (a0)+,(a1)+` |
+| 0039 | An unneeded register when a value becomes wider: `n * 40` with an 8-bit `n` and a 16-bit result saved and restored `%d2`, about 28 cycles on the 68000 |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0038 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0039 has
 been submitted upstream.
 
 ## Test results
@@ -226,7 +232,7 @@ of the GCC programs at -O2 and -Os for each CPU.
 
 `tests/random-int.py` makes random programs with 8 to 64-bit arithmetic and compares them with the compiler of the
 PC. It also checks the code with LLVM's verifier, which finds mistakes that do not change the result of the program.
-It found the bugs of patches 0030 and 0035. With patch 0038, 4400 programs for the 68000, 68020, 68040 and three
+It found the bugs of patches 0030 and 0035. With patch 0039, 4400 programs for the 68000, 68020, 68040 and three
 ColdFire CPUs at -O0 to -O3 and -Os give no difference.
 
 ColdFire was tested with qemu, against gcc:

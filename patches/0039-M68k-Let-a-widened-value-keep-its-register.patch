@@ -1,0 +1,272 @@
+From 071cbe02a4dce47aecc38d8136395b3045ec736d Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 23:23:17 +0100
+Subject: [PATCH] [M68k] Let a widened value keep its register
+
+- Widening without an extension (anyext) was the pseudo MOVX, which the
+  register coalescer does not see as a copy. The result often got a third
+  register, which had to be saved. Now a value with one use is inserted into an
+  undefined register, as for loads. n*40 for an 8-bit n with a 16-bit result
+  needs no %d2, and "scs %d0; move.l %d0,%d1" is "scs %d1".
+- At -O0 and for values with more uses MOVX stays: there it is one copy less.
+---
+ llvm/lib/Target/M68k/M68kInstrData.td         | 18 ++++++
+ .../CodeGen/M68k/Arith/mul-by-constant.ll     | 58 +++++++++++++++++--
+ llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll    |  7 +--
+ llvm/test/CodeGen/M68k/Control/cmp.ll         | 25 ++++----
+ llvm/test/CodeGen/M68k/Control/setcc.ll       |  3 +-
+ llvm/test/CodeGen/M68k/Regression/244587.ll   |  7 +--
+ llvm/test/CodeGen/M68k/carry-x-flag.ll        |  3 +-
+ llvm/test/CodeGen/M68k/unwind-info.ll         |  7 +--
+ 8 files changed, 95 insertions(+), 33 deletions(-)
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index ea5bf8a14..6092cea87 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -900,8 +900,20 @@ def: Pat<(or MxLowZero16i32:$hi, (i32 (zext i16:$src))),
+           (INSERT_SUBREG $hi, MxDRD16:$src, MxSubRegIndex16Lo)>;
+ }
+ 
++/// The register coalescer does not know MOVX, which is a copy for it only if the
++/// source is used again. Otherwise insert the source into an undefined register:
++/// then both can have the same register. Without the coalescer, at -O0, this
++/// would be one more copy.
++def IsOptimized : Predicate<"TM.getOptLevel() != CodeGenOptLevel::None">;
++def MxAnyExtOneUse : PatFrag<(ops node:$src), (anyext node:$src), [{
++  return N->getOperand(0).hasOneUse();
++}]>;
++
+ // i16 <- anyext i8
+ def: Pat<(i16 (anyext i8:$src)), (MOVXd16d8 MxDRD8:$src)>;
++let Predicates = [IsOptimized] in
++def: Pat<(i16 (MxAnyExtOneUse i8:$src)),
++         (INSERT_SUBREG (i16 (IMPLICIT_DEF)), MxDRD8:$src, MxSubRegIndex8Lo)>;
+ def: Pat<(MxExtLoadi16i8 MxCP_ARI:$src),
+          (INSERT_SUBREG (i16 (IMPLICIT_DEF)), (MOV8dj MxARI8:$src),
+                         MxSubRegIndex8Lo)>;
+@@ -917,6 +929,9 @@ def: Pat<(MxExtLoadi16i8 MxCP_PCD:$src),
+ 
+ // i32 <- anyext i8
+ def: Pat<(i32 (anyext i8:$src)), (MOVXd32d8 MxDRD8:$src)>;
++let Predicates = [IsOptimized] in
++def: Pat<(i32 (MxAnyExtOneUse i8:$src)),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), MxDRD8:$src, MxSubRegIndex8Lo)>;
+ def: Pat<(MxExtLoadi32i8 MxCP_ARI:$src),
+          (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV8dj MxARI8:$src),
+                         MxSubRegIndex8Lo)>;
+@@ -932,6 +947,9 @@ def: Pat<(MxExtLoadi32i8 MxCP_PCD:$src),
+ 
+ // i32 <- anyext i16
+ def: Pat<(i32 (anyext i16:$src)), (MOVXd32d16 MxDRD16:$src)>;
++let Predicates = [IsOptimized] in
++def: Pat<(i32 (MxAnyExtOneUse i16:$src)),
++         (INSERT_SUBREG (i32 (IMPLICIT_DEF)), MxDRD16:$src, MxSubRegIndex16Lo)>;
+ def: Pat<(MxExtLoadi32i16 MxCP_ARI:$src),
+          (INSERT_SUBREG (i32 (IMPLICIT_DEF)), (MOV16rj MxARI16:$src),
+                         MxSubRegIndex16Lo)>;
+diff --git a/llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll b/llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll
+index f969a183c..63f419e94 100644
+--- a/llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll
++++ b/llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll
+@@ -232,11 +232,10 @@ define i32 @mul_i32_305419896(i32 %a) nounwind {
+ ; CHECK-NEXT:    swap %d2
+ ; CHECK-NEXT:    muls #22136, %d2
+ ; CHECK-NEXT:    add.w %d1, %d2
+-; CHECK-NEXT:    move.l %d2, %d1
+-; CHECK-NEXT:    swap %d1
+-; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    swap %d2
++; CHECK-NEXT:    clr.w %d2
+ ; CHECK-NEXT:    mulu #22136, %d0
+-; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    add.l %d2, %d0
+ ; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+ ;
+@@ -314,3 +313,54 @@ define i16 @size(i16 %a) nounwind optsize {
+   %r = mul i16 %a, 40
+   ret i16 %r
+ }
++
++; The widened value and the product share a register, so %d2 is not needed.
++define zeroext i16 @byte_in_word(i8 zeroext %a) nounwind {
++; CHECK-LABEL: byte_in_word:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.b (7,%sp), %d1
++; CHECK-NEXT:    cmpi.b #3, %d1
++; CHECK-NEXT:    bhi .LBB14_1
++; CHECK-NEXT:  | %bb.2: | %mul
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    add.b %d1, %d1
++; CHECK-NEXT:    add.b %d1, %d1
++; CHECK-NEXT:    add.w %d0, %d1
++; CHECK-NEXT:    lsl.b #3, %d1
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.b %d1, %d0
++; CHECK-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; CHECK-NEXT:    rts
++; CHECK-NEXT:  .LBB14_1:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: byte_in_word:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.b (7,%sp), %d1
++; M68020-NEXT:    cmpi.b #3, %d1
++; M68020-NEXT:    bhi .LBB14_1
++; M68020-NEXT:  | %bb.2: | %mul
++; M68020-NEXT:    move.b %d1, %d0
++; M68020-NEXT:    lsl.b #3, %d0
++; M68020-NEXT:    lsl.b #5, %d1
++; M68020-NEXT:    add.b %d0, %d1
++; M68020-NEXT:    moveq #0, %d0
++; M68020-NEXT:    move.b %d1, %d0
++; M68020-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68020-NEXT:    rts
++; M68020-NEXT:  .LBB14_1:
++; M68020-NEXT:    moveq #0, %d0
++; M68020-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68020-NEXT:    rts
++  %c = icmp ult i8 %a, 4
++  br i1 %c, label %mul, label %end
++mul:
++  %m = mul nuw nsw i8 %a, 40
++  %z = zext nneg i8 %m to i16
++  br label %end
++end:
++  %r = phi i16 [ %z, %mul ], [ 0, %0 ]
++  ret i16 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll b/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
+index 58cbcab1e..c357f79d6 100644
+--- a/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
++++ b/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
+@@ -15,11 +15,10 @@ define i32 @test1(i32 %x) {
+ ; CHECK-NEXT:    swap %d2
+ ; CHECK-NEXT:    mulu #23593, %d2
+ ; CHECK-NEXT:    add.w %d1, %d2
+-; CHECK-NEXT:    move.l %d2, %d1
+-; CHECK-NEXT:    swap %d1
+-; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    swap %d2
++; CHECK-NEXT:    clr.w %d2
+ ; CHECK-NEXT:    mulu #23593, %d0
+-; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    add.l %d2, %d0
+ ; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+   %div = sdiv exact i32 %x, 25
+diff --git a/llvm/test/CodeGen/M68k/Control/cmp.ll b/llvm/test/CodeGen/M68k/Control/cmp.ll
+index cf4b17c55..b176356dd 100644
+--- a/llvm/test/CodeGen/M68k/Control/cmp.ll
++++ b/llvm/test/CodeGen/M68k/Control/cmp.ll
+@@ -79,8 +79,7 @@ define i64 @test3(i64 %x) nounwind {
+ ; CHECK:       | %bb.0:
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
+ ; CHECK-NEXT:    or.l (4,%sp), %d0
+-; CHECK-NEXT:    seq %d0
+-; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    seq %d1
+ ; CHECK-NEXT:    moveq #1, %d0
+ ; CHECK-NEXT:    and.l %d0, %d1
+ ; CHECK-NEXT:    moveq #0, %d0
+@@ -290,18 +289,18 @@ define void @test20(i32 %bf.load, i8 %x1, ptr %b_addr) {
+ ; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    .cfi_offset %d2, -8
+-; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.b (15,%sp), %d0
+-; CHECK-NEXT:    move.l #16777215, %d1
+-; CHECK-NEXT:    and.l (8,%sp), %d1
+-; CHECK-NEXT:    sne %d2
+-; CHECK-NEXT:    and.l #1, %d2
+-; CHECK-NEXT:    add.w %d0, %d2
+-; CHECK-NEXT:    sne %d0
+-; CHECK-NEXT:    neg.b %d0
++; CHECK-NEXT:    move.l #16777215, %d0
++; CHECK-NEXT:    and.l (8,%sp), %d0
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    moveq #1, %d2
++; CHECK-NEXT:    and.l %d2, %d1
++; CHECK-NEXT:    move.b (15,%sp), %d2
++; CHECK-NEXT:    add.w %d1, %d2
++; CHECK-NEXT:    sne %d1
++; CHECK-NEXT:    neg.b %d1
+ ; CHECK-NEXT:    move.l (16,%sp), %a0
+-; CHECK-NEXT:    move.b %d0, (%a0)
+-; CHECK-NEXT:    tst.l %d1
++; CHECK-NEXT:    move.b %d1, (%a0)
++; CHECK-NEXT:    tst.l %d0
+ ; CHECK-NEXT:    sne %d0
+ ; CHECK-NEXT:    neg.b %d0
+ ; CHECK-NEXT:    lea (d,%pc), %a0
+diff --git a/llvm/test/CodeGen/M68k/Control/setcc.ll b/llvm/test/CodeGen/M68k/Control/setcc.ll
+index a6908f996..b7ac4fb11 100644
+--- a/llvm/test/CodeGen/M68k/Control/setcc.ll
++++ b/llvm/test/CodeGen/M68k/Control/setcc.ll
+@@ -38,8 +38,7 @@ define fastcc i64 @t3(i64 %x) nounwind readnone ssp {
+ ; CHECK-NEXT:    moveq #0, %d2
+ ; CHECK-NEXT:    sub.l #18, %d1
+ ; CHECK-NEXT:    subx.l %d2, %d0
+-; CHECK-NEXT:    scs %d0
+-; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    scs %d1
+ ; CHECK-NEXT:    moveq #1, %d0
+ ; CHECK-NEXT:    and.l %d0, %d1
+ ; CHECK-NEXT:    lsl.w #6, %d1
+diff --git a/llvm/test/CodeGen/M68k/Regression/244587.ll b/llvm/test/CodeGen/M68k/Regression/244587.ll
+index f4e3d03a2..e3174af8e 100644
+--- a/llvm/test/CodeGen/M68k/Regression/244587.ll
++++ b/llvm/test/CodeGen/M68k/Regression/244587.ll
+@@ -19,10 +19,9 @@ define void @f(ptr %pa, ptr %pb, ptr %po) nounwind {
+ ; CHECK-NEXT:    seq %d0
+ ; CHECK-NEXT:    neg.b %d0
+ ; CHECK-NEXT:    tst.b %d0
+-; CHECK-NEXT:    sgt %d0
+-; CHECK-NEXT:    lsl.w #8, %d0
+-; CHECK-NEXT:    or.w #255, %d0
+-; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    sgt %d2
++; CHECK-NEXT:    lsl.w #8, %d2
++; CHECK-NEXT:    or.w #255, %d2
+ ; CHECK-NEXT:    or.l #-65536, %d2
+ ; CHECK-NEXT:    move.l (8,%a1), %d1
+ ; CHECK-NEXT:    move.l (8,%a0), %d0
+diff --git a/llvm/test/CodeGen/M68k/carry-x-flag.ll b/llvm/test/CodeGen/M68k/carry-x-flag.ll
+index 103daef8e..038ae5290 100644
+--- a/llvm/test/CodeGen/M68k/carry-x-flag.ll
++++ b/llvm/test/CodeGen/M68k/carry-x-flag.ll
+@@ -36,8 +36,7 @@ define i64 @carry(i64 %x, i32 %a, i32 %b) nounwind {
+ ; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    move.l (16,%sp), %d0
+ ; CHECK-NEXT:    cmp.l (20,%sp), %d0
+-; CHECK-NEXT:    scs %d0
+-; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    scs %d1
+ ; CHECK-NEXT:    moveq #1, %d0
+ ; CHECK-NEXT:    and.l %d0, %d1
+ ; CHECK-NEXT:    moveq #0, %d2
+diff --git a/llvm/test/CodeGen/M68k/unwind-info.ll b/llvm/test/CodeGen/M68k/unwind-info.ll
+index 837349d50..139730cec 100644
+--- a/llvm/test/CodeGen/M68k/unwind-info.ll
++++ b/llvm/test/CodeGen/M68k/unwind-info.ll
+@@ -63,11 +63,10 @@ define i32 @movem(i32 %x, i32 %y, i32 %z) uwtable {
+ ; CHECK-NEXT:    swap %d3
+ ; CHECK-NEXT:    muls %d4, %d3
+ ; CHECK-NEXT:    add.w %d1, %d3
+-; CHECK-NEXT:    move.l %d3, %d1
+-; CHECK-NEXT:    swap %d1
+-; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    swap %d3
++; CHECK-NEXT:    clr.w %d3
+ ; CHECK-NEXT:    mulu %d4, %d0
+-; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    add.l %d3, %d0
+ ; CHECK-NEXT:    add.l %d5, %d0
+ ; CHECK-NEXT:    eor.l %d6, %d0
+ ; CHECK-NEXT:    eor.l %d2, %d0
+-- 
+2.53.0
+

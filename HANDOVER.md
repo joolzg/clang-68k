@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 1 January 2027: patches 0001 to 0038 for LLVM 23.1.8, all tests in the
+State of 1 January 2027: patches 0001 to 0039 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -12,6 +12,11 @@ README pass or are explained there, and nothing is half finished.
 A good C compiler for the 68000 (Atari ST, Amiga), as close to gcc as possible in size
 and speed. General compiler work comes first: wrong code, crashes, missing features,
 then size and speed. The two games are a benchmark, not something to tune for.
+
+**Speed target: within 1% of the patched gcc** (the one in `GCC68K`, not stock 16.2.0), with each program in the README's table.
+On 1 January 2027 the slowest ones were zlib (+12.9%) and CoreMark (+11.1%), then Galaga (+4.9% when played), Phoenix
+(+3.8%) and Doom (+2.6%). That gcc is rebuilt often: measure it again before each comparison, and never compare with
+saved numbers.
 
 ## How the repository works
 
@@ -107,7 +112,8 @@ supports `-m68000` from `REFGCC`, and qemu from `QEMU`.
 
 They are not in the repository and must not be added: they contain data of the original
 arcade games. `bench/build_game.py` builds one with gcc or clang outside its own folder,
-`bench/run_game.c` counts cycles per frame, and `bench/compare_state.py` compares the
+`bench/run_game.c` counts cycles per frame with Musashi (its times for long additions between registers, `muls`, `addq.w` to
+an address register and divisions are wrong and must be corrected first), and `bench/compare_state.py` compares the
 memory of two builds. Compare at least 8000 frames as well: Phoenix only gets to the mothership after
 3000 to 7000, and a crash there (patch 0026) was not seen in 1500 frames for many patches. Run both
 games in Hatari too, for 12000 VBLs, and look for "Address Error" in its log. The numbers in the README belong to one version of the game sources.
@@ -210,10 +216,11 @@ Newer sources give other numbers, with the same compiler too.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
-   Doom for the ST is a better test of this than the games. 128 pictures take 334.2 million cycles with clang and
-   325.8 million with gcc (413.2 million before patch 0033). The harness is in `local/doom/`, which is not in git:
+   Doom for the ST is a better test of this than the games. 128 pictures take 334.8 million cycles with clang and
+   326.3 million with the patched gcc. The harness is in `local/doom/`, which is not in git:
    `all.sh` measures Doom, zlib and CoreMark, `h/prof.py` compares cycles for each function and `h/lines.py` for
-   each source line. What costs most compared with gcc, in million cycles:
+   each source line. What costs most compared with gcc, in million cycles (from an older gcc, and the old
+   instruction times of the emulator; measure again):
    - `R_RenderPlayerView` with `R_Subsector` 3.2, `V_DrawPatchNotScaled` 1.3 (it reads two values from the stack for
      every column, and uses a jump table where gcc compares), `R_DrawMaskedColumn` 1.0, `R_DrawColumnFlat` 0.7,
      `R_DrawFuzzColumn` 0.6, `memchr` 0.5 (gcc uses `dbeq`), `R_LoadColorMap` 0.4, and the division library about 1.2.
@@ -235,9 +242,6 @@ Newer sources give other numbers, with the same compiler too.
      - LLVM's `SimplifyCFG.cpp` makes the table index `n - 1` and the value `index * 40 + 40`. If the line through the
        cases also gives the default value for the next index below or above them, that index can be included. Without the
        subtraction and the addition the code is 12 cycles and 6 bytes smaller on the 68000.
-     - Both forms copy the product to `%d2` (`move.w %d0,%d2; add.w %d1,%d2`) where `add.w %d1,%d0` is enough. This costs
-       about 28 cycles with saving and restoring `%d2`, more than the first point, and is a problem of the multiplication
-       and not of the `switch`.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
      from the same value, so that `move.l` would set them again; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
      (zlib is 12% to 21% slower than with gcc).
