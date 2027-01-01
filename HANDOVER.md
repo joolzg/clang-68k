@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 1 January 2027: patches 0001 to 0036 for LLVM 23.1.8, all tests in the
+State of 1 January 2027: patches 0001 to 0037 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -62,10 +62,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 249 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler,Transforms/SimplifyCFG}/M68k` | 252 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 340 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 68 pass |
+| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 350 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 72 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
 | Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
@@ -207,23 +207,32 @@ Newer sources give other numbers, with the same compiler too.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
-   Doom for the ST is a better test of this than the games. 128 pictures take 338.4 million cycles with clang and
+   Doom for the ST is a better test of this than the games. 128 pictures take 334.5 million cycles with clang and
    325.8 million with gcc (413.2 million before patch 0033). The harness is in `local/doom/`, which is not in git:
    `all.sh` measures Doom, zlib and CoreMark, `h/prof.py` compares cycles for each function and `h/lines.py` for
    each source line. What costs most compared with gcc, in million cycles:
-   - `V_DrawPatchNotScaled` 2.9. In the outer loop clang reads two values from the stack for every column
-     and exchanges registers twice with `exg`; and it uses a jump table where gcc compares.
-   - `R_RenderPlayerView` with `R_Subsector` 3.5, `R_DrawColumnSprite` 1.4, `R_DrawMaskedColumn` 1.0, `memchr` 1.0,
-     `R_DrawColumnFlat` 0.7, `R_DrawFuzzColumn` 0.6, `P_MobjThinker` 0.6. **Next step:** `memchr`, a loop with two
-     exits. gcc uses `cmp.b (%a1)+,%d1` and `dbeq`.
-   - zlib: `longest_match` 13.1, `deflate_slow` 3.7, `slide_hash` 3.1. CoreMark: the matrix functions.
+   - `R_RenderPlayerView` with `R_Subsector` 3.2, `V_DrawPatchNotScaled` 1.3 (it reads two values from the stack for
+     every column, and uses a jump table where gcc compares), `R_DrawMaskedColumn` 1.0, `R_DrawColumnFlat` 0.7,
+     `R_DrawFuzzColumn` 0.6, `memchr` 0.5 (gcc uses `dbeq`), `R_LoadColorMap` 0.4, and the division library about 1.2.
+     `R_DrawColumnSprite` is as fast as with gcc for each pixel.
+   - **Next step:** `longest_match` and the library function `bcmp` in zlib (5.4), which clang calls instead of `memcmp`.
+   - Division: the library compares before it uses `divu`. To use `divu` and test for an overflow with `bvs` saves 12
+     cycles for each fast division, if an overflow takes about 10 cycles as in the manual. Musashi counts 140 cycles for
+     every `divu`, so Doom became slower in it (by 1.2 million) and this was not kept. Measure it in Hatari first.
+   - LLVM's optimizer makes selects from branches. `getCmpSelInstrCost` in `M68kTargetTransformInfo.h` tells it that they
+     are slow, and `foldTwoEntryPHINode` in `SimplifyCFG.cpp` uses that. This costs Galaga 0.3% and helps the others.
+   - zlib: `longest_match` 13.7, `deflate_slow` 3.5, `slide_hash` 2.5. CoreMark: the matrix functions.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
-     from the same value, so that `move.l` would set them again; `cmp.b (%a1)+`; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
+     from the same value, so that `move.l` would set them again; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
      (zlib is 12% to 21% slower than with gcc).
    `settings` in `g_game.c` of this version of Doom needs a starting value (`= { 0 }`): it is used without one, and clang
    then turns the messages off. That is a mistake in Doom, not in the compiler.
 5. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
    compiler uses, such as `clr`, `tst`, `addq` and `pea` with an absolute address.
+   **Planned (68030):** the assembler does not know these instructions, checked for the 68030 on 1 January 2027: `movec`, `moves`, the MMU
+   (`pmove`, `pflush`, `pflusha`, `pload`, `ptest`), the bit-field instructions (`bfextu`, `bfins`, `bfffo` ...), `cas2`,
+   `chk2`, `cmp2`, `pack`, `unpk`, `trapcc` and the memory indirect addressing modes. `-fno-integrated-as` uses GNU as
+   instead. For the 68020 and later the compiler does not use bit-field instructions or scaled indexes (`%d0.l*4`).
 6. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
    that do not link.
 7. **Not done at all:** a run on real hardware, and sending the patches upstream.

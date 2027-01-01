@@ -12,8 +12,8 @@ flags="-fno-pic -Xclang -mcmodel=large"
 # The 68000 and 68010 return float and double in %d0. The C library is for the 68020, so programs
 # for them must not call its functions with such a result.
 rt00="${RT68000:-$here/../install/lib/m68k/libclang_rt68000.a}"
-# The last twenty-three check themselves.
-tests="smoke.c cxx.cpp fp.c libm.c fpu-pressure.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c partreg.c asmflags.c shifts.c divide.c bigarg.c switch.c bitfield.c guarded.c asmregs.c globalregs.c unwind.cpp"
+# The last twenty-four check themselves.
+tests="smoke.c cxx.cpp fp.c libm.c fpu-pressure.c overflow.c carry.c frames.c args.c asm.c setjmp.c copy.c push.c far.c globals.c loops.c lowword.c partreg.c asmflags.c shifts.c divide.c bigarg.c switch.c bitfield.c search.c guarded.c asmregs.c globalregs.c unwind.cpp"
 out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
 command -v "$qemu" >/dev/null || { echo "qemu-m68k not found; set QEMU"; exit 2; }
 

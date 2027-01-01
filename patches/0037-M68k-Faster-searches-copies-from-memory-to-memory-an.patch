@@ -1,0 +1,628 @@
+From a6126e2ec42b8aba22477aa90eb803fc41335873 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 03:44:15 +0100
+Subject: [PATCH] [M68k] Faster searches, copies from memory to memory, and
+ fewer selects
+
+- A loop with two exits, such as memchr or strcmp, steps the pointer in the
+  comparison: "cmp.b (%a1)+,%d1 ; beq". If the exit needs the pointer, it
+  corrects it there.
+- A load and a store of the same value become one move from memory to memory,
+  also in large blocks, where instruction selection misses it.
+- There is no conditional move, so a select is a branch. SimplifyCFG executes
+  at most one instruction in advance for it. A rare "if" with several
+  assignments stays a branch. Other targets do not change.
+- A test for zero after an instruction with (An)+ or -(An) is not repeated.
+---
+ llvm/lib/Target/M68k/M68kAutoIncrement.cpp    |  56 +++++++++-
+ llvm/lib/Target/M68k/M68kPeephole.cpp         | 103 +++++++++++++++++-
+ .../lib/Target/M68k/M68kTargetTransformInfo.h |  14 +++
+ llvm/lib/Transforms/Utils/SimplifyCFG.cpp     |   8 ++
+ .../CodeGen/M68k/Arith/umul-with-overflow.ll  |   2 -
+ llvm/test/CodeGen/M68k/CConv/sret.ll          |   3 +-
+ llvm/test/CodeGen/M68k/loops.ll               |   3 +-
+ llvm/test/CodeGen/M68k/memory-copy.mir        |  70 ++++++++++++
+ llvm/test/CodeGen/M68k/pipeline.ll            |   2 +
+ llvm/test/CodeGen/M68k/search-loop.ll         |  58 ++++++++++
+ .../Transforms/SimplifyCFG/M68k/lit.local.cfg |   2 +
+ .../SimplifyCFG/M68k/select-is-branch.ll      |  62 +++++++++++
+ 12 files changed, 375 insertions(+), 8 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/memory-copy.mir
+ create mode 100644 llvm/test/CodeGen/M68k/search-loop.ll
+ create mode 100644 llvm/test/Transforms/SimplifyCFG/M68k/lit.local.cfg
+ create mode 100644 llvm/test/Transforms/SimplifyCFG/M68k/select-is-branch.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kAutoIncrement.cpp b/llvm/lib/Target/M68k/M68kAutoIncrement.cpp
+index 366431a27..67d2484b4 100644
+--- a/llvm/lib/Target/M68k/M68kAutoIncrement.cpp
++++ b/llvm/lib/Target/M68k/M68kAutoIncrement.cpp
+@@ -20,6 +20,13 @@
+ ///         loop: move.b (%a0),%d0 ; subq.l #1,%a0 ; dbra %d1,loop
+ ///   ->    addq.l #1,%a0 ; loop: move.b -(%a0),%d0 ; dbra %d1,loop
+ ///
++/// A loop can end between the access and the step. The step moves up, and the
++/// way out of the loop corrects the register if it is still used there:
++///
++///         loop: cmp.b (%a0),%d0 ; beq out ; addq.l #1,%a0 ; bra loop
++///   ->    loop: cmp.b (%a0)+,%d0 ; beq out ; bra loop
++///         out:  lea (-1,%a0),%a0
++///
+ /// Runs after register allocation, before the peephole optimizations.
+ ///
+ /// M68kPointerSteps prepares this before register allocation: a pointer that is
+@@ -35,7 +42,9 @@
+ #include "llvm/CodeGen/LiveRegUnits.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineLoopInfo.h"
+ #include "llvm/CodeGen/MachineRegisterInfo.h"
++#include "llvm/InitializePasses.h"
+ 
+ #include <optional>
+ 
+@@ -69,6 +78,7 @@ public:
+   bool runOnMachineFunction(MachineFunction &MF) override;
+   void getAnalysisUsage(AnalysisUsage &AU) const override {
+     AU.setPreservesCFG();
++    AU.addRequired<MachineLoopInfoWrapperPass>();
+     MachineFunctionPass::getAnalysisUsage(AU);
+   }
+ 
+@@ -82,12 +92,16 @@ private:
+                      bool IsLiveOut) const;
+   bool changeLoop(MachineBasicBlock &MBB, MCRegister Reg) const;
+   bool changeLoopStart(MachineBasicBlock &MBB, MCRegister Reg) const;
++  bool changeBeforeExit(MachineBasicBlock &MBB, MCRegister Reg,
++                        const MachineLoop &L) const;
+ };
+ 
+ char M68kAutoIncrement::ID = 0;
+ } // end anonymous namespace
+ 
+-INITIALIZE_PASS(M68kAutoIncrement, DEBUG_TYPE, PASS_NAME, false, false)
++INITIALIZE_PASS_BEGIN(M68kAutoIncrement, DEBUG_TYPE, PASS_NAME, false, false)
++INITIALIZE_PASS_DEPENDENCY(MachineLoopInfoWrapperPass)
++INITIALIZE_PASS_END(M68kAutoIncrement, DEBUG_TYPE, PASS_NAME, false, false)
+ 
+ FunctionPass *llvm::createM68kAutoIncrementPass() {
+   return new M68kAutoIncrement();
+@@ -444,6 +458,43 @@ bool M68kAutoIncrement::changeLoopStart(MachineBasicBlock &MBB,
+   return true;
+ }
+ 
++/// Use (An)+ in a block that can leave the loop \p L, if the step is in the block
++/// behind it.
++bool M68kAutoIncrement::changeBeforeExit(MachineBasicBlock &MBB, MCRegister Reg,
++                                         const MachineLoop &L) const {
++  auto Uses = [&](const MachineInstr &MI) {
++    return !MI.isDebugInstr() &&
++           (MI.readsRegister(Reg, TRI) || MI.modifiesRegister(Reg, TRI));
++  };
++  if (MBB.succ_size() != 2)
++    return false;
++  MachineBasicBlock *Next = *MBB.succ_begin(), *Exit = *MBB.succ_rbegin();
++  if (!L.contains(Next))
++    std::swap(Next, Exit);
++  if (!L.contains(Next) || L.contains(Exit) || Next == &MBB ||
++      Next->pred_size() != 1 || Exit->isEHPad())
++    return false;
++  auto Last = llvm::find_if(reverse(MBB), Uses);
++  auto Step = llvm::find_if(*Next, Uses);
++  if (Last == MBB.rend() || Step == Next->end())
++    return false;
++  std::optional<Access> A = getAccess(*Last, Reg, TRI);
++  if (!A || A->Disp != 0 || getStep(*Step, Reg) != int64_t(A->F->Size))
++    return false;
++  if (Exit->isLiveIn(Reg)) {
++    // This is outside the loop, but it is another instruction.
++    if (Exit->pred_size() != 1 || MBB.getParent()->getFunction().hasOptSize())
++      return false;
++    BuildMI(*Exit, Exit->begin(), Step->getDebugLoc(), TII->get(M68k::LEA32p),
++            Reg)
++        .addImm(-int64_t(A->F->Size))
++        .addReg(Reg);
++  }
++  changeForm(*A, Reg, /*IsInc=*/true, /*IsDead=*/false, TII);
++  Step->eraseFromParent();
++  return true;
++}
++
+ bool M68kAutoIncrement::runOnMachineFunction(MachineFunction &MF) {
+   if (skipFunction(MF.getFunction()))
+     return false;
+@@ -451,15 +502,18 @@ bool M68kAutoIncrement::runOnMachineFunction(MachineFunction &MF) {
+   TII = STI.getInstrInfo();
+   TRI = STI.getRegisterInfo();
+   const MachineRegisterInfo &MRI = MF.getRegInfo();
++  const auto &MLI = getAnalysis<MachineLoopInfoWrapperPass>().getLI();
+ 
+   bool Changed = false;
+   for (MachineBasicBlock &MBB : MF) {
++    const MachineLoop *L = MLI.getLoopFor(&MBB);
+     LiveRegUnits LiveOut(*TRI);
+     LiveOut.addLiveOuts(MBB);
+     for (MCRegister Reg :
+          {M68k::A0, M68k::A1, M68k::A2, M68k::A3, M68k::A4, M68k::A5, M68k::A6})
+       if (!MRI.isReserved(Reg))
+         Changed |= changeLoop(MBB, Reg) || changeLoopStart(MBB, Reg) ||
++                   (L && changeBeforeExit(MBB, Reg, *L)) ||
+                    runOnRegister(MBB, Reg, !LiveOut.available(Reg));
+   }
+   return Changed;
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index 4f31504e9..757745448 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -92,6 +92,7 @@ private:
+   bool changeShift(MachineInstr &MI) const;
+   bool changeAddToLea(MachineInstr &MI) const;
+   bool changeCopyToLea(MachineInstr &MI) const;
++  bool joinLoadAndStore(MachineInstr &MI) const;
+   unsigned getWrittenBits(const MachineInstr &MI, MCRegister Reg) const;
+   void updateBits(const MachineInstr &MI, DataRegisterBits &Bits) const;
+   bool removeClear(MachineInstr &MI, unsigned Old) const;
+@@ -295,6 +296,8 @@ bool M68kPeephole::isTestRedundant(MachineInstr &MI) const {
+   ALL_SIZES(NAME, dp)                                                          \
+   ALL_SIZES(NAME, df)                                                          \
+   ALL_SIZES(NAME, dj)                                                          \
++  ALL_SIZES(NAME, do)                                                          \
++  ALL_SIZES(NAME, de)                                                          \
+   ALL_SIZES(NAME, db)                                                          \
+   ALL_SIZES(NAME, dd)                                                          \
+   ALL_SIZES(NAME, di)
+@@ -304,6 +307,8 @@ bool M68kPeephole::isTestRedundant(MachineInstr &MI) const {
+   case M68k::MOV##SIZE##REG##f:                                                \
+   case M68k::MOV##SIZE##REG##p:                                                \
+   case M68k::MOV##SIZE##REG##b:                                                \
++  case M68k::MOV##SIZE##REG##o:                                                \
++  case M68k::MOV##SIZE##REG##e:                                                \
+   case M68k::MOV##SIZE##REG##j:
+     ARITHMETIC(AND)
+     ARITHMETIC(OR)
+@@ -982,8 +987,35 @@ bool M68kPeephole::removeClear(MachineInstr &MI, unsigned Old) const {
+ }
+ 
+ /// Copy an address and change it at the same time:
+-///   move.l %a1,%a4 ; addq.l #1,%a4  ->  lea (1,%a1),%a4
++///   move.l %a1,%a4 ; addq.l #1,%a4      ->  lea (1,%a1),%a4
++///   lea (-1,%a1),%a1 ; move.l %a1,%a4   ->  lea (-1,%a1),%a4
+ bool M68kPeephole::changeCopyToLea(MachineInstr &MI) const {
++  if (MI.getOpcode() == M68k::LEA32p &&
++      MI.getOperand(0).getReg() == MI.getOperand(2).getReg()) {
++    Register Reg = MI.getOperand(0).getReg();
++    MachineBasicBlock &MBB = *MI.getParent();
++    auto Copy = std::next(MI.getIterator());
++    while (Copy != MBB.end() && Copy->isDebugInstr())
++      ++Copy;
++    if (Copy == MBB.end() ||
++        (Copy->getOpcode() != M68k::MOV32rr &&
++         Copy->getOpcode() != M68k::MOV32ar &&
++         Copy->getOpcode() != M68k::MOV32aa) ||
++        Copy->getOperand(1).getReg() != Reg || Reg == M68k::SP ||
++        !M68k::AR32RegClass.contains(Copy->getOperand(0).getReg()) ||
++        Copy->getOperand(0).getReg() == Reg || getCCRUse(*Copy).Any ||
++        (!Copy->getOperand(1).isKill() && !isFreeAfter(*Copy, Reg)))
++      return false;
++    Copy->setDesc(TII->get(M68k::LEA32p));
++    while (Copy->getNumOperands() > 1)
++      Copy->removeOperand(Copy->getNumOperands() - 1);
++    Copy->addOperand(MI.getOperand(1));
++    Copy->addOperand(MachineOperand::CreateReg(Reg, /*isDef=*/false,
++                                               /*isImp=*/false,
++                                               /*isKill=*/true));
++    MI.eraseFromParent();
++    return true;
++  }
+   if ((MI.getOpcode() != M68k::MOV32rr && MI.getOpcode() != M68k::MOV32ar &&
+        MI.getOpcode() != M68k::MOV32aa) ||
+       getCCRUse(MI).Any)
+@@ -1017,6 +1049,74 @@ bool M68kPeephole::changeCopyToLea(MachineInstr &MI) const {
+   return true;
+ }
+ 
++/// Copy from memory to memory if the register is not needed:
++///   move.b (%a1,%d1),%d1 ; move.b %d1,(8,%a0)  ->  move.b (%a1,%d1),(8,%a0)
++/// Instruction selection does most of this, but not in large blocks.
++/// \p MI is the store.
++bool M68kPeephole::joinLoadAndStore(MachineInstr &MI) const {
++  struct Pair {
++    unsigned Load, Store, Move;
++  };
++#define PAIR(N, R, DST, SRC)                                                   \
++  {M68k::MOV##N##R##SRC, M68k::MOV##N##DST##R, M68k::MOV##N##DST##SRC}
++#define FROM(N, R, DST)                                                        \
++  PAIR(N, R, DST, j), PAIR(N, R, DST, p), PAIR(N, R, DST, f),                  \
++      PAIR(N, R, DST, b)
++#define FOR_REGS(N, R)                                                         \
++  FROM(N, R, j), FROM(N, R, p), FROM(N, R, f), FROM(N, R, b)
++  static const Pair Pairs[] = {FOR_REGS(8, d),  FOR_REGS(16, d),
++                               FOR_REGS(16, r), FOR_REGS(32, d),
++                               FOR_REGS(32, r)};
++#undef FOR_REGS
++#undef FROM
++#undef PAIR
++  // The length of the operands is limited there.
++  if (IsColdFire || !MI.mayStore() || MI.mayLoad())
++    return false;
++  MachineBasicBlock &MBB = *MI.getParent();
++  MachineBasicBlock::iterator Load = MI;
++  do {
++    if (Load == MBB.begin())
++      return false;
++    --Load;
++  } while (Load->isDebugInstr());
++  const Pair *Found = llvm::find_if(Pairs, [&](const Pair &P) {
++    return P.Load == Load->getOpcode() && P.Store == MI.getOpcode();
++  });
++  if (Found == std::end(Pairs))
++    return false;
++  unsigned Last = MI.getNumExplicitOperands() - 1;
++  Register Reg = Load->getOperand(0).getReg();
++  if (MI.getOperand(Last).getReg() != Reg)
++    return false;
++  // The whole register must be free, and the address must not need it.
++  MCRegister Full = Reg;
++  if (!M68k::XR32RegClass.contains(Reg))
++    Full = TRI->getMatchingMegaReg(Reg, &M68k::XR32RegClass);
++  for (unsigned I = 0; I != Last; ++I)
++    if (MI.getOperand(I).isReg() &&
++        TRI->regsOverlap(MI.getOperand(I).getReg(), Full))
++      return false;
++  if (!Full || !isFreeAfter(MI, Full))
++    return false;
++  MachineInstrBuilder New =
++      BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Found->Move));
++  for (unsigned I = 0; I != Last; ++I)
++    New.add(MI.getOperand(I));
++  for (const MachineOperand &MO : drop_begin(Load->explicit_operands()))
++    New.add(MO);
++  // An address register can be in both operands.
++  for (MachineOperand &MO : New->explicit_operands())
++    if (MO.isReg() && MO.isUse())
++      MO.setIsKill(false);
++  New.cloneMergedMemRefs({&*Load, &MI});
++  New->findRegisterDefOperand(M68k::CCR, TRI)
++      ->setIsDead(MI.registerDefIsDead(M68k::CCR, TRI));
++  Load->eraseFromParent();
++  MI.eraseFromParent();
++  return true;
++}
++
+ /// Calculate an address in the address register:
+ ///   add.l #160,%d1 ; move.l %d1,%a0  ->  move.l %d1,%a0 ; lea (160,%a0),%a0
+ bool M68kPeephole::changeAddToLea(MachineInstr &MI) const {
+@@ -1641,6 +1741,7 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+                  changeMovem(MI) || changeBoolean(MI) || changeLongImmediate(MI) ||
+                  changeShift(MI) || changeLoopBranch(MI) ||
+                  changeAddToLea(MI) || changeCopyToLea(MI) ||
++                 joinLoadAndStore(MI) ||
+                  mergeAddress(MI);
+   if (!IsColdFire)
+     Changed |= removeClears(MF);
+diff --git a/llvm/lib/Target/M68k/M68kTargetTransformInfo.h b/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
+index b005d755b..acdc261a9 100644
+--- a/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
++++ b/llvm/lib/Target/M68k/M68kTargetTransformInfo.h
+@@ -64,6 +64,20 @@ public:
+     return M == TTI::MIM_PostInc;
+   }
+ 
++  // There is no conditional move: a select is a branch around a move.
++  InstructionCost getCmpSelInstrCost(
++      unsigned Opcode, Type *ValTy, Type *CondTy, CmpInst::Predicate VecPred,
++      TTI::TargetCostKind CostKind,
++      TTI::OperandValueInfo Op1Info = {TTI::OK_AnyValue, TTI::OP_None},
++      TTI::OperandValueInfo Op2Info = {TTI::OK_AnyValue, TTI::OP_None},
++      const Instruction *I = nullptr) const override {
++    InstructionCost Cost = BaseT::getCmpSelInstrCost(
++        Opcode, ValTy, CondTy, VecPred, CostKind, Op1Info, Op2Info, I);
++    if (Opcode == Instruction::Select && CostKind == TTI::TCK_Latency)
++      Cost += 2;
++    return Cost;
++  }
++
+   // DBRA has its own counter.
+   bool canSaveCmp(Loop *L, CondBrInst **BI, ScalarEvolution *SE, LoopInfo *LI,
+                   DominatorTree *DT, AssumptionCache *AC,
+diff --git a/llvm/lib/Transforms/Utils/SimplifyCFG.cpp b/llvm/lib/Transforms/Utils/SimplifyCFG.cpp
+index ca6ae94a9..308503666 100644
+--- a/llvm/lib/Transforms/Utils/SimplifyCFG.cpp
++++ b/llvm/lib/Transforms/Utils/SimplifyCFG.cpp
+@@ -3829,6 +3829,14 @@ static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
+   InstructionCost Cost = 0;
+   InstructionCost Budget =
+       TwoEntryPHINodeFoldingThreshold * TargetTransformInfo::TCC_Basic;
++  // If the target implements a select with a branch, the branch does not
++  // disappear. Allow only one instruction then, which can save the other copy
++  // of a value. The type of the condition is never split.
++  if (TTI.getCmpSelInstrCost(Instruction::Select, IfCond->getType(),
++                             IfCond->getType(), CmpInst::BAD_ICMP_PREDICATE,
++                             TargetTransformInfo::TCK_Latency) >
++      TargetTransformInfo::TCC_Basic)
++    Budget = std::min<InstructionCost>(Budget, TargetTransformInfo::TCC_Basic);
+   if (SpeculateUnpredictables && IsUnpredictable)
+     Budget += TTI.getBranchMispredictPenalty();
+ 
+diff --git a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+index f654dff7e..76da0397e 100644
+--- a/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
++++ b/llvm/test/CodeGen/M68k/Arith/umul-with-overflow.ll
+@@ -11,7 +11,6 @@ define zeroext i8 @umul_i8(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-NEXT:    muls %d1, %d0
+ ; CHECK-NEXT:    move.w %d0, -(%sp)
+ ; CHECK-NEXT:    move.b (%sp)+, %d1
+-; CHECK-NEXT:    tst.b %d1
+ ; CHECK-NEXT:    sne %d1
+ ; CHECK-NEXT:    tst.b %d1
+ ; CHECK-NEXT:    beq .LBB0_2
+@@ -38,7 +37,6 @@ define zeroext i8 @umul_i8_no_ovf(i8 signext %a, i8 signext %b) nounwind ssp {
+ ; CHECK-NEXT:    muls %d1, %d0
+ ; CHECK-NEXT:    move.w %d0, -(%sp)
+ ; CHECK-NEXT:    move.b (%sp)+, %d1
+-; CHECK-NEXT:    tst.b %d1
+ ; CHECK-NEXT:    sne %d1
+ ; CHECK-NEXT:    tst.b %d1
+ ; CHECK-NEXT:    bne .LBB1_2
+diff --git a/llvm/test/CodeGen/M68k/CConv/sret.ll b/llvm/test/CodeGen/M68k/CConv/sret.ll
+index 634aa6b59..2f6fe7ada 100644
+--- a/llvm/test/CodeGen/M68k/CConv/sret.ll
++++ b/llvm/test/CodeGen/M68k/CConv/sret.ll
+@@ -19,8 +19,7 @@ define i32 @caller(i32 %x) nounwind {
+ ; CHECK-LABEL: caller:
+ ; CHECK:       | %bb.0:
+ ; CHECK-NEXT:    lea (-16,%sp), %sp
+-; CHECK-NEXT:    move.l (20,%sp), %d0
+-; CHECK-NEXT:    move.l %d0, (%sp)
++; CHECK-NEXT:    move.l (20,%sp), (%sp)
+ ; CHECK-NEXT:    lea (4,%sp), %a1
+ ; CHECK-NEXT:    jsr callee
+ ; CHECK-NEXT:    move.l (4,%sp), %d0
+diff --git a/llvm/test/CodeGen/M68k/loops.ll b/llvm/test/CodeGen/M68k/loops.ll
+index b9b17850f..79b59a239 100644
+--- a/llvm/test/CodeGen/M68k/loops.ll
++++ b/llvm/test/CodeGen/M68k/loops.ll
+@@ -176,11 +176,10 @@ define dso_local range(i32 -1, 64) i32 @find(ptr nofree noundef readonly capture
+ ; CHECK-NEXT:    move.w #-1, %a0
+ ; CHECK-NEXT:  .LBB5_1: | %for.body
+ ; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
+-; CHECK-NEXT:    cmp.b (%a1), %d2
++; CHECK-NEXT:    cmp.b (%a1)+, %d2
+ ; CHECK-NEXT:    beq .LBB5_4
+ ; CHECK-NEXT:  | %bb.2: | %for.inc
+ ; CHECK-NEXT:    | in Loop: Header=BB5_1 Depth=1
+-; CHECK-NEXT:    addq.l #1, %a1
+ ; CHECK-NEXT:    addq.l #1, %d0
+ ; CHECK-NEXT:    dbra %d1, .LBB5_1
+ ; CHECK-NEXT:  | %bb.3:
+diff --git a/llvm/test/CodeGen/M68k/memory-copy.mir b/llvm/test/CodeGen/M68k/memory-copy.mir
+new file mode 100644
+index 000000000..1568349e9
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/memory-copy.mir
+@@ -0,0 +1,70 @@
++# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=m68k-peephole \
++# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
++
++# A load and a store become one instruction if nothing else needs the register.
++---
++name: join
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $d1, $a0, $a1
++    ; CHECK-LABEL: name: join
++    ; CHECK:      MOV8pf 64, $a0, 0, $a1, $d1, implicit-def dead $ccr
++    ; CHECK-NEXT: RTS
++    $bd1 = MOV8df 0, killed $a1, killed $d1, implicit-def dead $ccr :: (load (s8))
++    MOV8pd 64, killed $a0, killed $bd1, implicit-def dead $ccr :: (store (s8))
++    RTS
++...
++---
++name: still_used
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $d1, $a0, $a1
++    ; CHECK-LABEL: name: still_used
++    ; CHECK:      $bd1 = MOV8df
++    ; CHECK-NEXT: MOV8pd
++    $bd1 = MOV8df 0, killed $a1, killed $d1, implicit-def dead $ccr :: (load (s8))
++    MOV8pd 64, killed $a0, $bd1, implicit-def dead $ccr :: (store (s8))
++    RTS implicit $bd1
++...
++---
++name: used_in_address
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $a0, $a1
++    ; CHECK-LABEL: name: used_in_address
++    ; CHECK:      $d1 = MOV32rj
++    ; CHECK-NEXT: MOV32fr
++    $d1 = MOV32rj killed $a1, implicit-def dead $ccr :: (load (s32))
++    MOV32fr 0, killed $a0, $d1, killed $d1, implicit-def dead $ccr :: (store (s32))
++    RTS
++...
++---
++name: flags_used
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $a0, $a1
++    ; CHECK-LABEL: name: flags_used
++    ; CHECK:      MOV16jj $a0, $a1, implicit-def $ccr
++    ; CHECK-NEXT: $bd0 = SETd8eq implicit killed $ccr
++    $wd1 = MOV16dj killed $a1, implicit-def dead $ccr :: (load (s16))
++    MOV16jd killed $a0, killed $wd1, implicit-def $ccr :: (store (s16))
++    $bd0 = SETd8eq implicit killed $ccr
++    RTS implicit $bd0
++...
++---
++name: lea_of_copy
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $a1
++    ; CHECK-LABEL: name: lea_of_copy
++    ; CHECK:      $a0 = LEA32p -1, killed $a1
++    ; CHECK-NEXT: RTS
++    $a1 = LEA32p -1, killed $a1
++    $a0 = MOV32rr killed $a1, implicit-def dead $ccr
++    RTS implicit $a0
++...
+diff --git a/llvm/test/CodeGen/M68k/pipeline.ll b/llvm/test/CodeGen/M68k/pipeline.ll
+index c1189348a..39882ad5d 100644
+--- a/llvm/test/CodeGen/M68k/pipeline.ll
++++ b/llvm/test/CodeGen/M68k/pipeline.ll
+@@ -139,6 +139,8 @@
+ ; CHECK-NEXT:      Implement the 'patchable-function' attribute
+ ; CHECK-NEXT:      M68k MOVEM collapser pass
+ ; CHECK-NEXT:      M68k global addresses in registers
++; CHECK-NEXT:      MachineDominator Tree Construction
++; CHECK-NEXT:      Machine Natural Loop Construction
+ ; CHECK-NEXT:      M68k auto-increment addressing
+ ; CHECK-NEXT:      M68k late peephole optimizations
+ ; CHECK-NEXT:      Contiguously Lay Out Funclets
+diff --git a/llvm/test/CodeGen/M68k/search-loop.ll b/llvm/test/CodeGen/M68k/search-loop.ll
+new file mode 100644
+index 000000000..bc118d8cb
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/search-loop.ll
+@@ -0,0 +1,58 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs \
++; RUN:   | FileCheck %s
++
++; The loop can end between the access and the step of the pointer. The step is
++; done with the access, and corrected once behind the loop.
++
++; CHECK-LABEL: find:
++; CHECK:      [[LOOP:\.LBB[0-9_]+]]:
++; CHECK:      cmp.b (%a1)+, %d1
++; CHECK-NEXT: beq [[FOUND:\.LBB[0-9_]+]]
++; CHECK-NOT:  addq
++; CHECK:      bne [[LOOP]]
++; CHECK:      [[FOUND]]:
++; CHECK-NEXT: lea (-1,%a1), %a0
++; CHECK-NEXT: rts
++define ptr @find(ptr %s, i8 %c, i32 %n) nounwind {
++entry:
++  %none = icmp eq i32 %n, 0
++  br i1 %none, label %out, label %loop
++loop:
++  %p = phi ptr [ %s, %entry ], [ %p1, %more ]
++  %left = phi i32 [ %n, %entry ], [ %left1, %more ]
++  %v = load i8, ptr %p
++  %eq = icmp eq i8 %v, %c
++  br i1 %eq, label %out, label %more
++more:
++  %left1 = add i32 %left, -1
++  %p1 = getelementptr i8, ptr %p, i32 1
++  %z = icmp eq i32 %left1, 0
++  br i1 %z, label %out, label %loop
++out:
++  %r = phi ptr [ null, %entry ], [ %p, %loop ], [ null, %more ]
++  ret ptr %r
++}
++
++; MOVE from (An)+ sets the flags, too.
++; CHECK-LABEL: sum:
++; CHECK:      move.b (%a0)+, [[V:%d[0-7]]]
++; CHECK-NOT:  tst
++; CHECK-NEXT: b{{eq|ne}}
++; CHECK-NOT:  tst
++; CHECK:      rts
++define i8 @sum(ptr %s) nounwind {
++entry:
++  br label %loop
++loop:
++  %p = phi ptr [ %s, %entry ], [ %p1, %more ]
++  %sum = phi i8 [ 0, %entry ], [ %sum1, %more ]
++  %v = load i8, ptr %p
++  %z = icmp eq i8 %v, 0
++  br i1 %z, label %out, label %more
++more:
++  %sum1 = add i8 %sum, %v
++  %p1 = getelementptr i8, ptr %p, i32 1
++  br label %loop
++out:
++  ret i8 %sum
++}
+diff --git a/llvm/test/Transforms/SimplifyCFG/M68k/lit.local.cfg b/llvm/test/Transforms/SimplifyCFG/M68k/lit.local.cfg
+new file mode 100644
+index 000000000..dd33fe312
+--- /dev/null
++++ b/llvm/test/Transforms/SimplifyCFG/M68k/lit.local.cfg
+@@ -0,0 +1,2 @@
++if not "M68k" in config.root.targets:
++    config.unsupported = True
+diff --git a/llvm/test/Transforms/SimplifyCFG/M68k/select-is-branch.ll b/llvm/test/Transforms/SimplifyCFG/M68k/select-is-branch.ll
+new file mode 100644
+index 000000000..a512c4c0b
+--- /dev/null
++++ b/llvm/test/Transforms/SimplifyCFG/M68k/select-is-branch.ll
+@@ -0,0 +1,62 @@
++; RUN: opt < %s -mtriple=m68k -mcpu=M68000 -passes='simplifycfg<sink-common-insts;hoist-common-insts>' -S | FileCheck %s
++
++; There is no conditional move. One instruction may be executed in advance,
++; but a rare "if" with several must stay a branch.
++
++define i32 @wrap(i16 %x, i32 %dest, i32 %odd) {
++; CHECK-LABEL: @wrap(
++; CHECK:         br i1
++; CHECK:       then:
++; CHECK-NOT:     select i1 %end
++; CHECK:         ret i32
++entry:
++  %next = add i16 %x, 1
++  %end = icmp eq i16 %next, 8
++  br i1 %end, label %then, label %join
++
++then:
++  %twice = mul i32 %odd, 6
++  %step = add i32 %twice, 1
++  %moved = add i32 %dest, %step
++  br label %join
++
++join:
++  %d = phi i32 [ %moved, %then ], [ %dest, %entry ]
++  ret i32 %d
++}
++
++define i32 @two(i1 %c, i32 %a, i32 %b) {
++; CHECK-LABEL: @two(
++; CHECK:         br i1 %c
++; CHECK:         phi i32
++entry:
++  br i1 %c, label %then, label %else
++
++then:
++  %x = add i32 %a, 5
++  br label %join
++
++else:
++  %y = xor i32 %b, 9
++  br label %join
++
++join:
++  %r = phi i32 [ %x, %then ], [ %y, %else ]
++  ret i32 %r
++}
++
++define i32 @one(i1 %c, i32 %a, i32 %b) {
++; CHECK-LABEL: @one(
++; CHECK-NOT:     br
++; CHECK:         select i1 %c
++entry:
++  br i1 %c, label %then, label %join
++
++then:
++  %x = add i32 %a, 5
++  br label %join
++
++join:
++  %r = phi i32 [ %x, %then ], [ %b, %entry ]
++  ret i32 %r
++}
+-- 
+2.53.0
+
