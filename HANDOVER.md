@@ -230,6 +230,14 @@ Newer sources give other numbers, with the same compiler too.
      later still use LLVM's rule with two shifts; they shift by any count in the same time and need their own numbers.
    - A `switch` whose cases are a linear function, and whose `default` has the value of the next case (0 -> 0, 1 -> 40,
      2 -> 80, default 0), subtracts 1 from the index and adds 40 to the result. Both are not needed.
+     **Planned.** Test: `switch (n) { case 1: return 40; case 2: return 80; case 3: return 120; default: return 0; }` with
+     an `unsigned char n` and an `unsigned short` result. It should become the code of `n < 4 ? n * 40 : 0`:
+     - LLVM's `SimplifyCFG.cpp` makes the table index `n - 1` and the value `index * 40 + 40`. If the line through the
+       cases also gives the default value for the next index below or above them, that index can be included. Without the
+       subtraction and the addition the code is 12 cycles and 6 bytes smaller on the 68000.
+     - Both forms copy the product to `%d2` (`move.w %d0,%d2; add.w %d1,%d2`) where `add.w %d1,%d0` is enough. This costs
+       about 28 cycles with saving and restoring `%d2`, more than the first point, and is a problem of the multiplication
+       and not of the `switch`.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
      from the same value, so that `move.l` would set them again; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
      (zlib is 12% to 21% slower than with gcc).
