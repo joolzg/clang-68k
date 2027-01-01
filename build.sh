@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Fetch LLVM, apply the M68k fixes in patches/, then configure, build and
 # install clang with the (experimental) M68k backend into ./install.
 # Override with e.g. JOBS=4 ./build.sh

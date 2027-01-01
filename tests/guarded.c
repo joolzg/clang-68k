@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 // Arguments in registers when the stack is aligned, divisions behind a check,
 // selects between vectors, products with negative constants.
 #include <stdio.h>

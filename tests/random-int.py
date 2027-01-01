@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Random programs with arithmetic of 8 to 64 bits, compared with the compiler of the host.
 usage: random-int.py <first seed> <number of programs> [cpu...]
 The CPUs are 68000 to 68060, 5206, 5208 and 5475; default: 68000 68020 68040 5206 5208 5475.

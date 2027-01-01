@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* __builtin_setjmp and __builtin_longjmp */
 extern void abort(void);
 #define NOINLINE __attribute__((noinline))

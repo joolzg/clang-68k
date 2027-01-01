@@ -1,3 +1,4 @@
+| SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 | 32-bit multiply and divide for the 68000, called by compiled code.
 | C calling convention: arguments on the stack, result in %d0,
 | %d0/%d1/%a0/%a1 may be changed.

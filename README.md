@@ -3,6 +3,8 @@
 Scripts and patches to build clang 23.1.8 with LLVM's experimental M68k backend,
 including fixes for several bugs that made the stock release generate wrong code.
 
+Licence: [Apache 2.0 with LLVM Exceptions](LICENSE.txt), the same as LLVM and clang.
+
 **Status: experimental.** C and simple C++ work in our tests on 68000 (Atari ST,
 Amiga), on 68020/68040 Linux and on ColdFire. Two complete Atari ST games run when built with
 it. Read [Known problems](#known-problems) before relying on it.
@@ -292,4 +294,5 @@ The library gives the same bits as the hardware of a PC, also for infinity, NaN 
 ## Licence
 
 The patches modify LLVM and are under the same licence, Apache 2.0 with LLVM
-Exceptions; see `LICENSE.txt`. The scripts and tests here use it too.
+Exceptions; see `LICENSE.txt`. The scripts, tests and the runtime library here use it too. Programs
+that you compile, and that contain the runtime library, do not have to be under this licence.

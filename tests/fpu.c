@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Prints the result of every kind of operation of the FPU for random operands.
    fpu.sh compares it with the same program on the PC. usage: fpu rounds seed */
 #include <stdio.h>

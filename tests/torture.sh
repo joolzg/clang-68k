@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Run gcc.c-torture/execute programs through clang (M68k) and qemu.
 # usage: torture.sh <dir with *.c> <results file> [-O levels...]
 # CPU: default 68020. Only counts a failure if the same program works when built with gcc.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* The functions that compiled code may call even without a C library. */
 typedef __SIZE_TYPE__ size_t;
 typedef unsigned long __attribute__((may_alias)) word;

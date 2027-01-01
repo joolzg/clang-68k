@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 // Software floating point: the same operations on random and difficult numbers.
 // softfloat.sh compares the output with the PC. Arguments: number of rounds,
 // seed All operations and conversions

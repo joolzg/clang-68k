@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // Freestanding-style C++: templates, virtual dispatch, constexpr.
 extern "C" int printf(const char *, ...);
 struct Shape { virtual int area() const = 0; };

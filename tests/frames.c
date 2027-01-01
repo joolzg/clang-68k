@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Frames beyond the 16-bit displacement, and the frame and return address builtins */
 extern void abort(void);
 typedef unsigned char u8;

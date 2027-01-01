@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Loops with two exits, whose pointers are used afterwards, and copies from memory to memory. */
 extern void abort(void);
 #define NOINLINE __attribute__((noinline))

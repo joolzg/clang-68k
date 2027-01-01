@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Compare two outputs of fpu.c. usage: fpu-compare.py want got excess
 
 With excess = 1 the last bit of a result may differ: a 68881 calculates with 80

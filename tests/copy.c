@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* memcpy, memmove and memset of constant size, and unaligned accesses */
 extern void abort(void);
 typedef unsigned char u8;

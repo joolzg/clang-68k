@@ -15,6 +15,9 @@ then size and speed. The two games are a benchmark, not something to tune for.
 
 ## How the repository works
 
+Every new file in `runtime/`, `tests/` and `bench/`, and every script, starts with the line
+`SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception` in a comment, behind `#!`.
+
 LLVM itself is not in the repository. `build.sh` clones it into `llvm-project/`, applies
 `patches/` in order and builds. `llvm-project/.git/m68k-patches-applied` lists the
 patches that a checkout has.

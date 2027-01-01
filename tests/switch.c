@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Jump tables: forwards, backwards in a loop, and in a function of more than 32 KB */
 extern void abort(void);
 static int trace;

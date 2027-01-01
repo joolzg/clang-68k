@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Inline assembly as it is common in programs for the Atari ST and the Amiga. */
 extern void abort(void);
 

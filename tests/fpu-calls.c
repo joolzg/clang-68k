@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Calls with floating point between two compilers. fpu.sh builds the parts with
    clang and gcc in all combinations. */
 #include <stdarg.h>

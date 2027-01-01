@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* An asm statement changes the condition codes, with or without "cc" in its list of clobbers, as with gcc.
    A comparison before it must not be used behind it. */
 extern void abort(void);

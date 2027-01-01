@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // C++ exceptions: they need the unwind information of every kind of frame, and
 // the registers that the functions saved.
 extern "C" void abort();

@@ -1,3 +1,4 @@
+| SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 | One global jump buffer is enough for the games
 	.text
 	.globl	bench_setjmp, bench_longjmp

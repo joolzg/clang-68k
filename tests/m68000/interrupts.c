@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Interrupt handlers must not change any register and return with RTE. The handlers are called with
    TRAP #1, with known values in all registers. Normal functions must preserve %d2-%d7 and %a2-%a6.
    Can also be compiled with gcc. */

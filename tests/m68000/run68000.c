@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Run a flat binary on an emulated 68000 (Musashi) and be strict about it:
    odd word accesses, wild accesses, illegal instructions and privileged
    instructions all fail. The program ends by writing its exit code to EXIT

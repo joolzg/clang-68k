@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Compare the memory of two builds of a game after run_game: every variable (by
 name and size) must have the same contents, except pointers into the program.
 

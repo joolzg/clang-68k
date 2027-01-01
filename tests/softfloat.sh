@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Software floating point must give the same bits as the PC, for the 68000 and the 68020 with -msoft-float.
 # usage: softfloat.sh [rounds]; QEMU and BIN: see run.sh
 set -uo pipefail

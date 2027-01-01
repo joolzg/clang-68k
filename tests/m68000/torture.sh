@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Run gcc.c-torture/execute programs on the strict 68000 emulator.
 # usage: torture.sh <dir with *.c> <results file> [-O levels...]
 # RUN68000: run68000 binary (see README). REFGCC: a gcc that supports -m68000;

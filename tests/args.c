@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Arguments without a size and with a high alignment */
 #include <stdarg.h>
 extern void abort(void);

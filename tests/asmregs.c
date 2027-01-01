@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 // Inline assembly with 64-bit and floating-point operands in registers and
 // addresses.
 #include <stdlib.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* float/double return values across the clang/gcc ABI boundary, in both
    directions: libm calls, callbacks from libc, function pointers, builtins. */
 #include <math.h>

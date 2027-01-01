@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Calls between two object files that can come from different compilers.
    Compile it with -DPART=1 and with -DPART=2; abi.sh does all combinations. */
 #include <stdarg.h>

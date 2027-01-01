@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Branches over more than 32 KB, in every direction and with every condition. The
    68000 has no long branches. */
 extern void abort(void);

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Link abi.c from every combination of clang and gcc and run it on the 68000 emulator.
 # Then run ../far.c, which needs branches over more than 32 KB, ../globals.c, ../loops.c,
 # ../lowword.c, ../partreg.c, ../asmflags.c, ../shifts.c, ../divide.c, ../bigarg.c, ../switch.c, ../bitfield.c, ../search.c, ../guarded.c, ../asmregs.c, ../globalregs.c and interrupts.c.

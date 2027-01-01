@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Compile each test with clang (M68k) at several -O levels and CPUs, link with
 # GNU ld via the cross gcc, run under qemu-m68k, and compare with gcc's output.
 # QEMU=/path/to/qemu-m68k overrides the emulator.

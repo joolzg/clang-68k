@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Hardware floating point: every operation against the PC, calls between clang and gcc.
 # usage: fpu.sh [rounds]; QEMU, BIN and JOBS: see run.sh
 set -uo pipefail

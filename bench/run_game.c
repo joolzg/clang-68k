@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Run an Atari ST game (flat binary linked at 0x8000) on an emulated 68000 and
    count the cycles it needs, without the time it waits for the next VBL.
 

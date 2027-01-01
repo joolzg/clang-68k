@@ -1,3 +1,4 @@
+| SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 	.text
 	.globl	_start
 	.long	0xffff0,start

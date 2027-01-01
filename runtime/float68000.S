@@ -1,3 +1,4 @@
+| SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 | Addition, subtraction, multiplication and division of float for the 68000, called
 | by compiled code. IEEE 754, rounding to nearest, with infinity, NaN and denormals.
 | C calling convention: arguments on the stack, result in %d0,

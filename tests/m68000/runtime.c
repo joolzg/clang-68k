@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Checks the 68000 runtime with identities, and prints a checksum of results
    to compare with another compiler. */
 typedef unsigned u32; typedef unsigned long long u64;

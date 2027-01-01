@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Loops that count down in different shapes, and conditions that are used after other changes of
    the condition codes. */
 extern void abort(void);

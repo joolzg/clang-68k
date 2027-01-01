@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Several accesses to the same global, which share an address in a register. */
 extern void abort(void);
 #define NOINLINE __attribute__((noinline))

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Bit-fields change only their own bits, and nested loops step through memory */
 extern void abort(void);
 typedef unsigned u;

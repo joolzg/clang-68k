@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Build the runtime libraries for programs compiled with our clang:
 #   libclang_softfp.a    68020+ with -msoft-float: float/double helpers returning in
 #                        %d0. Programs that use the FPU do not need it.

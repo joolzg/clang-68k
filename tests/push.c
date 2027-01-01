@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Arguments of calls that are pushed, with everything else that uses the stack at
    the same time: locals, spills, variable arrays, nested calls, large frames. */
 #include <stdarg.h>

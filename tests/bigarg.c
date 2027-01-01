@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* An argument of 128 KB on a realigned stack, while every register holds a value */
 extern void abort(void);
 struct big { char c[131072]; };

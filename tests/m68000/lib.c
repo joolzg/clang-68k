@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* The few C library functions the tests need. */
 typedef __SIZE_TYPE__ size_t;
 #ifdef __mcoldfire__ /* see ../coldfire/start.S */

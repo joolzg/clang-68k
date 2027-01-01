@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* A write to the low byte or word of a register must keep the rest of it, and the compiler must not
    believe that the rest is free. They gave wrong results before patch 0030. */
 extern void abort(void);

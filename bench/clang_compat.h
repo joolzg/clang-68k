@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* clang has no __builtin_setjmp/__builtin_longjmp for M68k yet. */
 #pragma once
 int bench_setjmp(void) __attribute__((returns_twice));

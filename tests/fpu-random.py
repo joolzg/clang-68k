@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """usage: fpu-random.py first count [clang]. Random programs with float, double and integer conditions,
 compared with the PC. All numbers are exact, so that 80-bit registers give the same results."""
 import os, random, subprocess, sys, tempfile, concurrent.futures as cf

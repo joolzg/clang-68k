@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 // Global register variables: every function keeps the registers, and none restores them.
 #include <stdlib.h>
 #define NOINLINE __attribute__((noinline))

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* All four division functions against a simple reference, with edge cases and random numbers */
 typedef unsigned u; 
 __attribute__((noinline)) u ref(u n, u d, u *r) { u q = 0, x = 0; for (int i = 31; i >= 0; i--) { u top = x >> 31; x = x << 1 | (n >> i & 1); if (top || x >= d) { x -= d; q |= 1u << i; } } *r = x; return q; }

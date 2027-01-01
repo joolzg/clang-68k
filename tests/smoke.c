@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* Exercises integer, 64-bit, struct, recursion, varargs and libc calls.
    Prints one line per check so the output can be diffed against gcc's. */
 #include <stdio.h>

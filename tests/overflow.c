@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* All overflow builtins as a value, a branch and a select, compared with 64-bit
    arithmetic. Calls abort() for a wrong result. */
 typedef long long ll;

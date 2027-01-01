@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Run gcc.c-torture/execute programs on a ColdFire CPU of QEMU, and let GNU as check that
 # the CPU has all instructions.
 # usage: torture.sh <dir with *.c> <results file> <cpu: 5206, 5208 or 5475> [-O levels...]

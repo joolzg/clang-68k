@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 /* A new low word in a register that keeps its high word. The result is used as an address, but an
    address register cannot do that: movea.w writes all 32 bits. */
 extern void abort(void);

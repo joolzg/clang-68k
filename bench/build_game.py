@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Build an Atari ST game with gcc or with our clang, outside the game's folder.
 
 usage: build_game.py <game folder> <gcc|clang> <output folder> [extra compiler flags...]

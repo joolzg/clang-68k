@@ -1,3 +1,4 @@
+| SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 | Start of a ColdFire program without a C library, for user-mode QEMU.
 	.text
 	.globl	_start, exit, putchar
