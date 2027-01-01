@@ -7,9 +7,10 @@ including fixes for several bugs that made the stock release generate wrong code
 Amiga), on 68020/68040 Linux and on ColdFire. Two complete Atari ST games run when built with
 it. Read [Known problems](#known-problems) before relying on it.
 
-**If you built a version without patch 0013, rebuild.** It contains bugs that
-silently generate wrong code. `./build.sh` adds all new patches to an existing
-checkout. Recompile everything: 0009 and 0012 also changed how arguments are passed.
+**If you built a version without patch 0035, rebuild.** All earlier versions contain bugs that
+silently generate wrong code; the last ones were fixed in 0032 and 0035. `./build.sh` adds all new
+patches to an existing checkout. Recompile your programs as well, and everything if the version was
+older than 0012: 0009 and 0012 changed how arguments are passed.
 
 ## Build
 
@@ -91,11 +92,14 @@ in Hatari (1 MB ST, TOS 1.04).
 | Phoenix, cycles per frame, whole run with key presses | 86151 | 89238 | +3.6% |
 | Galaga, cycles per frame, whole run with key presses | 162820 | 165923 | +1.9% |
 | Doom for the ST, 128 pictures, million cycles | 325.8 | 339.8 | +4.3% |
-| CoreMark, 10 iterations, million cycles | 27.4 | 30.8 | +12.2% |
+| CoreMark, 10 iterations, million cycles | 27.4 | 30.7 | +12.0% |
+| zlib, compress, million cycles | 174.2 | 197.0 | +13.1% |
+| zlib, uncompress, million cycles | 17.8 | 20.0 | +12.4% |
+| zlib, CRC-32, million cycles | 6.3 | 7.6 | +20.6% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
-where possible. Doom and CoreMark are C only, at -O2 with the library of each compiler. Before patch 0033 Doom took
+where possible. Doom, CoreMark and zlib are C only, at -O2 with the library of each compiler. Before patch 0033 Doom took
 413.2 million cycles with clang.
 
 At -O1 and -O2 this clang inlines less than on other targets, and unrolls loops only
@@ -108,13 +112,13 @@ accept, for the 68000:
 
 | Size with gcc | -O2, clang compared with gcc |
 |---|---|
-| under 100 bytes | -1.5% |
-| 100 to 299 | -5.5% |
-| 300 to 999 | -16.9% |
-| 1000 and more | -20.2% |
-| All together | -15.8% |
+| under 100 bytes | -1.4% |
+| 100 to 299 | -4.9% |
+| 300 to 999 | -17.0% |
+| 1000 and more | -19.1% |
+| All together | -15.0% |
 
-At -Os clang is 6.8% smaller in total. It pushes the arguments of calls like gcc, or
+At -Os clang is 5.9% smaller in total. Before the faster code since patch 0033 it was 15.8% at -O2 and 6.8% at -Os. It pushes the arguments of calls like gcc, or
 reserves space for them in the prologue where that is estimated to be faster, for example
 for calls in loops.
 
@@ -150,11 +154,9 @@ for calls in loops.
 | 0026 | Wrong addresses if a 16-bit value was combined with a high word, for example in the index of an array with elements of 73728 bytes. A bug in 0010; Phoenix crashed when the mothership appeared |
 | 0027 | Found with GCC's tests. Wrong results: aligning the stack overwrote an argument in `%d0` in a `static` function with an aligned local variable; a 32-bit division (68020 and later) was moved in front of the check for zero. Crashes: some selections between two vectors, and some multiplications with a negative constant |
 | 0028 | Inline assembly as with gcc: `long long` and `double` in two consecutive registers (`%0` and `%R0`), `float` in a register, the constraints `p` and `Q` for all addresses. Global variables in a register, such as `register int x __asm__("%a4")` |
-
 | 0029 | The FPU was never used for calculations, only to return results: now arithmetic, comparisons, conversions, square roots, constants and copies use it, `%fp2` to `%fp7` are kept in calls, and interrupt handlers save its registers. Inline assembly with the constraint `f` and `%fp0` to `%fp7`; all instructions of the 68881 and of the FPU of the 68040 in the assembler; `-m68882` |
 | 0030 | Six bugs on all CPUs, the 68000 too, found with random programs. Wrong results: a constant for the low byte or word of a register cleared the rest of it, as in `x << 10 \| (unsigned char)(1 << n)`; a register whose upper byte was still needed was used for a 16-bit calculation; the upper word was lost if a word was copied between a comparison and its use; `subx.l` with an address register; and in functions with more than 32 KB of local variables a copy could overwrite the result of a comparison. A crash at -O0 with 64-bit arithmetic |
 | 0031 | ColdFire: all CPUs of gcc, without the FPU. The assembler rejects what such a CPU does not have. The long multiplications and divisions with two registers (`mulu.l %d1,%d2:%d3`) or a memory operand, also for the 68020 and later |
-
 | 0032 | **Wrong results** on all CPUs: `asm` statements change the condition codes, as in gcc, but the compiler used a comparison from before the statement after it. "cc" in the list of clobbers was ignored. Doom for the ST drew wrong pictures |
 | 0033 | Slow code on the 68000: every long multiplication called the library, constant shifts were never replaced by `swap` or `add.l`, spilled values were always loaded first, registers were cleared twice, and instructions were ordered for a pipeline that these CPUs do not have. Faster division in the library. Also a possible crash with arguments over 30000 bytes, "Incomplete scavenging after 2nd pass", which was seen only with these changes |
 | 0034 | Slow `switch`: jump tables had 32-bit addresses; now 16-bit offsets behind the jump, as with gcc. Values were loaded before a comparison instead of compared in memory. The assembler cut off a difference of two labels that does not fit in `.short`, without a message |
@@ -218,8 +220,9 @@ still fails is listed in [HANDOVER.md](HANDOVER.md). GNU as, limited to one CPU 
 of the GCC programs at -O2 and -Os for each CPU.
 
 `tests/random-int.py` makes random programs with 8 to 64-bit arithmetic and compares them with the compiler of the
-PC. It found the bugs of patch 0030; since then 4800 programs for the 68000, 68020, 68040, 68060 and three ColdFire
-CPUs at -O0 to -O3 and -Os give no difference.
+PC. It also checks the code with LLVM's verifier, which finds mistakes that do not change the result of the program.
+It found the bugs of patches 0030 and 0035. With patch 0035, 4400 programs for the 68000, 68020, 68040 and three
+ColdFire CPUs at -O0 to -O3 and -Os give no difference.
 
 ColdFire was tested with qemu, against gcc:
 
@@ -227,7 +230,7 @@ ColdFire was tested with qemu, against gcc:
   5475 at -O0 and -O2: 1557 of 1702 pass on the 5206 at -O2, and every failure is one that the 68000 has too, or
   comes from a compiler flag that the test needs. GNU as accepts the output of all of them for the CPU.
 - `c-torture/compile` and the other suites for the 5206 and 5475: the same files compile as for the 68000.
-- Size at -Os for the 5206, an eighth of the GCC programs: 67940 bytes, gcc 67910.
+- Size at -Os for the 5206, 1589 of the GCC programs (without `memclr` and `memcpy-a*`): 6.6% smaller than with gcc.
 
 The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
 [Musashi](https://github.com/kstenerud/Musashi), and a gcc that supports `-m68000`:

@@ -129,8 +129,16 @@ Newer sources give other numbers, with the same compiler too.
 - **QEMU can be wrong.** QEMU 10.2.1 miscalculates some blocks with `extb.l`, `smi`, `lsr.l` and `cmp.b` on the 68020 and
   later, also in code from gcc. If a result is wrong, try `qemu-m68k -one-insn-per-tb` before you look for a mistake in the
   compiler. `tests/random-int.py` always uses it.
-- `tests/random-int.py` compiles with `-verify-machineinstrs`, so it also finds wrong code that does not change the
-  result of the program. The bug of patch 0035 passed all other tests: only 1 of 2000 random programs showed it.
+- **Random programs and the verifier.** The bug of patch 0035 was published, because it passed all other tests: only
+  1 of 2000 random programs had a wrong result. `tests/random-int.py` therefore compiles with `-verify-machineinstrs`,
+  which finds such a mistake in the code itself. Run some thousand programs before every push, with new numbers. To
+  look at a report: `clang ... -mllvm -verify-machineinstrs` names the pass, and `-mllvm -print-before=<pass>` shows
+  the code. `KEEP` is the folder for the programs.
+- **Folding stack slots.** `foldMemoryOperandImpl` replaces an instruction by one with memory. The new one can have
+  fewer registers to choose from, mostly no address registers; `IsAllowed` compares the register classes. Three bits
+  do not tell `%a5` from `%d5`, so `encodeInstruction` stops if the kind of a register is wrong.
+- **Kill flags.** Passes ask LLVM which registers are free, and LLVM trusts `killed` and `dead`. Code that moves an
+  instruction, or uses a register again, must clear them, also those of implicit operands.
 - **Global register variables.** `isReservedByUser` in `M68kRegisterInfo.cpp` looks for them in the module. Functions
   must not save and restore these registers.
 - **ColdFire.** It is a subset of the 68020, but `atLeastM68010()` and `atLeastM68020()` are false for it. Ask for
@@ -198,14 +206,19 @@ Newer sources give other numbers, with the same compiler too.
    325.8 million with gcc (413.2 million before patch 0033). The harness is in `local/doom/`, which is not in git:
    `all.sh` measures Doom, zlib and CoreMark, `h/prof.py` compares cycles for each function and `h/lines.py` for
    each source line. What costs most compared with gcc, in million cycles:
-   - `V_DrawPatchNotScaled`: too few registers.
-   - `R_RenderPlayerView` with `R_Subsector` 3.8, `R_DrawColumnSprite` 2.0, `R_DrawColumnFlat` 1.1,
-     `R_DrawMaskedColumn` 1.0.
+   - `V_DrawPatchNotScaled` 3.6. LLVM's loop strength reduction skips every loop that contains another one
+     (`isInnermost` in `LoopStrengthReduce.cpp`), so `columnofs[col]` is calculated again for each column. gcc steps
+     a pointer and counts down. **Next step:** allow such loops for M68k, and measure all programs.
+   - `R_RenderPlayerView` with `R_Subsector` 3.5, `R_DrawColumnSprite` 1.4, `R_DrawMaskedColumn` 1.0, `memchr` 1.0,
+     `R_DrawColumnFlat` 0.7, `Z_ChangeTagToCache` with `Z_ChangeTagToStatic` 0.7.
+   - zlib: `longest_match` 13.1, `deflate_slow` 3.7, `slide_hash` 3.1. CoreMark: the matrix functions.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
      from the same value, so that `move.l` would set them again; `cmp.b (%a1)+`; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
-     (zlib is 13% to 21% slower than with gcc).
+     (zlib is 12% to 21% slower than with gcc).
    `settings` in `g_game.c` of this version of Doom needs a starting value (`= { 0 }`): it is used without one, and clang
    then turns the messages off. That is a mistake in Doom, not in the compiler.
+   Size at -Os on the 68000: patches 0033 to 0035 made `20040709-1`, `-2` and `-3` of GCC's suite, which use bit-fields, 20%
+   larger. Not investigated; they cause most of the loss from 6.8% to 5.9% compared with gcc.
 5. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
    compiler uses, such as `clr`, `tst`, `addq` and `pea` with an absolute address.
 6. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
