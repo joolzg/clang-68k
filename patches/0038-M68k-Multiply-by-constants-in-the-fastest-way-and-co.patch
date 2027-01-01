@@ -1,0 +1,1021 @@
+From 8d55da8ee17cf7b29bd5c0247041db6a4cad6a08 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:27:07 +0100
+Subject: [PATCH] [M68k] Multiply by constants in the fastest way, and copy
+ with (An)+
+
+- On the 68000 and 68010 a search compares the cycles of shifts and additions
+  with MULU, MULS and the long sequence. The value is added first and shifted
+  once: x*160 is ((x<<2)+x)<<5, 32 cycles in place of 44. Constants with three
+  or more terms can use shifts as well.
+- A 16-bit product uses MULU where the constant has fewer ones than changes
+  between 0 and 1, else MULS.
+- At -Os a 16-bit multiplication is used where the shifts are much larger.
+- A load and a store that step their pointers become one move, so strcpy is
+  "move.b (%a0)+,(%a1)+ ; bne".
+---
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     | 238 ++++++++++---
+ llvm/lib/Target/M68k/M68kInstrArithmetic.td   |  11 +
+ llvm/lib/Target/M68k/M68kInstrInfo.h          |   6 +
+ llvm/lib/Target/M68k/M68kPeephole.cpp         |  28 +-
+ .../CodeGen/M68k/Arith/divide-by-constant.ll  |  13 +-
+ llvm/test/CodeGen/M68k/Arith/imul.ll          |  16 +-
+ .../CodeGen/M68k/Arith/mul-by-constant.ll     | 316 ++++++++++++++++++
+ llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll    |  25 +-
+ llvm/test/CodeGen/M68k/Regression/175472.ll   |  15 +-
+ llvm/test/CodeGen/M68k/late-peephole.ll       |   6 +-
+ llvm/test/CodeGen/M68k/memory-copy.mir        |  40 +++
+ llvm/test/CodeGen/M68k/string-copy.ll         |  57 ++++
+ 12 files changed, 680 insertions(+), 91 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll
+ create mode 100644 llvm/test/CodeGen/M68k/string-copy.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 981b5ea9b..e1a7e64a2 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -1820,12 +1820,12 @@ bool M68kTargetLowering::allowsMisalignedMemoryAccesses(
+ 
+ bool M68kTargetLowering::decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                                                 SDValue C) const {
+-  // Shifts and add instructions in M68000 and M68010 support
+-  // up to 32 bits, but mul only has 16-bit variant. So it's almost
+-  // certainly beneficial to lower 8/16/32-bit mul to their
+-  // add / shifts counterparts. But for 64-bits mul, it might be
+-  // safer to just leave it to compiler runtime implementations.
+-  return VT.bitsLE(MVT::i32) || Subtarget.atLeastM68020();
++  // combineMULByConstant does this for the 68000 and 68010. The shifts take
++  // longer there than the generic code expects. For 64 bits it might be safer
++  // to just leave it to compiler runtime implementations.
++  if (Subtarget.isColdFire())
++    return VT.bitsLE(MVT::i32);
++  return Subtarget.atLeastM68020();
+ }
+ 
+ /// Return true for the operations that lowerOverflowArithmetic can handle.
+@@ -4442,52 +4442,187 @@ static SDValue combineADDX(SDNode *N, SelectionDAG &DAG,
+   return SDValue();
+ }
+ 
+-/// The 68000 can only multiply 16 bits by 16 bits. Use this for 32-bit
+-/// multiplications when the operands are small enough.
+-/// Multiply with shifts and additions if this needs only a few of them.
+-static SDValue expandMULByConstant(SDValue X, uint32_t C, const SDLoc &DL,
+-                                   SelectionDAG &DAG) {
+-  if (C == 0)
+-    return SDValue();
++namespace {
++/// Finds the fastest way to multiply by a constant with shifts and additions on
++/// a CPU that needs 2 cycles for every bit of a shift.
++class MulByConstant {
++public:
++  /// Cycles of the 68000, and a weight for the size.
++  struct Cost {
++    unsigned Cycles = 0, Words = 0;
++    Cost operator+(Cost C) const {
++      return {Cycles + C.Cycles, Words + C.Words};
++    }
++  };
++
++  MulByConstant(SelectionDAG &DAG, EVT VT)
++      : DAG(DAG), VT(VT), IsLong(VT == MVT::i32),
++        WordWeight(DAG.getMachineFunction().getFunction().hasMinSize() ? 100
++                   : DAG.shouldOptForSize()                            ? 12
++                                                                       : 1) {}
++
++  unsigned getScore(Cost C) const { return C.Cycles + WordWeight * C.Words; }
++  Cost getCost(int64_t C) {
++    // X is used again, so the first step needs a copy.
++    return find(C).Total + Cost{4, 1};
++  }
++  SDValue build(SDValue X, int64_t C, const SDLoc &DL);
++
++private:
++  enum StepKind { None, Negate, Shift, AddX, SubX, SubFromX, AddSelf, SubSelf };
++  /// The last step for a factor, and the factor that it starts with
++  struct Step {
++    StepKind Kind = None;
++    unsigned Amount = 0;
++    int64_t Rest = 0;
++    Cost Total;
++  };
++
++  SelectionDAG &DAG;
++  EVT VT;
++  bool IsLong;
++  unsigned WordWeight;
++  SmallDenseMap<int64_t, Step, 32> Known;
++
++  Cost getAddCost() const { return {IsLong ? 8u : 4u, 1}; }
++  Cost getShiftCost(unsigned N) const;
++  Step find(int64_t C);
++};
++} // namespace
++
++/// See expandShift in M68kISelDAGToDAG.cpp and M68kPeephole for large and for
++/// small numbers.
++MulByConstant::Cost MulByConstant::getShiftCost(unsigned N) const {
++  auto Word = [&](unsigned N) -> Cost {
++    if (N == 0)
++      return {0, 0};
++    if (N == 1)
++      return {4, 1};
++    if (N == 2 && WordWeight == 1)
++      return {8, 2};
++    if (N <= 8)
++      return {6 + 2 * N, 1};
++    if (N == 9)
++      return {26, 2};
++    return {6 + 2 * (16 - N) + 8, 3};
++  };
++  if (!IsLong)
++    return Word(N);
++  if (N >= 16)
++    return Word(N - 16) + Cost{8, 2};
++  if (N == 1)
++    return {8, 1};
++  if (N <= 8)
++    return {8 + 2 * N, 1};
++  return {12 + 2 * N, 2};
++}
++
++MulByConstant::Step MulByConstant::find(int64_t C) {
++  assert(C && "Nothing to do for 0");
+   if (C == 1)
++    return Step();
++  if (C == -1)
++    return {Negate, 0, 1, {IsLong ? 6u : 4u, 1}};
++  auto It = Known.find(C);
++  if (It != Known.end())
++    return It->second;
++
++  Step Best;
++  auto Try = [&](StepKind Kind, unsigned Amount, int64_t Rest, Cost Own) {
++    Cost Total = find(Rest).Total + Own;
++    if (Best.Kind == None || getScore(Total) < getScore(Best.Total))
++      Best = {Kind, Amount, Rest, Total};
++  };
++  if (unsigned Zeros = countr_zero(uint64_t(C))) {
++    Try(Shift, Zeros, C >> Zeros, getShiftCost(Zeros));
++  } else {
++    Try(AddX, 0, C - 1, getAddCost());
++    Try(SubX, 0, C + 1, getAddCost());
++    // This result is in the register of X, which may be needed again.
++    if (C < 0)
++      Try(SubFromX, 0, 1 - C, getAddCost());
++    // A product of two factors needs one more copy.
++    int64_t Abs = std::abs(C);
++    for (unsigned N = 1; N <= 16 && (int64_t(1) << N) - 1 < Abs; ++N) {
++      int64_t Power = int64_t(1) << N;
++      Cost Own = getShiftCost(N) + getAddCost() + Cost{4, 1};
++      if (C % (Power + 1) == 0 && Power + 1 != Abs)
++        Try(AddSelf, N, C / (Power + 1), Own);
++      if (N > 1 && C % (Power - 1) == 0)
++        Try(SubSelf, N, C / (Power - 1), Own);
++    }
++  }
++  Known[C] = Best;
++  return Best;
++}
++
++SDValue MulByConstant::build(SDValue X, int64_t C, const SDLoc &DL) {
++  Step S = find(C);
++  if (S.Kind == None)
+     return X;
+-  auto Shl = [&](SDValue V, unsigned Amount) {
+-    return Amount ? DAG.getNode(ISD::SHL, DL, MVT::i32, V,
+-                                DAG.getShiftAmountConstant(Amount, MVT::i32, DL))
+-                  : V;
++  SDValue V = build(X, S.Rest, DL);
++  auto Shl = [&](unsigned N) {
++    return DAG.getNode(ISD::SHL, DL, VT, V,
++                       DAG.getShiftAmountConstant(N, VT, DL));
+   };
++  switch (S.Kind) {
++  case None:
++    break;
++  case Negate:
++    return DAG.getNegative(V, DL, VT);
++  case Shift:
++    return Shl(S.Amount);
++  case AddX:
++    return DAG.getNode(ISD::ADD, DL, VT, V, X);
++  case SubX:
++    return DAG.getNode(ISD::SUB, DL, VT, V, X);
++  case SubFromX:
++    return DAG.getNode(ISD::SUB, DL, VT, X, V);
++  case AddSelf:
++    return DAG.getNode(ISD::ADD, DL, VT, Shl(S.Amount), V);
++  case SubSelf:
++    return DAG.getNode(ISD::SUB, DL, VT, Shl(S.Amount), V);
++  }
++  llvm_unreachable("Unknown step");
++}
+ 
+-  // The same half or byte again, like 0x01010101
+-  for (unsigned Amount : {16, 8}) {
+-    uint32_t Factor = (1u << Amount) + 1;
+-    if (C % Factor)
+-      continue;
+-    if (SDValue V = expandMULByConstant(X, C / Factor, DL, DAG))
+-      return DAG.getNode(ISD::ADD, DL, MVT::i32, V, Shl(V, Amount));
+-  }
++/// Cycles of MULU.W or MULS.W with a constant on the 68000
++static unsigned getMulCycles(uint16_t C, bool IsSigned) {
++  return 42 + 2 * (IsSigned ? M68k::getMulsSteps(C) : popcount(C));
++}
+ 
+-  // Up to three signed digits
+-  SmallVector<std::pair<unsigned, bool>, 4> Digits;
+-  uint64_t Rest = C;
+-  for (unsigned Bit = 0; Rest && Bit < 32; ++Bit, Rest >>= 1) {
+-    if (!(Rest & 1))
++/// Choose between shifts and a multiplication on the 68000 and 68010. They can
++/// only multiply 16 bits by 16 bits.
++static SDValue combineMULByConstant(SDNode *N, int64_t C, SelectionDAG &DAG) {
++  SDValue X = N->getOperand(0);
++  EVT VT = N->getValueType(0);
++  SDLoc DL(N);
++  MulByConstant Shifts(DAG, VT);
++  unsigned Score = Shifts.getScore(Shifts.getCost(C));
++  auto IsFaster = [&](unsigned Cycles, unsigned Words) {
++    return Score < Shifts.getScore({Cycles, Words});
++  };
++  if (VT == MVT::i16)
++    return IsFaster(std::min(getMulCycles(C, false), getMulCycles(C, true)), 2)
++               ? Shifts.build(X, C, DL)
++               : SDValue();
++
++  for (bool IsSigned : {false, true}) {
++    if (IsSigned ? DAG.ComputeNumSignBits(X) <= 16 || !isInt<16>(C)
++                 : DAG.computeKnownBits(X).countMinLeadingZeros() < 16 ||
++                       !isUInt<16>(C))
+       continue;
+-    bool Negative = (Rest & 3) == 3;
+-    Digits.push_back({Bit, Negative});
+-    Rest = Negative ? Rest + 1 : Rest - 1;
+-  }
+-  if (Digits.size() > 3)
+-    return SDValue();
+-  // Start with a positive digit
+-  auto First = find_if(Digits, [](auto D) { return !D.second; });
+-  if (First == Digits.end())
+-    return SDValue();
+-  SDValue Sum = Shl(X, First->first);
+-  for (auto I = Digits.begin(); I != Digits.end(); ++I)
+-    if (I != First)
+-      Sum = DAG.getNode(I->second ? ISD::SUB : ISD::ADD, DL, MVT::i32, Sum,
+-                        Shl(X, I->first));
+-  return Sum;
++    if (IsFaster(getMulCycles(C, IsSigned), 2))
++      return Shifts.build(X, C, DL);
++    return DAG.getNode(IsSigned ? M68kISD::MULS16 : M68kISD::MULU16, DL, VT, X,
++                       N->getOperand(1));
++  }
++  // The sequence of LowerMUL32, or a call: about
++  if (DAG.shouldOptForSize() ? IsFaster(200, 8)
++      : isUInt<16>(C)        ? IsFaster(120, 9)
++                             : IsFaster(170, 12))
++    return Shifts.build(X, C, DL);
++  return SDValue();
+ }
+ 
+ /// Two bytes or words in a register, the upper one first.
+@@ -4518,16 +4653,19 @@ static SDValue combineMUL(SDNode *N, SelectionDAG &DAG,
+     SDValue Word = joinHalves(Byte, Byte, MVT::i16, DL, DAG);
+     return VT == MVT::i16 ? Word : joinHalves(Word, Word, MVT::i32, DL, DAG);
+   }
+-  if (VT != MVT::i32 || Subtarget.atLeastM68020())
++  if (Subtarget.atLeastM68020())
++    return SDValue();
++  // The generic combine does powers of 2.
++  if (Factor && (VT == MVT::i16 || VT == MVT::i32) && !Factor->isZero() &&
++      !Factor->getAPIntValue().abs().isPowerOf2())
++    return combineMULByConstant(N, Factor->getSExtValue(), DAG);
++  if (VT != MVT::i32)
+     return SDValue();
+   if (DAG.computeKnownBits(A).countMinLeadingZeros() >= 16 &&
+       DAG.computeKnownBits(B).countMinLeadingZeros() >= 16)
+     return DAG.getNode(M68kISD::MULU16, DL, MVT::i32, A, B);
+   if (DAG.ComputeNumSignBits(A) > 16 && DAG.ComputeNumSignBits(B) > 16)
+     return DAG.getNode(M68kISD::MULS16, DL, MVT::i32, A, B);
+-  // The rest would be a call.
+-  if (auto *C = dyn_cast<ConstantSDNode>(B))
+-    return expandMULByConstant(A, C->getZExtValue(), DL, DAG);
+   return SDValue();
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrArithmetic.td b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+index 1527b7ace..6d3a0b070 100644
+--- a/llvm/lib/Target/M68k/M68kInstrArithmetic.td
++++ b/llvm/lib/Target/M68k/M68kInstrArithmetic.td
+@@ -1038,6 +1038,17 @@ def : Pat<(mul i16:$dst, Mxi16immSExt16:$opd),
+             (SMULd32i16 (MOVXd32d16 $dst), imm:$opd),
+              MxSubRegIndex16Lo)>;
+ 
++// The low word is the same with MULU. The time of both depends on the bits of
++// the constant.
++def MxFastMulUImm : ImmLeaf<i16, [{
++  return unsigned(popcount(uint16_t(Imm))) < M68k::getMulsSteps(Imm);
++}]>;
++let AddedComplexity = 1 in
++def : Pat<(mul i16:$dst, MxFastMulUImm:$opd),
++          (EXTRACT_SUBREG
++            (UMULd32i16 (MOVXd32d16 $dst), imm:$opd),
++             MxSubRegIndex16Lo)>;
++
+ def : Pat<(mulhs i16:$dst, Mxi16immSExt16:$opd),
+           (EXTRACT_SUBREG
+             (SWAP32d (SMULd32i16 (MOVXd32d16 $dst), imm:$opd)),
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.h b/llvm/lib/Target/M68k/M68kInstrInfo.h
+index 471bd879a..0ae1d1ea9 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.h
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.h
+@@ -20,6 +20,7 @@
+ #include "MCTargetDesc/M68kBaseInfo.h"
+ 
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/ADT/bit.h"
+ #include "llvm/CodeGen/TargetInstrInfo.h"
+ 
+ #define GET_INSTRINFO_HEADER
+@@ -311,6 +312,11 @@ static inline bool IsSETCC(unsigned SETCC) {
+   }
+ }
+ 
++/// MULS.W takes 2 cycles on the 68000 for every change between 0 and 1 in its
++/// source, with a 0 behind the lowest bit. MULU.W takes 2 for every 1.
++static inline unsigned getMulsSteps(uint16_t Source) {
++  return popcount(uint16_t(Source ^ (Source << 1)));
++}
+ } // namespace M68k
+ 
+ class M68kInstrInfo : public M68kGenInstrInfo {
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index 757745448..cb27d37a9 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -1061,9 +1061,10 @@ bool M68kPeephole::joinLoadAndStore(MachineInstr &MI) const {
+   {M68k::MOV##N##R##SRC, M68k::MOV##N##DST##R, M68k::MOV##N##DST##SRC}
+ #define FROM(N, R, DST)                                                        \
+   PAIR(N, R, DST, j), PAIR(N, R, DST, p), PAIR(N, R, DST, f),                  \
+-      PAIR(N, R, DST, b)
++      PAIR(N, R, DST, b), PAIR(N, R, DST, o), PAIR(N, R, DST, e)
+ #define FOR_REGS(N, R)                                                         \
+-  FROM(N, R, j), FROM(N, R, p), FROM(N, R, f), FROM(N, R, b)
++  FROM(N, R, j), FROM(N, R, p), FROM(N, R, f), FROM(N, R, b), FROM(N, R, o),   \
++      FROM(N, R, e)
+   static const Pair Pairs[] = {FOR_REGS(8, d),  FOR_REGS(16, d),
+                                FOR_REGS(16, r), FOR_REGS(32, d),
+                                FOR_REGS(32, r)};
+@@ -1099,8 +1100,22 @@ bool M68kPeephole::joinLoadAndStore(MachineInstr &MI) const {
+       return false;
+   if (!Full || !isFreeAfter(MI, Full))
+     return false;
++  // The steps of (An)+ and -(An) are implicit definitions. Keep away from a
++  // store whose address depends on the step of the load.
++  SmallVector<Register, 2> Steps;
++  for (const MachineOperand &MO : Load->implicit_operands())
++    if (MO.isReg() && MO.isDef() && MO.getReg() != M68k::CCR) {
++      if (TRI->regsOverlap(MO.getReg(), Full) ||
++          MI.readsRegister(MO.getReg(), TRI))
++        return false;
++      Steps.push_back(MO.getReg());
++    }
++  for (const MachineOperand &MO : MI.implicit_operands())
++    if (MO.isReg() && MO.isDef() && MO.getReg() != M68k::CCR)
++      Steps.push_back(MO.getReg());
+   MachineInstrBuilder New =
+-      BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Found->Move));
++      BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Found->Move))
++          .setMIFlags(MI.getFlags());
+   for (unsigned I = 0; I != Last; ++I)
+     New.add(MI.getOperand(I));
+   for (const MachineOperand &MO : drop_begin(Load->explicit_operands()))
+@@ -1109,6 +1124,8 @@ bool M68kPeephole::joinLoadAndStore(MachineInstr &MI) const {
+   for (MachineOperand &MO : New->explicit_operands())
+     if (MO.isReg() && MO.isUse())
+       MO.setIsKill(false);
++  for (Register Step : Steps)
++    New.addReg(Step, RegState::ImplicitDefine);
+   New.cloneMergedMemRefs({&*Load, &MI});
+   New->findRegisterDefOperand(M68k::CCR, TRI)
+       ->setIsDead(MI.registerDefIsDead(M68k::CCR, TRI));
+@@ -1741,8 +1758,11 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+                  changeMovem(MI) || changeBoolean(MI) || changeLongImmediate(MI) ||
+                  changeShift(MI) || changeLoopBranch(MI) ||
+                  changeAddToLea(MI) || changeCopyToLea(MI) ||
+-                 joinLoadAndStore(MI) ||
+                  mergeAddress(MI);
++  // A separate step, because a test of the loaded value is removed above.
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : make_early_inc_range(MBB))
++      Changed |= joinLoadAndStore(MI);
+   if (!IsColdFire)
+     Changed |= removeClears(MF);
+   // A separate step, because the others look for displacements.
+diff --git a/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll b/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
+index 27981952e..af8345839 100644
+--- a/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
++++ b/llvm/test/CodeGen/M68k/Arith/divide-by-constant.ll
+@@ -37,7 +37,7 @@ define zeroext i8 @test3(i8 zeroext %x, i8 zeroext %c) {
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.b (11,%sp), %d0
+-; CHECK-NEXT:    muls #171, %d0
++; CHECK-NEXT:    mulu #171, %d0
+ ; CHECK-NEXT:    move.w %d0, -(%sp)
+ ; CHECK-NEXT:    move.b (%sp)+, %d0
+ ; CHECK-NEXT:    lsr.b #1, %d0
+@@ -116,7 +116,7 @@ define i8 @test8(i8 %x) nounwind {
+ ; CHECK-NEXT:    moveq #0, %d1
+ ; CHECK-NEXT:    move.b %d0, %d1
+ ; CHECK-NEXT:    move.l %d1, %d0
+-; CHECK-NEXT:    muls #211, %d0
++; CHECK-NEXT:    mulu #211, %d0
+ ; CHECK-NEXT:    rol.w #3, %d0
+ ; CHECK-NEXT:    and.w #7, %d0
+ ; CHECK-NEXT:    | kill: def $bd0 killed $bd0 killed $d0
+@@ -132,11 +132,14 @@ define i8 @test9(i8 %x) nounwind {
+ ; CHECK-NEXT:    lsr.b #2, %d0
+ ; CHECK-NEXT:    moveq #0, %d1
+ ; CHECK-NEXT:    move.b %d0, %d1
+-; CHECK-NEXT:    move.l %d1, %d0
+-; CHECK-NEXT:    muls #71, %d0
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    lsl.w #3, %d0
++; CHECK-NEXT:    add.w %d1, %d0
++; CHECK-NEXT:    lsl.w #3, %d0
++; CHECK-NEXT:    sub.w %d1, %d0
+ ; CHECK-NEXT:    rol.w #5, %d0
+ ; CHECK-NEXT:    and.w #31, %d0
+-; CHECK-NEXT:    | kill: def $bd0 killed $bd0 killed $d0
++; CHECK-NEXT:    | kill: def $bd0 killed $bd0 killed $wd0
+ ; CHECK-NEXT:    rts
+   %div = udiv i8 %x, 116
+   ret i8 %div
+diff --git a/llvm/test/CodeGen/M68k/Arith/imul.ll b/llvm/test/CodeGen/M68k/Arith/imul.ll
+index cad3658c9..6fb8e5b66 100644
+--- a/llvm/test/CodeGen/M68k/Arith/imul.ll
++++ b/llvm/test/CodeGen/M68k/Arith/imul.ll
+@@ -164,11 +164,11 @@ define i32 @mul40_32(i32 %A) {
+ ; CHECK-LABEL: mul40_32:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+-; CHECK-NEXT:    move.l (4,%sp), %d0
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    lsl.l #3, %d1
+-; CHECK-NEXT:    lsl.l #5, %d0
++; CHECK-NEXT:    move.l (4,%sp), %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l #2, %d0
+ ; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    lsl.l #3, %d0
+ ; CHECK-NEXT:    rts
+     %mul = mul i32 %A, 40
+     ret i32 %mul
+@@ -250,11 +250,11 @@ define i32 @mul40_32_minsize(i32 %A) minsize {
+ ; CHECK-LABEL: mul40_32_minsize:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+-; CHECK-NEXT:    move.l (4,%sp), %d0
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    lsl.l #3, %d1
+-; CHECK-NEXT:    lsl.l #5, %d0
++; CHECK-NEXT:    move.l (4,%sp), %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l #2, %d0
+ ; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    lsl.l #3, %d0
+ ; CHECK-NEXT:    rts
+     %mul = mul i32 %A, 40
+     ret i32 %mul
+diff --git a/llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll b/llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll
+new file mode 100644
+index 000000000..f969a183c
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/Arith/mul-by-constant.ll
+@@ -0,0 +1,316 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68020 -verify-machineinstrs | FileCheck %s --check-prefix=M68020
++
++; The 68000 needs 2 cycles for every bit of a shift, and 38 + 2n for MULU.W and
++; MULS.W. Add first, then shift once.
++
++define i16 @mul_i16_40(i16 %a) nounwind {
++; CHECK-LABEL: mul_i16_40:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d1, %d0
++; CHECK-NEXT:    lsl.w #3, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i16_40:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    move.w %d0, %d1
++; M68020-NEXT:    lsl.w #3, %d1
++; M68020-NEXT:    lsl.w #5, %d0
++; M68020-NEXT:    add.w %d1, %d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, 40
++  ret i16 %r
++}
++
++define i16 @mul_i16_100(i16 %a) nounwind {
++; CHECK-LABEL: mul_i16_100:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d1, %d0
++; CHECK-NEXT:    lsl.w #3, %d0
++; CHECK-NEXT:    add.w %d1, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i16_100:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    mulu #100, %d0
++; M68020-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, 100
++  ret i16 %r
++}
++
++define i16 @mul_i16_160(i16 %a) nounwind {
++; CHECK-LABEL: mul_i16_160:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d1, %d0
++; CHECK-NEXT:    lsl.w #5, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i16_160:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    move.w %d0, %d1
++; M68020-NEXT:    lsl.w #5, %d1
++; M68020-NEXT:    lsl.w #7, %d0
++; M68020-NEXT:    add.w %d1, %d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, 160
++  ret i16 %r
++}
++
++define i16 @mul_i16_minus_3(i16 %a) nounwind {
++; CHECK-LABEL: mul_i16_minus_3:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    neg.w %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    sub.w %d1, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i16_minus_3:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d1
++; M68020-NEXT:    move.w %d1, %d0
++; M68020-NEXT:    add.w %d0, %d0
++; M68020-NEXT:    add.w %d1, %d0
++; M68020-NEXT:    neg.w %d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, -3
++  ret i16 %r
++}
++
++define i16 @mul_i16_11(i16 %a) nounwind {
++; CHECK-LABEL: mul_i16_11:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    move.w %d1, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d1, %d0
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    add.w %d1, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i16_11:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    mulu #11, %d0
++; M68020-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, 11
++  ret i16 %r
++}
++
++define i16 @mul_i16_1000(i16 %a) nounwind {
++; CHECK-LABEL: mul_i16_1000:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    muls #1000, %d0
++; CHECK-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i16_1000:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    muls #1000, %d0
++; M68020-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, 1000
++  ret i16 %r
++}
++
++define i16 @mul_i16_26985(i16 %a) nounwind {
++; CHECK-LABEL: mul_i16_26985:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    mulu #26985, %d0
++; CHECK-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i16_26985:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    mulu #26985, %d0
++; M68020-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, 26985
++  ret i16 %r
++}
++
++define i32 @mul_i32_45(i32 %a) nounwind {
++; CHECK-LABEL: mul_i32_45:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    lsl.l #4, %d1
++; CHECK-NEXT:    sub.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    add.l %d0, %d0
++; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i32_45:
++; M68020:       | %bb.0:
++; M68020-NEXT:    moveq #45, %d1
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    muls.l %d1, %d0
++; M68020-NEXT:    rts
++  %r = mul i32 %a, 45
++  ret i32 %r
++}
++
++define i32 @mul_i32_320(i32 %a) nounwind {
++; CHECK-LABEL: mul_i32_320:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l #2, %d0
++; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    lsl.l #6, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i32_320:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    move.l %d0, %d1
++; M68020-NEXT:    lsl.l #6, %d1
++; M68020-NEXT:    lsl.l #8, %d0
++; M68020-NEXT:    add.l %d1, %d0
++; M68020-NEXT:    rts
++  %r = mul i32 %a, 320
++  ret i32 %r
++}
++
++define i32 @mul_i32_16843009(i32 %a) nounwind {
++; CHECK-LABEL: mul_i32_16843009:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    add.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l #8, %d0
++; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i32_16843009:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l #16843009, %d1
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    muls.l %d1, %d0
++; M68020-NEXT:    rts
++  %r = mul i32 %a, 16843009
++  ret i32 %r
++}
++
++define i32 @mul_i32_305419896(i32 %a) nounwind {
++; CHECK-LABEL: mul_i32_305419896:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    mulu #4660, %d1
++; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    swap %d2
++; CHECK-NEXT:    muls #22136, %d2
++; CHECK-NEXT:    add.w %d1, %d2
++; CHECK-NEXT:    move.l %d2, %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    mulu #22136, %d0
++; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: mul_i32_305419896:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l #305419896, %d1
++; M68020-NEXT:    move.l (4,%sp), %d0
++; M68020-NEXT:    muls.l %d1, %d0
++; M68020-NEXT:    rts
++  %r = mul i32 %a, 305419896
++  ret i32 %r
++}
++
++define i32 @word_by_160(i16 %a) nounwind {
++; CHECK-LABEL: word_by_160:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    moveq #0, %d1
++; CHECK-NEXT:    move.w (6,%sp), %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l #2, %d0
++; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    lsl.l #5, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: word_by_160:
++; M68020:       | %bb.0:
++; M68020-NEXT:    moveq #0, %d0
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    move.l %d0, %d1
++; M68020-NEXT:    lsl.l #5, %d1
++; M68020-NEXT:    lsl.l #7, %d0
++; M68020-NEXT:    add.l %d1, %d0
++; M68020-NEXT:    rts
++  %x = zext i16 %a to i32
++  %r = mul i32 %x, 160
++  ret i32 %r
++}
++
++define i32 @word_by_1234(i16 %a) nounwind {
++; CHECK-LABEL: word_by_1234:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    mulu #1234, %d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: word_by_1234:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.l #1234, %d1
++; M68020-NEXT:    moveq #0, %d0
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    muls.l %d1, %d0
++; M68020-NEXT:    rts
++  %x = zext i16 %a to i32
++  %r = mul i32 %x, 1234
++  ret i32 %r
++}
++
++define i16 @size(i16 %a) nounwind optsize {
++; CHECK-LABEL: size:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.w (6,%sp), %d0
++; CHECK-NEXT:    mulu #40, %d0
++; CHECK-NEXT:    | kill: def $wd0 killed $wd0 killed $d0
++; CHECK-NEXT:    rts
++;
++; M68020-LABEL: size:
++; M68020:       | %bb.0:
++; M68020-NEXT:    move.w (6,%sp), %d0
++; M68020-NEXT:    move.w %d0, %d1
++; M68020-NEXT:    lsl.w #3, %d1
++; M68020-NEXT:    lsl.w #5, %d0
++; M68020-NEXT:    add.w %d1, %d0
++; M68020-NEXT:    rts
++  %r = mul i16 %a, 40
++  ret i16 %r
++}
+diff --git a/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll b/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
+index de0a7864f..58cbcab1e 100644
+--- a/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
++++ b/llvm/test/CodeGen/M68k/Arith/sdiv-exact.ll
+@@ -13,7 +13,7 @@ define i32 @test1(i32 %x) {
+ ; CHECK-NEXT:    muls #-15729, %d1
+ ; CHECK-NEXT:    move.l %d0, %d2
+ ; CHECK-NEXT:    swap %d2
+-; CHECK-NEXT:    muls #23593, %d2
++; CHECK-NEXT:    mulu #23593, %d2
+ ; CHECK-NEXT:    add.w %d1, %d2
+ ; CHECK-NEXT:    move.l %d2, %d1
+ ; CHECK-NEXT:    swap %d1
+@@ -30,23 +30,22 @@ define i32 @test2(i32 %x) {
+ ; CHECK-LABEL: test2:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0:
+-; CHECK-NEXT:    move.l %d2, -(%sp)
+-; CHECK-NEXT:    .cfi_def_cfa_offset 8
+-; CHECK-NEXT:    .cfi_offset %d2, -8
+-; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    move.l (4,%sp), %d0
+ ; CHECK-NEXT:    asr.l #3, %d0
+ ; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    muls #-21846, %d1
+-; CHECK-NEXT:    move.l %d0, %d2
+-; CHECK-NEXT:    swap %d2
+-; CHECK-NEXT:    muls #-21845, %d2
+-; CHECK-NEXT:    add.w %d1, %d2
+-; CHECK-NEXT:    move.l %d2, %d1
++; CHECK-NEXT:    neg.l %d1
+ ; CHECK-NEXT:    swap %d1
+ ; CHECK-NEXT:    clr.w %d1
+-; CHECK-NEXT:    mulu #-21845, %d0
++; CHECK-NEXT:    sub.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l #8, %d0
++; CHECK-NEXT:    add.l %d1, %d0
++; CHECK-NEXT:    move.l %d0, %d1
++; CHECK-NEXT:    lsl.l #4, %d1
++; CHECK-NEXT:    add.l %d0, %d1
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l #2, %d0
+ ; CHECK-NEXT:    add.l %d1, %d0
+-; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+   %div = sdiv exact i32 %x, 24
+   ret i32 %div
+diff --git a/llvm/test/CodeGen/M68k/Regression/175472.ll b/llvm/test/CodeGen/M68k/Regression/175472.ll
+index 5b2988375..a5feb57ec 100644
+--- a/llvm/test/CodeGen/M68k/Regression/175472.ll
++++ b/llvm/test/CodeGen/M68k/Regression/175472.ll
+@@ -20,14 +20,13 @@ define i32 @minimized() {
+ ; CHECK-NEXT:    addq.l #8, %sp
+ ; CHECK-NEXT:    .cfi_adjust_cfa_offset -8
+ ; CHECK-NEXT:    move.w %d0, (%a2)
+-; CHECK-NEXT:    move.l (%a2), %d0
+-; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    lsl.l #4, %d1
+-; CHECK-NEXT:    move.l %d0, %d2
+-; CHECK-NEXT:    sub.l %d1, %d2
+-; CHECK-NEXT:    swap %d0
+-; CHECK-NEXT:    clr.w %d0
+-; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    move.l (%a2), %d1
++; CHECK-NEXT:    moveq #12, %d2
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    lsl.l %d2, %d0
++; CHECK-NEXT:    sub.l %d1, %d0
++; CHECK-NEXT:    lsl.l #4, %d0
++; CHECK-NEXT:    add.l %d1, %d0
+ ; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    move.l (%sp)+, %a2
+ ; CHECK-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/late-peephole.ll b/llvm/test/CodeGen/M68k/late-peephole.ll
+index fc438c1c9..5dd9226e5 100644
+--- a/llvm/test/CodeGen/M68k/late-peephole.ll
++++ b/llvm/test/CodeGen/M68k/late-peephole.ll
+@@ -93,11 +93,11 @@ define i32 @repeated_byte(i32 %x) nounwind {
+ ; CHECK:       | %bb.0:
+ ; CHECK-NEXT:    move.l (4,%sp), %d0
+ ; CHECK-NEXT:    move.l %d0, %d1
+-; CHECK-NEXT:    lsl.l #8, %d1
++; CHECK-NEXT:    swap %d1
++; CHECK-NEXT:    clr.w %d1
+ ; CHECK-NEXT:    add.l %d0, %d1
+ ; CHECK-NEXT:    move.l %d1, %d0
+-; CHECK-NEXT:    swap %d0
+-; CHECK-NEXT:    clr.w %d0
++; CHECK-NEXT:    lsl.l #8, %d0
+ ; CHECK-NEXT:    add.l %d1, %d0
+ ; CHECK-NEXT:    rts
+   %r = mul i32 %x, 16843009
+diff --git a/llvm/test/CodeGen/M68k/memory-copy.mir b/llvm/test/CodeGen/M68k/memory-copy.mir
+index 1568349e9..1bb6ff54a 100644
+--- a/llvm/test/CodeGen/M68k/memory-copy.mir
++++ b/llvm/test/CodeGen/M68k/memory-copy.mir
+@@ -68,3 +68,43 @@ body: |
+     $a0 = MOV32rr killed $a1, implicit-def dead $ccr
+     RTS implicit $a0
+ ...
++---
++name: string_copy
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $a0, $a1
++    ; CHECK-LABEL: name: string_copy
++    ; CHECK:      MOV8oo $a1, $a0, implicit-def $ccr, implicit-def $a0, implicit-def $a1
++    ; CHECK-NEXT: $bd0 = SETd8eq implicit killed $ccr
++    $bd1 = MOV8do $a0, implicit-def dead $ccr, implicit-def $a0 :: (load (s8))
++    MOV8od $a1, killed $bd1, implicit-def $ccr, implicit-def $a1 :: (store (s8))
++    $bd0 = SETd8eq implicit killed $ccr
++    RTS implicit $bd0, implicit $a0, implicit $a1
++...
++---
++name: backwards
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $a0, $a1
++    ; CHECK-LABEL: name: backwards
++    ; CHECK:      MOV32ee $a1, $a0, implicit-def dead $ccr, implicit-def $a0, implicit-def $a1
++    ; CHECK-NEXT: RTS
++    $d1 = MOV32re $a0, implicit-def dead $ccr, implicit-def $a0 :: (load (s32))
++    MOV32er $a1, killed $d1, implicit-def dead $ccr, implicit-def $a1 :: (store (s32))
++    RTS implicit $a0, implicit $a1
++...
++---
++name: stepped_address
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $a0
++    ; CHECK-LABEL: name: stepped_address
++    ; CHECK:      $wd1 = MOV16do
++    ; CHECK-NEXT: MOV16pd 4, $a0
++    $wd1 = MOV16do $a0, implicit-def dead $ccr, implicit-def $a0 :: (load (s16))
++    MOV16pd 4, $a0, killed $wd1, implicit-def dead $ccr :: (store (s16))
++    RTS implicit $a0
++...
+diff --git a/llvm/test/CodeGen/M68k/string-copy.ll b/llvm/test/CodeGen/M68k/string-copy.ll
+new file mode 100644
+index 000000000..308d291c3
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/string-copy.ll
+@@ -0,0 +1,57 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; while ((*dst++ = *src++) != 0) ;
++define void @copy(ptr %dst, ptr %src) nounwind {
++; CHECK-LABEL: copy:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (4,%sp), %a1
++; CHECK-NEXT:  .LBB0_1: | %loop
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.b (%a0)+, (%a1)+
++; CHECK-NEXT:    bne .LBB0_1
++; CHECK-NEXT:  | %bb.2: | %exit
++; CHECK-NEXT:    rts
++entry:
++  br label %loop
++loop:
++  %d = phi ptr [ %dst, %entry ], [ %d.next, %loop ]
++  %s = phi ptr [ %src, %entry ], [ %s.next, %loop ]
++  %s.next = getelementptr i8, ptr %s, i32 1
++  %c = load i8, ptr %s
++  %d.next = getelementptr i8, ptr %d, i32 1
++  store i8 %c, ptr %d
++  %end = icmp eq i8 %c, 0
++  br i1 %end, label %exit, label %loop
++exit:
++  ret void
++}
++
++; The caller needs the last value.
++define i16 @last(ptr %dst, ptr %src) nounwind {
++; CHECK-LABEL: last:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    move.l (4,%sp), %a1
++; CHECK-NEXT:  .LBB1_1: | %loop
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.w (%a0)+, %d0
++; CHECK-NEXT:    move.w %d0, (%a1)+
++; CHECK-NEXT:    bpl .LBB1_1
++; CHECK-NEXT:  | %bb.2: | %exit
++; CHECK-NEXT:    rts
++entry:
++  br label %loop
++loop:
++  %d = phi ptr [ %dst, %entry ], [ %d.next, %loop ]
++  %s = phi ptr [ %src, %entry ], [ %s.next, %loop ]
++  %s.next = getelementptr i16, ptr %s, i32 1
++  %c = load i16, ptr %s
++  %d.next = getelementptr i16, ptr %d, i32 1
++  store i16 %c, ptr %d
++  %end = icmp slt i16 %c, 0
++  br i1 %end, label %exit, label %loop
++exit:
++  ret i16 %c
++}
+-- 
+2.53.0
+

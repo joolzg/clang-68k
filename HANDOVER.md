@@ -4,8 +4,11 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 1 January 2027: patches 0001 to 0037 for LLVM 23.1.8, all tests in the
+State of 1 January 2027: patches 0001 to 0038 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
+
+Patch 0038 passes the LLVM and clang tests, `tests/run.sh`, `abi.sh`, the FPU and software floating point tests and the
+games. When it was pushed, GCC's test suites, the random programs and ColdFire were still running with it.
 
 ## Goal
 
@@ -65,10 +68,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler,Transforms/SimplifyCFG}/M68k` | 252 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler,Transforms/SimplifyCFG}/M68k` | 254 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 350 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 72 pass |
+| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 360 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 76 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
 | Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
@@ -210,7 +213,7 @@ Newer sources give other numbers, with the same compiler too.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
-   Doom for the ST is a better test of this than the games. 128 pictures take 334.5 million cycles with clang and
+   Doom for the ST is a better test of this than the games. 128 pictures take 334.2 million cycles with clang and
    325.8 million with gcc (413.2 million before patch 0033). The harness is in `local/doom/`, which is not in git:
    `all.sh` measures Doom, zlib and CoreMark, `h/prof.py` compares cycles for each function and `h/lines.py` for
    each source line. What costs most compared with gcc, in million cycles:
@@ -225,19 +228,9 @@ Newer sources give other numbers, with the same compiler too.
    - LLVM's optimizer makes selects from branches. `getCmpSelInstrCost` in `M68kTargetTransformInfo.h` tells it that they
      are slow, and `foldTwoEntryPHINode` in `SimplifyCFG.cpp` uses that. This costs Galaga 0.3% and helps the others.
    - zlib: `longest_match` 13.7, `deflate_slow` 3.5, `slide_hash` 2.5. CoreMark: the matrix functions.
-   - **Planned (multiplication by a constant):** for (2^a + 2^b) clang shifts the value twice, `x*160` = `(x<<5) + (x<<7)`.
-     Adding first and shifting once is faster on the 68000, which needs 2 cycles for each bit: `((x<<2) + x) << 5`. By the
-     tables for words, without loading `x`: `x*40` 36 -> 28 cycles, `x*48` 38 -> 26, `x*80` 40 -> 30, `x*160` 44 -> 32,
-     `x*320` 48 -> 34. See `decomposeMulByConstant` in `M68kISelLowering.cpp`; check long values as well, and (2^a - 2^b).
-     At -Os use `muls.w` where it is shorter.
-     The compiler has no cost for a multiplication, only a rule: shifts for constants with two terms, `muls` for all
-     others. On the 68000 and 68010, give it the real cost. On the 68000 `mulu.w` and `muls.w` take 38 + 2n cycles, and
-     4 more for `#constant`. For `mulu` n is the number of 1 bits in the source, for `muls` the number of changes between
-     0 and 1 in the source with a 0 added on the right. With that:
-     - Take the cheaper of `mulu` and `muls` if only the low 16 bits are used: `x*100` 48 instead of 50 cycles with
-       `mulu`, but `x*255` 46 instead of 58 with `muls`. Now it is always `muls`.
-     - Use shifts for constants with three terms as well where they are faster: `x*100` takes about 36 to 40 cycles.
-     The 68020 and later multiply much faster and shift by any count in the same time: they need their own numbers.
+   - Multiplication by a constant: `MulByConstant` in `M68kISelLowering.cpp` searches for the cheapest shifts and additions
+     on the 68000 and 68010 and compares them with `mulu`, `muls` (38 + 2n cycles) and the long sequence. The 68020 and
+     later still use LLVM's rule with two shifts; they shift by any count in the same time and need their own numbers.
    - A `switch` whose cases are a linear function, and whose `default` has the value of the next case (0 -> 0, 1 -> 40,
      2 -> 80, default 0), subtracts 1 from the index and adds 40 to the result. Both are not needed.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
