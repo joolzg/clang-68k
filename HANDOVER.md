@@ -225,6 +225,21 @@ Newer sources give other numbers, with the same compiler too.
    - LLVM's optimizer makes selects from branches. `getCmpSelInstrCost` in `M68kTargetTransformInfo.h` tells it that they
      are slow, and `foldTwoEntryPHINode` in `SimplifyCFG.cpp` uses that. This costs Galaga 0.3% and helps the others.
    - zlib: `longest_match` 13.7, `deflate_slow` 3.5, `slide_hash` 2.5. CoreMark: the matrix functions.
+   - **Planned (multiplication by a constant):** for (2^a + 2^b) clang shifts the value twice, `x*160` = `(x<<5) + (x<<7)`.
+     Adding first and shifting once is faster on the 68000, which needs 2 cycles for each bit: `((x<<2) + x) << 5`. By the
+     tables for words, without loading `x`: `x*40` 36 -> 28 cycles, `x*48` 38 -> 26, `x*80` 40 -> 30, `x*160` 44 -> 32,
+     `x*320` 48 -> 34. See `decomposeMulByConstant` in `M68kISelLowering.cpp`; check long values as well, and (2^a - 2^b).
+     At -Os use `muls.w` where it is shorter.
+     The compiler has no cost for a multiplication, only a rule: shifts for constants with two terms, `muls` for all
+     others. On the 68000 and 68010, give it the real cost. On the 68000 `mulu.w` and `muls.w` take 38 + 2n cycles, and
+     4 more for `#constant`. For `mulu` n is the number of 1 bits in the source, for `muls` the number of changes between
+     0 and 1 in the source with a 0 added on the right. With that:
+     - Take the cheaper of `mulu` and `muls` if only the low 16 bits are used: `x*100` 48 instead of 50 cycles with
+       `mulu`, but `x*255` 46 instead of 58 with `muls`. Now it is always `muls`.
+     - Use shifts for constants with three terms as well where they are faster: `x*100` takes about 36 to 40 cycles.
+     The 68020 and later multiply much faster and shift by any count in the same time: they need their own numbers.
+   - A `switch` whose cases are a linear function, and whose `default` has the value of the next case (0 -> 0, 1 -> 40,
+     2 -> 80, default 0), subtracts 1 from the index and adds 40 to the result. Both are not needed.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
      from the same value, so that `move.l` would set them again; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
      (zlib is 12% to 21% slower than with gcc).
