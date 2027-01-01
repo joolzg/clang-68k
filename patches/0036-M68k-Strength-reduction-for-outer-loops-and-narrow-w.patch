@@ -1,0 +1,412 @@
+From 8812cec2cb4afefe841c2224907693223fc483f2 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 01:56:35 +0100
+Subject: [PATCH] [M68k] Strength reduction for outer loops, and narrow writes
+ of bit-fields
+
+- Loop strength reduction also works on loops that contain other loops. LLVM
+  skips them, so an address like a[i] in such a loop was calculated again with
+  an index each time. A loop that ends with two conditions, "a && --n", keeps
+  its counter. Both only on M68k.
+- Setting a bit-field reads and writes only the byte or word that it is in, also
+  if the value is a part of a larger one.
+- At -Os long multiplications on the 68000 call the library, as it was meant:
+  LLVM made its own long sequence since patch 0033.
+- Jump tables only from five cases on.
+---
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     | 80 ++++++++++++++++++-
+ .../Transforms/Scalar/LoopStrengthReduce.cpp  | 42 ++++++++--
+ llvm/test/CodeGen/M68k/multiply-size.ll       | 21 +++++
+ llvm/test/CodeGen/M68k/narrow-bitfield.ll     | 62 ++++++++++++++
+ llvm/test/CodeGen/M68k/outer-loops.ll         | 73 +++++++++++++++++
+ 5 files changed, 270 insertions(+), 8 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/multiply-size.ll
+ create mode 100644 llvm/test/CodeGen/M68k/narrow-bitfield.ll
+ create mode 100644 llvm/test/CodeGen/M68k/outer-loops.ll
+
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 56fe363e6..981b5ea9b 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -49,6 +49,9 @@ STATISTIC(NumTailCalls, "Number of tail calls");
+ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+                                        const M68kSubtarget &STI)
+     : TargetLowering(TM, STI), Subtarget(STI), TM(TM) {
++  // A jump through a table takes as long as about four comparisons.
++  setMinimumJumpTableEntries(5);
++
+ 
+   MVT PtrVT = MVT::i32;
+ 
+@@ -2573,11 +2576,14 @@ SDValue M68kTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
+ /// The 68000 and 68010 multiply only 16 by 16 bits. The library function does the
+ /// same as this, but the call costs more than the multiplications.
+ SDValue M68kTargetLowering::LowerMUL32(SDValue Op, SelectionDAG &DAG) const {
+-  if (DAG.shouldOptForSize())
+-    return SDValue(); // Call the library.
+-
+   SDLoc DL(Op);
+   SDValue A = Op.getOperand(0), B = Op.getOperand(1);
++  // Without a result here LLVM would make its own, larger sequence.
++  if (DAG.shouldOptForSize())
++    return makeLibCall(DAG, RTLIB::MUL_I32, MVT::i32, {A, B},
++                       MakeLibCallOptions(), DL)
++        .first;
++
+   auto IsWord = [&](SDValue V) {
+     return DAG.computeKnownBits(V).countMinLeadingZeros() >= 16;
+   };
+@@ -4821,6 +4827,72 @@ static SDValue combineLOAD(SDNode *N, SelectionDAG &DAG,
+   return DCI.CombineTo(N, Value, Chain);
+ }
+ 
++/// Change only one byte or word in memory if a bit-field in a larger value is
++/// set: (store (or (and (load p), Mask), Bits), p). LLVM does this only for a
++/// single AND or OR, and if whole bytes are replaced.
++static SDValue narrowInsert(StoreSDNode *Store, SelectionDAG &DAG,
++                            const M68kSubtarget &Subtarget) {
++  SDValue Or = Store->getValue();
++  EVT VT = Or.getValueType();
++  if (Subtarget.isColdFire() || (VT != MVT::i16 && VT != MVT::i32) ||
++      !ISD::isNormalStore(Store) || !Store->isSimple() ||
++      Or.getOpcode() != ISD::OR || !Or.hasOneUse())
++    return SDValue();
++  for (unsigned I : {0, 1}) {
++    SDValue And = Or.getOperand(I), Bits = Or.getOperand(1 - I);
++    if (And.getOpcode() != ISD::AND || !And.hasOneUse())
++      continue;
++    auto *Mask = dyn_cast<ConstantSDNode>(And.getOperand(1));
++    auto *Load = dyn_cast<LoadSDNode>(And.getOperand(0));
++    if (!Mask || !Load || !ISD::isNormalLoad(Load) || !Load->isSimple() ||
++        !And.getOperand(0).hasOneUse() ||
++        Load->getBasePtr() != Store->getBasePtr() ||
++        Load->getAddressSpace() != Store->getAddressSpace() ||
++        !Store->getChain().reachesChainWithoutSideEffects(SDValue(Load, 1)))
++      continue;
++    // All bits that can change
++    APInt Changed =
++        ~Mask->getAPIntValue() | ~DAG.computeKnownBits(Bits).Zero;
++    if (Changed.isZero())
++      continue;
++    unsigned Size = VT.getSizeInBits();
++    for (MVT Part : {MVT::i8, MVT::i16}) {
++      unsigned PartSize = Part.getSizeInBits();
++      unsigned Shift = alignDown(Changed.countr_zero(), PartSize);
++      if (PartSize >= Size || Changed.getActiveBits() > Shift + PartSize)
++        continue;
++      unsigned Offset = (Size - PartSize - Shift) / 8;
++      Align Alignment = commonAlignment(Store->getAlign(), Offset);
++      if (Part == MVT::i16 && Alignment < Align(2) && !Subtarget.atLeastM68020())
++        continue;
++      SDLoc DL(Store);
++      auto GetPart = [&](SDValue V) {
++        if (Shift)
++          V = DAG.getNode(ISD::SRL, DL, VT, V,
++                          DAG.getShiftAmountConstant(Shift, VT, DL));
++        return DAG.getNode(ISD::TRUNCATE, DL, Part, V);
++      };
++      SDValue Ptr = DAG.getObjectPtrOffset(DL, Store->getBasePtr(),
++                                           TypeSize::getFixed(Offset));
++      SDValue New = DAG.getLoad(
++          Part, DL, Load->getChain(), Ptr,
++          Load->getPointerInfo().getWithOffset(Offset),
++          commonAlignment(Load->getAlign(), Offset),
++          Load->getMemOperand()->getFlags(), Load->getAAInfo());
++      DAG.ReplaceAllUsesOfValueWith(SDValue(Load, 1), New.getValue(1));
++      SDValue Value = DAG.getNode(
++          ISD::OR, DL, Part,
++          DAG.getNode(ISD::AND, DL, Part, New, GetPart(And.getOperand(1))),
++          GetPart(Bits));
++      return DAG.getStore(Store->getChain(), DL, Value, Ptr,
++                          Store->getPointerInfo().getWithOffset(Offset),
++                          Alignment, Store->getMemOperand()->getFlags(),
++                          Store->getAAInfo());
++    }
++  }
++  return SDValue();
++}
++
+ static SDValue combineSTORE(SDNode *N, SelectionDAG &DAG,
+                             const M68kSubtarget &Subtarget) {
+   auto *Store = cast<StoreSDNode>(N);
+@@ -4851,6 +4923,8 @@ static SDValue combineSTORE(SDNode *N, SelectionDAG &DAG,
+         DAG.getConstant(Bits.extractBits(32, 0), DL, MVT::i32)};
+     return StoreParts(DL, Store->getChain(), Parts);
+   }
++  if (SDValue V = narrowInsert(Store, DAG, Subtarget))
++    return V;
+   auto *Load = dyn_cast<LoadSDNode>(Value);
+   if (VT == MVT::f64 && Subtarget.atLeastM68881() && Load &&
+       ISD::isNormalLoad(Load) && ISD::isNormalStore(Store) && Load->isSimple() &&
+diff --git a/llvm/lib/Transforms/Scalar/LoopStrengthReduce.cpp b/llvm/lib/Transforms/Scalar/LoopStrengthReduce.cpp
+index 7a02f2f63..d24cf525a 100644
+--- a/llvm/lib/Transforms/Scalar/LoopStrengthReduce.cpp
++++ b/llvm/lib/Transforms/Scalar/LoopStrengthReduce.cpp
+@@ -95,6 +95,7 @@
+ #include "llvm/IR/IntrinsicInst.h"
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/Operator.h"
++#include "llvm/IR/PatternMatch.h"
+ #include "llvm/IR/Type.h"
+ #include "llvm/IR/Use.h"
+ #include "llvm/IR/User.h"
+@@ -109,6 +110,7 @@
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/raw_ostream.h"
++#include "llvm/TargetParser/Triple.h"
+ #include "llvm/Transforms/Scalar.h"
+ #include "llvm/Transforms/Utils.h"
+ #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+@@ -144,6 +146,20 @@ static const unsigned MaxIVUsers = 200;
+ static const unsigned MaxSCEVSalvageExpressionSize = 64;
+ 
+ // Cleanup congruent phis after LSR phi expansion.
++static cl::opt<cl::boolOrDefault> EnableOuterLoops(
++    "lsr-outer-loops", cl::Hidden,
++    cl::desc("Strength-reduce loops that contain other loops, too (default: "
++             "only on M68k)"));
++
++/// The model is made for innermost loops. M68k gains from it in all loops: an
++/// index needs several slow instructions there, a step of a pointer only one.
++static bool reducesOuterLoops(const Loop *L) {
++  if (EnableOuterLoops != cl::boolOrDefault::BOU_UNSET)
++    return EnableOuterLoops == cl::boolOrDefault::BOU_TRUE;
++  return L->getHeader()->getModule()->getTargetTriple().getArch() ==
++         Triple::m68k;
++}
++
+ static cl::opt<bool> EnablePhiElim(
+   "enable-lsr-phielim", cl::Hidden, cl::init(true),
+   cl::desc("Enable LSR phi elimination"));
+@@ -2695,13 +2711,29 @@ LSRInstance::OptimizeLoopTermCond() {
+     auto *Extract = dyn_cast_or_null<ExtractElementInst>(Cond);
+     if (Extract)
+       Cond = dyn_cast<Instruction>(Extract->getVectorOperand());
+-    // FIXME: We could do more here, like handling logical operations where one
+-    // side is a cmp that uses an induction variable.
+     if (!Cond)
+       continue;
+ 
+     // Search IVUsesByStride to find Cond's IVUse if there is one.
+     IVStrideUse *CondUse = nullptr;
++    // If the loop ends with two conditions, such as "a && --n", one of them can
++    // be a comparison that uses an induction variable.
++    Instruction *EndOfCond = TermBr;
++    Value *LHS, *RHS;
++    using namespace PatternMatch;
++    if (reducesOuterLoops(L) && Cond->hasOneUse() &&
++        Cond->getParent() == ExitingBlock &&
++        (match(Cond, m_LogicalAnd(m_Value(LHS), m_Value(RHS))) ||
++         match(Cond, m_LogicalOr(m_Value(LHS), m_Value(RHS)))))
++      for (Value *Side : {RHS, LHS}) {
++        auto *Cmp = dyn_cast<ICmpInst>(Side);
++        if (Cmp && Cmp->hasOneUse() && Cmp->getParent() == ExitingBlock &&
++            FindIVUserForCond(Cmp, CondUse)) {
++          EndOfCond = Cond;
++          Cond = Cmp;
++          break;
++        }
++      }
+     if (!FindIVUserForCond(Cond, CondUse))
+       continue;
+ 
+@@ -2777,10 +2809,10 @@ LSRInstance::OptimizeLoopTermCond() {
+     // It's possible for the setcc instruction to be anywhere in the loop, and
+     // possible for it to have multiple users.  If it is not immediately before
+     // the exiting block branch, move it.
+-    if (isa_and_nonnull<CmpInst>(Cond) && Cond->getNextNode() != TermBr &&
++    if (isa_and_nonnull<CmpInst>(Cond) && Cond->getNextNode() != EndOfCond &&
+         !Extract) {
+       if (Cond->hasOneUse()) {
+-        Cond->moveBefore(TermBr->getIterator());
++        Cond->moveBefore(EndOfCond->getIterator());
+       } else {
+         // Clone the terminating condition and insert into the loopend.
+         Instruction *OldCond = Cond;
+@@ -6371,7 +6403,7 @@ LSRInstance::LSRInstance(Loop *L, IVUsers &IU, ScalarEvolution &SE,
+   if (IU.empty()) return;
+ 
+   // Skip nested loops until we can model them better with formulae.
+-  if (!L->isInnermost()) {
++  if (!L->isInnermost() && !reducesOuterLoops(L)) {
+     LLVM_DEBUG(dbgs() << "LSR skipping outer loop " << *L << "\n");
+     return;
+   }
+diff --git a/llvm/test/CodeGen/M68k/multiply-size.ll b/llvm/test/CodeGen/M68k/multiply-size.ll
+new file mode 100644
+index 000000000..c0d494e88
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/multiply-size.ll
+@@ -0,0 +1,21 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 | FileCheck %s
++
++; A call is shorter than three multiplications.
++
++; CHECK-LABEL: small:
++; CHECK:     jsr __mulsi3
++; CHECK-NOT: mul
++; CHECK:     rts
++define i32 @small(i32 %a, i32 %b) optsize {
++  %m = mul i32 %a, %b
++  ret i32 %m
++}
++
++; CHECK-LABEL: fast:
++; CHECK-NOT: __mulsi3
++; CHECK:     mulu
++; CHECK:     rts
++define i32 @fast(i32 %a, i32 %b) {
++  %m = mul i32 %a, %b
++  ret i32 %m
++}
+diff --git a/llvm/test/CodeGen/M68k/narrow-bitfield.ll b/llvm/test/CodeGen/M68k/narrow-bitfield.ll
+new file mode 100644
+index 000000000..5bfdd2e8e
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/narrow-bitfield.ll
+@@ -0,0 +1,62 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -verify-machineinstrs \
++; RUN:   | FileCheck %s
++
++; Only the byte or word of a bit-field is read and written.
++
++; CHECK-LABEL: byte:
++; CHECK:      and.b (3,%a0), %d0
++; CHECK-NEXT: or.b #64, %d0
++; CHECK-NEXT: move.b %d0, (3,%a0)
++define void @byte(ptr %p) {
++  %v = load i32, ptr %p, align 2
++  %a = and i32 %v, -241
++  %o = or i32 %a, 64
++  store i32 %o, ptr %p, align 2
++  ret void
++}
++
++; CHECK-LABEL: word:
++; CHECK:      and.w (%a0), %d0
++; CHECK-NOT:  .l
++; CHECK:      move.w %d0, (%a0)
++define void @word(ptr %p) {
++  %v = load i32, ptr %p, align 2
++  %a = and i32 %v, 4027580415
++  %o = or i32 %a, 90177536
++  store i32 %o, ptr %p, align 2
++  ret void
++}
++
++; A word must not be at an odd address, and a volatile access keeps its size.
++; CHECK-LABEL: across:
++; CHECK:      move.l %{{[ad][0-7]}}, (%a0)
++define void @across(ptr %p) {
++  %v = load i32, ptr %p, align 2
++  %a = and i32 %v, 4293918975
++  %b = and i32 %a, 4294934527
++  %o = or i32 %b, 32768
++  store i32 %o, ptr %p, align 2
++  ret void
++}
++
++; CHECK-LABEL: keep_volatile:
++; CHECK:      move.l %{{[ad][0-7]}}, (%a0)
++define void @keep_volatile(ptr %p) {
++  %v = load volatile i32, ptr %p, align 2
++  %a = and i32 %v, -241
++  %o = or i32 %a, 64
++  store volatile i32 %o, ptr %p, align 2
++  ret void
++}
++
++; The memory can change between the load and the store.
++; CHECK-LABEL: store_between:
++; CHECK:      move.l %{{[ad][0-7]}}, (%a0)
++define void @store_between(ptr %p, ptr %q) {
++  %v = load i32, ptr %p, align 2
++  store i8 1, ptr %q
++  %a = and i32 %v, -241
++  %o = or i32 %a, 64
++  store i32 %o, ptr %p, align 2
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/outer-loops.ll b/llvm/test/CodeGen/M68k/outer-loops.ll
+new file mode 100644
+index 000000000..a00d8c6af
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/outer-loops.ll
+@@ -0,0 +1,73 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 -code-model=large \
++; RUN:   -relocation-model=static | FileCheck %s
++
++declare void @use(i32)
++
++; The outer loop steps a pointer through %a and does not calculate the address of
++; %a[%i] with an index.
++
++; CHECK-LABEL: sums:
++; CHECK-NOT: lsl.l #2
++; CHECK:     (%a{{[0-6]}})+
++; CHECK-NOT: lsl.l #2
++; CHECK:     rts
++define void @sums(ptr %a, i16 %n) {
++entry:
++  br label %outer
++outer:
++  %i = phi i16 [ 0, %entry ], [ %i1, %outer.end ]
++  %ix = zext i16 %i to i32
++  %p = getelementptr i32, ptr %a, i32 %ix
++  %first = load ptr, ptr %p, align 2
++  br label %inner
++inner:
++  %q = phi ptr [ %first, %outer ], [ %q1, %inner ]
++  %s = phi i32 [ 0, %outer ], [ %s1, %inner ]
++  %v = load i8, ptr %q
++  %vx = zext i8 %v to i32
++  %s1 = add i32 %s, %vx
++  %q1 = getelementptr i8, ptr %q, i32 1
++  %z = icmp eq i8 %v, 0
++  br i1 %z, label %outer.end, label %inner
++outer.end:
++  call void @use(i32 %s1)
++  %i1 = add nuw i16 %i, 1
++  %e = icmp eq i16 %i1, %n
++  br i1 %e, label %exit, label %outer
++exit:
++  ret void
++}
++
++; The counter of a loop that ends with two conditions needs only SUBQ and BNE.
++
++; CHECK-LABEL: chain:
++; CHECK:      subq.l #1, [[N:%d[0-7]]]
++; CHECK-NEXT: bne
++; CHECK-NOT:  tst.l
++; CHECK:      rts
++define i32 @chain(ptr %prev, i32 %cur, i32 %limit, i32 %n) {
++entry:
++  br label %loop
++loop:
++  %c = phi i32 [ %cur, %entry ], [ %next, %latch ]
++  %left = phi i32 [ %n, %entry ], [ %dec, %latch ]
++  br label %inner
++inner:
++  %k = phi i32 [ %c, %loop ], [ %k1, %inner ]
++  %b = getelementptr i8, ptr %prev, i32 %k
++  %bv = load i8, ptr %b
++  %k1 = add i32 %k, 1
++  %bz = icmp eq i8 %bv, 0
++  br i1 %bz, label %latch, label %inner
++latch:
++  %p = getelementptr i16, ptr %prev, i32 %c
++  %w = load i16, ptr %p, align 2
++  %next = zext i16 %w to i32
++  %low = icmp uge i32 %limit, %next
++  %dec = add i32 %left, -1
++  %done = icmp eq i32 %dec, 0
++  %stop = select i1 %low, i1 true, i1 %done
++  br i1 %stop, label %exit, label %loop
++exit:
++  ret i32 %c
++}
+-- 
+2.53.0
+

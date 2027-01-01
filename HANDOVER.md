@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 1 January 2027: patches 0001 to 0035 for LLVM 23.1.8, all tests in the
+State of 1 January 2027: patches 0001 to 0036 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -62,10 +62,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 246 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 249 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 330 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 64 pass |
+| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 340 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 68 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
 | Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
@@ -156,6 +156,11 @@ Newer sources give other numbers, with the same compiler too.
 - **Shifts by a constant.** They are expanded in `PreprocessISelDAG`, not in a DAG combine: LLVM's own combines turn
   the rotation back into a shift, and the compiler then never ends. Give every compiler run a `timeout` when you
   change this.
+- **No result from a custom lowering.** An empty `SDValue` does not mean "call the library": LLVM then makes its own
+  sequence if it can. Use `makeLibCall`, as `LowerMUL32` does at -Os.
+- **Loop strength reduction.** `reducesOuterLoops` in `LoopStrengthReduce.cpp` turns it on for outer loops, only for
+  M68k; `-mllvm -lsr-outer-loops=false` turns it off. The cost model is made for innermost loops, so check zlib's
+  `longest_match` after a change: its counter once cost 5%.
 - **Known zeros.** `removeClears` in `M68kPeephole.cpp` follows over all blocks which upper bits are zero. A new
   instruction that writes a part of a register must be right in `getWrittenBits`.
 - **`asm` in tests.** An `asm` that reads or writes memory through a pointer needs "memory" in its clobbers, or the
@@ -202,23 +207,21 @@ Newer sources give other numbers, with the same compiler too.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
-   Doom for the ST is a better test of this than the games. 128 pictures take 339.8 million cycles with clang and
+   Doom for the ST is a better test of this than the games. 128 pictures take 338.4 million cycles with clang and
    325.8 million with gcc (413.2 million before patch 0033). The harness is in `local/doom/`, which is not in git:
    `all.sh` measures Doom, zlib and CoreMark, `h/prof.py` compares cycles for each function and `h/lines.py` for
    each source line. What costs most compared with gcc, in million cycles:
-   - `V_DrawPatchNotScaled` 3.6. LLVM's loop strength reduction skips every loop that contains another one
-     (`isInnermost` in `LoopStrengthReduce.cpp`), so `columnofs[col]` is calculated again for each column. gcc steps
-     a pointer and counts down. **Next step:** allow such loops for M68k, and measure all programs.
+   - `V_DrawPatchNotScaled` 2.9. In the outer loop clang reads two values from the stack for every column
+     and exchanges registers twice with `exg`; and it uses a jump table where gcc compares.
    - `R_RenderPlayerView` with `R_Subsector` 3.5, `R_DrawColumnSprite` 1.4, `R_DrawMaskedColumn` 1.0, `memchr` 1.0,
-     `R_DrawColumnFlat` 0.7, `Z_ChangeTagToCache` with `Z_ChangeTagToStatic` 0.7.
+     `R_DrawColumnFlat` 0.7, `R_DrawFuzzColumn` 0.6, `P_MobjThinker` 0.6. **Next step:** `memchr`, a loop with two
+     exits. gcc uses `cmp.b (%a1)+,%d1` and `dbeq`.
    - zlib: `longest_match` 13.1, `deflate_slow` 3.7, `slide_hash` 3.1. CoreMark: the matrix functions.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
      from the same value, so that `move.l` would set them again; `cmp.b (%a1)+`; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
      (zlib is 12% to 21% slower than with gcc).
    `settings` in `g_game.c` of this version of Doom needs a starting value (`= { 0 }`): it is used without one, and clang
    then turns the messages off. That is a mistake in Doom, not in the compiler.
-   Size at -Os on the 68000: patches 0033 to 0035 made `20040709-1`, `-2` and `-3` of GCC's suite, which use bit-fields, 20%
-   larger. Not investigated; they cause most of the loss from 6.8% to 5.9% compared with gcc.
 5. **Disassembler.** `llvm-objdump` prints `<unknown>` for some instructions that the
    compiler uses, such as `clr`, `tst`, `addq` and `pea` with an absolute address.
 6. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
