@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 31 December 2026: patches 0001 to 0033 for LLVM 23.1.8, all tests in the
+State of 1 January 2027: patches 0001 to 0035 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -62,10 +62,10 @@ not installed.
 
 | Check | Command | Expected |
 |---|---|---|
-| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 240 pass |
+| LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler}/M68k` | 246 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
-| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 320 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 60 pass |
+| Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 330 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 64 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
 | Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
@@ -129,6 +129,8 @@ Newer sources give other numbers, with the same compiler too.
 - **QEMU can be wrong.** QEMU 10.2.1 miscalculates some blocks with `extb.l`, `smi`, `lsr.l` and `cmp.b` on the 68020 and
   later, also in code from gcc. If a result is wrong, try `qemu-m68k -one-insn-per-tb` before you look for a mistake in the
   compiler. `tests/random-int.py` always uses it.
+- `tests/random-int.py` compiles with `-verify-machineinstrs`, so it also finds wrong code that does not change the
+  result of the program. The bug of patch 0035 passed all other tests: only 1 of 2000 random programs showed it.
 - **Global register variables.** `isReservedByUser` in `M68kRegisterInfo.cpp` looks for them in the module. Functions
   must not save and restore these registers.
 - **ColdFire.** It is a subset of the 68020, but `atLeastM68010()` and `atLeastM68020()` are false for it. Ask for
@@ -141,6 +143,8 @@ Newer sources give other numbers, with the same compiler too.
   writes `%b1` or `%w1` while the rest is needed has the operand `implicit $d1`; keep it when an instruction is
   moved, copied or changed, and never replace such an instruction by one that writes 32 bits. X86 has artificial
   registers for the upper bits; the same for M68k would be the thorough solution.
+- **Jump tables.** `BR_JT16` and `BR_JT32` stay one instruction until `emitJumpTable` in `M68kAsmPrinter.cpp`, because
+  the table must be near the jump. `isLargeFunction` decides about 32-bit offsets, from an upper limit for the size.
 - **Shifts by a constant.** They are expanded in `PreprocessISelDAG`, not in a DAG combine: LLVM's own combines turn
   the rotation back into a shift, and the compiler then never ends. Give every compiler run a `timeout` when you
   change this.
@@ -190,14 +194,15 @@ Newer sources give other numbers, with the same compiler too.
 3. **`long double`** has 8 bytes instead of gcc's 12.
 4. **Speed of the games.** What is left is spread over many functions. `main` and
    `cpu1_interrupt` in Galaga and `UpdateScreenObjects` in Phoenix differ most from gcc.
-   Doom for the ST is a better test of this than the games. 128 pictures take 345.0 million cycles with clang and
+   Doom for the ST is a better test of this than the games. 128 pictures take 339.8 million cycles with clang and
    325.8 million with gcc (413.2 million before patch 0033). The harness is in `local/doom/`, which is not in git:
    `all.sh` measures Doom, zlib and CoreMark, `h/prof.py` compares cycles for each function and `h/lines.py` for
    each source line. What costs most compared with gcc, in million cycles:
-   - `V_DrawPatchNotScaled` 5.7: too few registers, and a jump table for 4 cases where gcc compares.
+   - `V_DrawPatchNotScaled`: too few registers.
    - `R_RenderPlayerView` with `R_Subsector` 3.8, `R_DrawColumnSprite` 2.0, `R_DrawColumnFlat` 1.1,
      `R_DrawMaskedColumn` 1.0.
-   - Ideas: jump tables only from 5 cases, memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
+   - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
+     from the same value, so that `move.l` would set them again; `cmp.b (%a1)+`; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
      (zlib is 13% to 21% slower than with gcc).
    `settings` in `g_game.c` of this version of Doom needs a starting value (`= { 0 }`): it is used without one, and clang
    then turns the messages off. That is a mistake in Doom, not in the compiler.

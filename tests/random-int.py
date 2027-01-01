@@ -130,7 +130,7 @@ def main():
             ref = run(HOSTCC, '-w', '-O1', '-fwrapv', '-fsigned-char', src, '-o', f'{tmp}/g')
             if ref.returncode: sys.exit(f'seed {seed}: host compiler fails: {ref.stderr[:300]}')
             res = run(BIN + '/clang', '--target=m68k-linux-gnu', *common, opt, '-fno-pic', '-Xclang',
-                      '-mcmodel=large', '-c', src, '-o', f'{tmp}/c.o')
+                      '-mcmodel=large', '-mllvm', '-verify-machineinstrs', '-c', src, '-o', f'{tmp}/c.o')
             why = ''
             if res.returncode: why = 'compiler: ' + res.stderr[:200]
             else:

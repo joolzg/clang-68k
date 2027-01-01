@@ -82,16 +82,16 @@ in Hatari (1 MB ST, TOS 1.04).
 
 | | gcc | clang | |
 |---|---|---|---|
-| Phoenix, C code only (bytes) | 27424 | 21386 | -22.0% |
-| Galaga, C code only (bytes) | 64328 | 51612 | -19.8% |
-| Phoenix, code and constants (bytes) | 74548 | 68836 | -7.7% |
-| Galaga, code and constants (bytes) | 106728 | 94832 | -11.1% |
-| Phoenix, cycles per frame without key presses | 56340 | 56946 | +1.1% |
-| Galaga, cycles per frame without key presses | 116570 | 115999 | -0.5% |
-| Phoenix, cycles per frame, whole run with key presses | 86151 | 89276 | +3.6% |
-| Galaga, cycles per frame, whole run with key presses | 162820 | 166075 | +2.0% |
-| Doom for the ST, 128 pictures, million cycles | 325.8 | 345.0 | +5.9% |
-| CoreMark, 10 iterations, million cycles | 27.4 | 30.9 | +12.7% |
+| Phoenix, C code only (bytes) | 27424 | 21540 | -21.5% |
+| Galaga, C code only (bytes) | 64328 | 52092 | -19.0% |
+| Phoenix, code and constants (bytes) | 74548 | 68620 | -8.0% |
+| Galaga, code and constants (bytes) | 106728 | 94276 | -11.7% |
+| Phoenix, cycles per frame without key presses | 56340 | 56941 | +1.1% |
+| Galaga, cycles per frame without key presses | 116570 | 115950 | -0.5% |
+| Phoenix, cycles per frame, whole run with key presses | 86151 | 89238 | +3.6% |
+| Galaga, cycles per frame, whole run with key presses | 162820 | 165923 | +1.9% |
+| Doom for the ST, 128 pictures, million cycles | 325.8 | 339.8 | +4.3% |
+| CoreMark, 10 iterations, million cycles | 27.4 | 30.8 | +12.2% |
 
 Cycles include the assembly code, which is the same in both builds. The rows without
 key presses leave out the first 150 frames. Loops use `dbra`, `(a0)+` and `-(a0)`
@@ -157,17 +157,19 @@ for calls in loops.
 
 | 0032 | **Wrong results** on all CPUs: `asm` statements change the condition codes, as in gcc, but the compiler used a comparison from before the statement after it. "cc" in the list of clobbers was ignored. Doom for the ST drew wrong pictures |
 | 0033 | Slow code on the 68000: every long multiplication called the library, constant shifts were never replaced by `swap` or `add.l`, spilled values were always loaded first, registers were cleared twice, and instructions were ordered for a pipeline that these CPUs do not have. Faster division in the library. Also a possible crash with arguments over 30000 bytes, "Incomplete scavenging after 2nd pass", which was seen only with these changes |
+| 0034 | Slow `switch`: jump tables had 32-bit addresses; now 16-bit offsets behind the jump, as with gcc. Values were loaded before a comparison instead of compared in memory. The assembler cut off a difference of two labels that does not fit in `.short`, without a message |
+| 0035 | Wrong results, since patch 0033 (commit `fe7d478`): when a 16-bit variable on the stack was extended to 32 bits in an address register, the compiler wrote `ext.l %a5`, which does not exist, and the CPU executed `ext.l %d5`. Found on the 68000 and on the 68020 to 68060; ColdFire is not affected. **Update and recompile if you used `fe7d478`.** The compiler now stops with an error if an instruction gets the wrong kind of register. Also, a register could be marked as free while it was still needed, after a comparison was moved; no program with wrong results is known |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0033 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0035 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 240 of 240 pass. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 246 of 246 pass. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 320 of 320 pass. One of them
+  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 330 of 330 pass. One of them
   tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
@@ -178,7 +180,7 @@ been submitted upstream.
   GNU as accepts the `-S` output of the GCC programs below for the 68000
   in the small and in the large code model.
 - `tests/m68000/abi.sh`, calls between files from gcc and clang, branches over more
-  than 32 KB, accesses to globals, loops, combined words, shifts, division and interrupt handlers on the 68000: 60 of 60 pass.
+  than 32 KB, accesses to globals, loops, combined words, shifts, division, jump tables and interrupt handlers on the 68000: 64 of 64 pass.
 - Software floating point against a PC, `tests/softfloat.sh`, on a 68000 and a 68020: 8 of 8 pass.
 - The FPU, `tests/fpu.sh`, on a 68020, 68030, 68040 and 68060: every kind of operation with random numbers
   against a PC, and calls between files from gcc and clang: 64 of 64 pass. `tests/fpu-random.py` makes random

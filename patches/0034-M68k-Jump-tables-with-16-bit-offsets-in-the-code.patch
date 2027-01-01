@@ -1,0 +1,1180 @@
+From ff2b18789d4db5b623c0b3572b647362ce5c5493 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 23:42:54 +0100
+Subject: [PATCH] [M68k] Jump tables with 16-bit offsets in the code
+
+As GCC does: ADD.W, MOVE.W (table,%pc,%d0.w) and JMP (table,%pc,%d0.w), with
+the table behind them. They are faster than a table of addresses, need half the
+space, no address register and no relocations, and work in all code models.
+Functions that can be larger than 32 KB get offsets of 32 bits.
+
+Also:
+
+- Compare with memory if the first operand is the one that is loaded.
+- No TST after a copy or a store of the register, which sets the same flags.
+- LEA instead of a copy of an address and an addition.
+- The assembler reports data that does not fit, such as ".short a-b" with a
+  difference of -40000. The upper bits were lost without a message.
+---
+ llvm/lib/Target/M68k/M68kAsmPrinter.cpp       |  94 +++++++++++
+ llvm/lib/Target/M68k/M68kAsmPrinter.h         |   3 +
+ llvm/lib/Target/M68k/M68kISelLowering.cpp     |  84 ++++------
+ llvm/lib/Target/M68k/M68kISelLowering.h       |  17 +-
+ llvm/lib/Target/M68k/M68kInstrControl.td      |  27 ++++
+ llvm/lib/Target/M68k/M68kInstrData.td         |  10 ++
+ llvm/lib/Target/M68k/M68kInstrFormats.td      |   4 +-
+ llvm/lib/Target/M68k/M68kInstrInfo.td         |   3 +
+ llvm/lib/Target/M68k/M68kPeephole.cpp         |  72 ++++++++-
+ llvm/lib/Target/M68k/M68kSubtarget.cpp        |  18 ---
+ llvm/lib/Target/M68k/M68kSubtarget.h          |   2 -
+ .../M68k/MCTargetDesc/M68kAsmBackend.cpp      |   6 +-
+ .../M68k/MCTargetDesc/M68kInstPrinter.h       |   8 +
+ .../CodeGen/M68k/CodeModel/Large/large-pic.ll |  25 ++-
+ .../M68k/CodeModel/Large/large-static.ll      |  21 ++-
+ .../M68k/CodeModel/Medium/medium-pic.ll       |  25 ++-
+ .../M68k/CodeModel/Medium/medium-static.ll    |  21 ++-
+ .../CodeGen/M68k/CodeModel/Small/small-pic.ll |  23 ++-
+ .../M68k/CodeModel/Small/small-static.ll      |  21 ++-
+ llvm/test/CodeGen/M68k/byval-copy.ll          |   3 +-
+ llvm/test/CodeGen/M68k/code-size.ll           |   1 -
+ llvm/test/CodeGen/M68k/compare-memory.ll      | 147 ++++++++++++++++++
+ llvm/test/CodeGen/M68k/jump-table.ll          |  87 +++++++++++
+ llvm/test/CodeGen/M68k/loops.ll               |  15 +-
+ llvm/test/MC/M68k/data-range.s                |  12 ++
+ 25 files changed, 601 insertions(+), 148 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/compare-memory.ll
+ create mode 100644 llvm/test/CodeGen/M68k/jump-table.ll
+ create mode 100644 llvm/test/MC/M68k/data-range.s
+
+diff --git a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+index d3c0ddbf2..54234ecbe 100644
+--- a/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
++++ b/llvm/lib/Target/M68k/M68kAsmPrinter.cpp
+@@ -21,15 +21,51 @@
+ #include "MCTargetDesc/M68kInstPrinter.h"
+ #include "TargetInfo/M68kTargetInfo.h"
+ 
++#include "llvm/CodeGen/MachineJumpTableInfo.h"
++#include "llvm/MC/MCInstBuilder.h"
+ #include "llvm/MC/TargetRegistry.h"
+ 
+ using namespace llvm;
+ 
+ #define DEBUG_TYPE "m68k-asm-printer"
+ 
++/// Return true if \p MF may have more than 32 KB. This is on the safe side.
++static bool isLargeFunction(const MachineFunction &MF) {
++  const MachineJumpTableInfo *MJTI = MF.getJumpTableInfo();
++  if (!MJTI || MJTI->isEmpty())
++    return false;
++  const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
++  const MCAsmInfo &MAI = MF.getTarget().getMCAsmInfo();
++  // The longest instructions have two operands with 32 bits, or for the 68020
++  // two with an index and two displacements of 32 bits.
++  const unsigned MaxLength =
++      MF.getSubtarget<M68kSubtarget>().atLeastM68020() ? 22 : 12;
++  uint64_t Size = 0;
++  for (const MachineJumpTableEntry &JT : MJTI->getJumpTables())
++    Size += JT.MBBs.size() * 4 + 3 * MaxLength;
++  for (const MachineBasicBlock &MBB : MF) {
++    Size += MBB.getAlignment().value();
++    for (const MachineInstr &MI : MBB)
++      if (MI.isInlineAsm()) {
++        // These can be of any size.
++        StringRef Asm = MI.getOperand(0).getSymbolName();
++        for (StringRef Directive : {".space", ".skip", ".zero", ".fill", ".ds",
++                                    ".rep", ".irp", ".org", ".incbin",
++                                    ".include", ".macro", "align"})
++          if (Asm.contains(Directive))
++            return true;
++        Size += uint64_t(TII->getInlineAsmLength(Asm.data(), MAI)) * MaxLength;
++      } else if (!MI.isMetaInstruction()) {
++        Size += MaxLength;
++      }
++  }
++  return Size > 32000;
++}
++
+ bool M68kAsmPrinter::runOnMachineFunction(MachineFunction &MF) {
+   MMFI = MF.getInfo<M68kMachineFunctionInfo>();
+   MCInstLowering = std::make_unique<M68kMCInstLower>(MF, *this);
++  IsLargeFunction = isLargeFunction(MF);
+   AsmPrinter::runOnMachineFunction(MF);
+   return true;
+ }
+@@ -209,6 +245,60 @@ bool M68kAsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,
+   return AsmPrinter::PrintAsmMemoryOperand(MI, OpNo, ExtraCode, OS);
+ }
+ 
++/// Emit a jump with a table of offsets behind it:
++///
++///   add.w %d0, %d0
++///   move.w (table,%pc,%d0.w), %d0
++///   jmp (table,%pc,%d0.w)
++/// table:
++///   .word target-table
++void M68kAsmPrinter::emitJumpTable(const MachineInstr &MI) {
++  const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
++  const bool IsColdFire = MI.getOpcode() == M68k::BR_JT32;
++  MCRegister Reg = MI.getOperand(0).getReg(), Long = Reg, Word = Reg;
++  if (IsColdFire)
++    Word = TRI->getSubReg(Reg, M68k::MxSubRegIndex16Lo);
++  else
++    Long = TRI->getMatchingSuperReg(Reg, M68k::MxSubRegIndex16Lo,
++                                    &M68k::DR32RegClass);
++  const unsigned JTI = MI.getOperand(2).getIndex();
++  MCSymbol *Table = GetJTISymbol(JTI);
++  const MCExpr *TableExpr = MCSymbolRefExpr::create(Table, OutContext);
++  auto Emit = [&](const MCInst &Inst) {
++    OutStreamer->emitInstruction(Inst, getSubtargetInfo());
++  };
++
++  for (unsigned N = IsLargeFunction ? 2 : 1; N; --N) {
++    MCRegister R = IsColdFire ? Long : Word;
++    Emit(MCInstBuilder(IsColdFire ? M68k::ADD32dd : M68k::ADD16dd)
++             .addReg(R)
++             .addReg(R)
++             .addReg(R));
++  }
++  unsigned Load = IsColdFire ? (IsLargeFunction ? M68k::MOV32dk : M68k::MOV16dk)
++                             : (IsLargeFunction ? M68k::MOV32dkw
++                                                : M68k::MOV16dkw);
++  Emit(MCInstBuilder(Load)
++           .addReg(IsLargeFunction ? Long : Word)
++           .addExpr(TableExpr)
++           .addReg(IsColdFire ? Long : Word));
++  if (IsColdFire && !IsLargeFunction)
++    Emit(MCInstBuilder(M68k::EXT32).addReg(Long).addReg(Long));
++  if (IsColdFire || IsLargeFunction)
++    Emit(MCInstBuilder(M68k::JMP32k).addExpr(TableExpr).addReg(Long));
++  else
++    Emit(MCInstBuilder(M68k::JMP32kw).addExpr(TableExpr).addReg(Word));
++
++  OutStreamer->emitLabel(Table);
++  for (const MachineBasicBlock *MBB :
++       MF->getJumpTableInfo()->getJumpTables()[JTI].MBBs)
++    OutStreamer->emitValue(
++        MCBinaryExpr::createSub(
++            MCSymbolRefExpr::create(MBB->getSymbol(), OutContext), TableExpr,
++            OutContext),
++        IsLargeFunction ? 4 : 2);
++}
++
+ void M68kAsmPrinter::emitInstruction(const MachineInstr *MI) {
+   M68k_MC::verifyInstructionPredicates(MI->getOpcode(),
+                                        getSubtargetInfo().getFeatureBits());
+@@ -224,6 +314,10 @@ void M68kAsmPrinter::emitInstruction(const MachineInstr *MI) {
+   }
+   case M68k::EH_SJLJ_SETUP:
+     return;
++  case M68k::BR_JT16:
++  case M68k::BR_JT32:
++    emitJumpTable(*MI);
++    return;
+   case M68k::TAILJMPj:
+   case M68k::TAILJMPq:
+     // Lower these as normal, but add some comments.
+diff --git a/llvm/lib/Target/M68k/M68kAsmPrinter.h b/llvm/lib/Target/M68k/M68kAsmPrinter.h
+index 8d56aee25..d41f18fb1 100644
+--- a/llvm/lib/Target/M68k/M68kAsmPrinter.h
++++ b/llvm/lib/Target/M68k/M68kAsmPrinter.h
+@@ -42,6 +42,7 @@ class LLVM_LIBRARY_VISIBILITY M68kAsmPrinter
+   friend class M68kMemOperandPrinter;
+ 
+   void EmitInstrWithMacroNoAT(const MachineInstr *MI);
++  void emitJumpTable(const MachineInstr &MI);
+ 
+   void printOperand(const MachineInstr *MI, int OpNum, raw_ostream &OS);
+ 
+@@ -55,6 +56,8 @@ public:
+   const M68kSubtarget *Subtarget;
+   const M68kMachineFunctionInfo *MMFI;
+   std::unique_ptr<M68kMCInstLower> MCInstLowering;
++  /// Two blocks of the function can be more than 32 KB apart.
++  bool IsLargeFunction = false;
+ 
+   explicit M68kAsmPrinter(TargetMachine &TM,
+                           std::unique_ptr<MCStreamer> Streamer)
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.cpp b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+index 195fff59a..56fe363e6 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.cpp
++++ b/llvm/lib/Target/M68k/M68kISelLowering.cpp
+@@ -141,7 +141,9 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+     setOperationAction(ISD::USUBO, VT, Custom);
+   }
+ 
+-  setOperationAction(ISD::BR_JT, MVT::Other, Expand);
++  setOperationAction(ISD::BR_JT, MVT::Other, Custom);
++  // An index of 16 bits reaches all entries of 4 bytes.
++  setMaximumJumpTableSize(8000);
+   setOperationAction(ISD::BRCOND, MVT::Other, Custom);
+ 
+   for (auto VT : {MVT::i8, MVT::i16, MVT::i32}) {
+@@ -188,7 +190,6 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
+   }
+ 
+   setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
+-  setOperationAction(ISD::JumpTable, MVT::i32, Custom);
+   setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
+   setOperationAction(ISD::GlobalTLSAddress, MVT::i32, Custom);
+   setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
+@@ -1637,8 +1638,8 @@ SDValue M68kTargetLowering::LowerOperation(SDValue Op,
+     return LowerExternalSymbol(Op, DAG);
+   case ISD::BlockAddress:
+     return LowerBlockAddress(Op, DAG);
+-  case ISD::JumpTable:
+-    return LowerJumpTable(Op, DAG);
++  case ISD::BR_JT:
++    return LowerBR_JT(Op, DAG);
+   case ISD::VASTART:
+     return LowerVASTART(Op, DAG);
+   case ISD::DYNAMIC_STACKALLOC:
+@@ -2024,6 +2025,11 @@ static unsigned TranslateM68kCC(ISD::CondCode SetCCOpcode, const SDLoc &DL,
+         RHS = DAG.getConstant(0, DL, RHS.getValueType());
+         return M68k::COND_LE;
+       }
++    } else if (ISD::isNormalLoad(LHS.getNode()) && LHS.hasOneUse() &&
++               !ISD::isNormalLoad(RHS.getNode())) {
++      // The second operand can be in memory.
++      SetCCOpcode = ISD::getSetCCSwappedOperands(SetCCOpcode);
++      std::swap(LHS, RHS);
+     }
+ 
+     return TranslateIntegerM68kCC(SetCCOpcode);
+@@ -3091,7 +3097,7 @@ SDValue M68kTargetLowering::LowerADDC_ADDE_SUBC_SUBE(SDValue Op,
+                      Op.getOperand(2));
+ }
+ 
+-// ConstantPool, JumpTable, GlobalAddress, and ExternalSymbol are lowered as
++// ConstantPool, GlobalAddress, and ExternalSymbol are lowered as
+ // their target countpart wrapped in the M68kISD::Wrapper node. Suppose N is
+ // one of the above mentioned nodes. It has to be wrapped because otherwise
+ // Select(N) returns N. So the raw TargetGlobalAddress nodes, etc. can only
+@@ -3243,62 +3249,24 @@ SDValue M68kTargetLowering::LowerGlobalAddress(SDValue Op,
+   return LowerGlobalAddress(GV, SDLoc(Op), Offset, DAG);
+ }
+ 
+-//===----------------------------------------------------------------------===//
+-// Custom Lower Jump Table
+-//===----------------------------------------------------------------------===//
+-
+-SDValue M68kTargetLowering::LowerJumpTable(SDValue Op,
+-                                           SelectionDAG &DAG) const {
+-  JumpTableSDNode *JT = cast<JumpTableSDNode>(Op);
+-
+-  // In PIC mode (unless we're in PCRel PIC mode) we add an offset to the
+-  // global base reg.
+-  unsigned char OpFlag = Subtarget.classifyLocalReference(nullptr);
+-
+-  unsigned WrapperKind = M68kISD::Wrapper;
+-  if (M68kII::isPCRelGlobalReference(OpFlag)) {
+-    WrapperKind = M68kISD::WrapperPC;
+-  }
+-
+-  auto PtrVT = getPointerTy(DAG.getDataLayout());
+-  SDValue Result = DAG.getTargetJumpTable(JT->getIndex(), PtrVT, OpFlag);
+-  SDLoc DL(JT);
+-  Result = DAG.getNode(WrapperKind, DL, PtrVT, Result);
+-
+-  // With PIC, the address is actually $g + Offset.
+-  if (M68kII::isGlobalRelativeToPICBase(OpFlag)) {
+-    Result = DAG.getNode(ISD::ADD, DL, PtrVT,
+-                         DAG.getNode(M68kISD::GLOBAL_BASE_REG, SDLoc(), PtrVT),
+-                         Result);
+-  }
+-
+-  return Result;
++SDValue M68kTargetLowering::LowerBR_JT(SDValue Op, SelectionDAG &DAG) const {
++  SDLoc DL(Op);
++  int JTI = cast<JumpTableSDNode>(Op.getOperand(1))->getIndex();
++  SDValue Index = Op.getOperand(2);
++  // setMaximumJumpTableSize sees to it that 16 bits are enough.
++  bool IsColdFire = Subtarget.isColdFire();
++  MVT VT = IsColdFire ? MVT::i32 : MVT::i16;
++  Index = DAG.getZExtOrTrunc(Index, DL, VT);
++  SDNode *Jump = DAG.getMachineNode(
++      IsColdFire ? M68k::BR_JT32 : M68k::BR_JT16, DL,
++      DAG.getVTList(VT, MVT::Other),
++      {Index, DAG.getTargetJumpTable(JTI, MVT::i32), Op.getOperand(0)});
++  return SDValue(Jump, 1);
+ }
+ 
++// The tables are in the code, see M68kAsmPrinter::emitJumpTable.
+ unsigned M68kTargetLowering::getJumpTableEncoding() const {
+-  return Subtarget.getJumpTableEncoding();
+-}
+-
+-const MCExpr *M68kTargetLowering::LowerCustomJumpTableEntry(
+-    const MachineJumpTableInfo *MJTI, const MachineBasicBlock *MBB,
+-    unsigned uid, MCContext &Ctx) const {
+-  return MCSymbolRefExpr::create(MBB->getSymbol(), M68k::S_GOTOFF, Ctx);
+-}
+-
+-SDValue M68kTargetLowering::getPICJumpTableRelocBase(SDValue Table,
+-                                                     SelectionDAG &DAG) const {
+-  if (getJumpTableEncoding() == MachineJumpTableInfo::EK_Custom32)
+-    return DAG.getNode(M68kISD::GLOBAL_BASE_REG, SDLoc(),
+-                       getPointerTy(DAG.getDataLayout()));
+-
+-  // MachineJumpTableInfo::EK_LabelDifference32 entry
+-  return Table;
+-}
+-
+-// NOTE This only used for MachineJumpTableInfo::EK_LabelDifference32 entries
+-const MCExpr *M68kTargetLowering::getPICJumpTableRelocBaseExpr(
+-    const MachineFunction *MF, unsigned JTI, MCContext &Ctx) const {
+-  return MCSymbolRefExpr::create(MF->getJTISymbol(JTI, Ctx), Ctx);
++  return MachineJumpTableInfo::EK_Inline;
+ }
+ 
+ M68kTargetLowering::ConstraintType
+diff --git a/llvm/lib/Target/M68k/M68kISelLowering.h b/llvm/lib/Target/M68k/M68kISelLowering.h
+index 0d33a51f3..9b185d468 100644
+--- a/llvm/lib/Target/M68k/M68kISelLowering.h
++++ b/llvm/lib/Target/M68k/M68kISelLowering.h
+@@ -75,21 +75,6 @@ public:
+   /// enum.
+   unsigned getJumpTableEncoding() const override;
+ 
+-  const MCExpr *LowerCustomJumpTableEntry(const MachineJumpTableInfo *MJTI,
+-                                          const MachineBasicBlock *MBB,
+-                                          unsigned uid,
+-                                          MCContext &Ctx) const override;
+-
+-  /// Returns relocation base for the given PIC jumptable.
+-  SDValue getPICJumpTableRelocBase(SDValue Table,
+-                                   SelectionDAG &DAG) const override;
+-
+-  /// This returns the relocation base for the given PIC jumptable,
+-  /// the same as getPICJumpTableRelocBase, but as an MCExpr.
+-  const MCExpr *getPICJumpTableRelocBaseExpr(const MachineFunction *MF,
+-                                             unsigned JTI,
+-                                             MCContext &Ctx) const override;
+-
+   // A register pair counts as two registers.
+   const TargetRegisterClass *getRepRegClassFor(MVT VT) const override {
+     return TargetLowering::getRepRegClassFor(VT == MVT::Untyped ? MVT::i32
+@@ -206,7 +191,7 @@ private:
+   SDValue LowerBRCOND(SDValue Op, SelectionDAG &DAG) const;
+   SDValue LowerADDC_ADDE_SUBC_SUBE(SDValue Op, SelectionDAG &DAG) const;
+   SDValue LowerConstantPool(SDValue Op, SelectionDAG &DAG) const;
+-  SDValue LowerJumpTable(SDValue Op, SelectionDAG &DAG) const;
++  SDValue LowerBR_JT(SDValue Op, SelectionDAG &DAG) const;
+   SDValue LowerExternalSymbol(SDValue Op, SelectionDAG &DAG) const;
+   SDValue LowerBlockAddress(SDValue Op, SelectionDAG &DAG) const;
+   SDValue LowerGlobalAddress(const GlobalValue *GV, const SDLoc &DL,
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index ba4936824..f64a072ed 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -141,6 +141,33 @@ class MxJMP<MxOperand LOCOp, MxEncMemOp DST_ENC>
+ 
+ def JMP32j : MxJMP<MxARI32, MxEncAddrMode_j<"dst">>;
+ 
++let isBranch = 1, isTerminator = 1, isBarrier = 1 in
++def JMP32k : MxInst<(outs), (ins MxPCI32:$dst), "jmp\t$dst", []> {
++  let isCodeGenOnly = 1;
++  let Inst = (ascend
++    (descend 0b0100, 0b1110, 0b11, MxEncAddrMode_k<"dst">.EA),
++    MxEncAddrMode_k<"dst">.Supplement
++  );
++}
++
++let isBranch = 1, isTerminator = 1, isBarrier = 1, isCodeGenOnly = 1 in
++def JMP32kw : MxInst<(outs), (ins MxPCIW:$dst), "jmp\t$dst", []> {
++  let Predicates = [IsM680x0];
++  let Inst = (ascend
++    (descend 0b0100, 0b1110, 0b11, MxEncAddrMode_k<"dst", false>.EA),
++    MxEncAddrMode_k<"dst", false>.Supplement
++  );
++}
++
++// A jump and the table for it, which follows it in the code. The AsmPrinter
++// makes the instructions, because the table must be near them. ColdFire has no
++// index of 16 bits.
++let isBranch = 1, isTerminator = 1, isBarrier = 1, isIndirectBranch = 1,
++    isNotDuplicable = 1, Defs = [CCR], Constraints = "$index = $tmp" in {
++def BR_JT16 : MxPseudo<(outs MxDRD16:$tmp), (ins MxDRD16:$index, i32imm:$jt)>;
++def BR_JT32 : MxPseudo<(outs MxDRD32:$tmp), (ins MxDRD32:$index, i32imm:$jt)>;
++}
++
+ let isBranch = 1, isTerminator = 1, isBarrier = 1 in
+ def JMP32b : MxInst<(outs), (ins MxAL32:$dst), "jmp\t$dst", []> {
+   let Inst = (ascend
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 6db73f382..891f948f7 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -217,6 +217,16 @@ foreach AM = MxMoveSrcAMs in {
+                   !cast<MxEncMemOp>("MxMoveSrcOpEnc_"#AM)>;
+ } // foreach AM
+ 
++// For jump tables
++let mayLoad = 1, isCodeGenOnly = 1, Predicates = [IsM680x0] in {
++def MOV16dkw : MxMove<"w", (outs MxDRD16:$dst), (ins MxPCIW:$src), [],
++                      MxMoveEncoding<MxMoveSize16, MxMoveDstOpEnc_d,
++                                     MxEncAddrMode_k<"src", false>>>;
++def MOV32dkw : MxMove<"l", (outs MxDRD32:$dst), (ins MxPCIW:$src), [],
++                      MxMoveEncoding<MxMoveSize32, MxMoveDstOpEnc_d,
++                                     MxEncAddrMode_k<"src", false>>>;
++}
++
+ // Tail call version
+ let Pattern = [(null_frag)] in {
+   foreach REG = ["r", "a"] in
+diff --git a/llvm/lib/Target/M68k/M68kInstrFormats.td b/llvm/lib/Target/M68k/M68kInstrFormats.td
+index 4577bc5a7..59d73e129 100644
+--- a/llvm/lib/Target/M68k/M68kInstrFormats.td
++++ b/llvm/lib/Target/M68k/M68kInstrFormats.td
+@@ -140,12 +140,12 @@ class MxEncAddrMode_r<string reg_opnd> : MxEncMemOp {
+                     /*REGISTER with D/A bit*/(operand "$"#reg_opnd, 4));
+ }
+ 
+-class MxEncAddrMode_k<string opnd_name> : MxEncMemOp {
++class MxEncAddrMode_k<string opnd_name, bit is_long = true> : MxEncMemOp {
+   let EA = (descend /*MODE*/0b111,
+                     /*REGISTER*/0b011);
+ 
+   let Supplement = MxEncBriefExt<opnd_name#".index", opnd_name#".disp",
+-                                 /*W/L*/true, /*SCALE*/1,
++                                 /*W/L*/is_long, /*SCALE*/1,
+                                  "encodePCRelImm<8>">.Value;
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.td b/llvm/lib/Target/M68k/M68kInstrInfo.td
+index 490a05de5..4c6bca69f 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.td
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.td
+@@ -458,6 +458,9 @@ def MxPCD # size : MxMemOp<(ops i16imm), ResSize,  "q", "printPCD"#size#"Mem", M
+ def MxPCI # size : MxMemOp<(ops i8imm:$disp, XR32:$index), ResSize,  "k", "printPCI"#size#"Mem", MxPCI>;
+ } // foreach size
+ 
++// The same with an index of 16 bits, which is sign-extended
++def MxPCIW : MxMemOp<(ops i8imm:$disp, XR16:$index), ?, "k", "printPCIWMem">;
++
+ // PROGRAM COUNTER WITH INDEX (BASE DISPLACEMENT)
+ let MCOperandPredicate = [{ return STI.hasFeature(M68k::FeatureISA20); }] in {
+   def MxPCIBD32 : MxMemOp<(ops i32imm:$disp, XR32:$index, scaleimm:$scale), ?,
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index e53609f79..02d776341 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -91,6 +91,7 @@ private:
+   bool changeLongImmediate(MachineInstr &MI) const;
+   bool changeShift(MachineInstr &MI) const;
+   bool changeAddToLea(MachineInstr &MI) const;
++  bool changeCopyToLea(MachineInstr &MI) const;
+   unsigned getWrittenBits(const MachineInstr &MI, MCRegister Reg) const;
+   void updateBits(const MachineInstr &MI, DataRegisterBits &Bits) const;
+   bool removeClear(MachineInstr &MI, unsigned Old) const;
+@@ -247,8 +248,37 @@ bool M68kPeephole::isTestRedundant(MachineInstr &MI) const {
+       return false;
+   } while (true);
+ 
+-  if (I->isCall() || I->isInlineAsm() || !I->getNumExplicitDefs() ||
+-      I->getOperand(0).getReg() != Reg)
++  if (I->isCall() || I->isInlineAsm())
++    return false;
++  // A copy of the register to another one or to memory sets the flags, too.
++  // MOVEA does not.
++  switch (I->getOpcode()) {
++  default:
++    break;
++  case M68k::MOV8dd:
++  case M68k::MOV16rr:
++  case M68k::MOV32rr:
++    if (I->getOperand(1).getReg() == Reg &&
++        !M68k::AR32RegClass.contains(I->getOperand(0).getReg()) &&
++        !M68k::AR16RegClass.contains(I->getOperand(0).getReg()))
++      return true;
++    break;
++#define STORES(SIZE, REG)                                                      \
++  case M68k::MOV##SIZE##f##REG:                                                \
++  case M68k::MOV##SIZE##p##REG:                                                \
++  case M68k::MOV##SIZE##b##REG:                                                \
++  case M68k::MOV##SIZE##j##REG:                                                \
++  case M68k::MOV##SIZE##o##REG:                                                \
++  case M68k::MOV##SIZE##e##REG:
++    STORES(8, d)
++    STORES(16, d)
++    STORES(16, r)
++    STORES(32, d)
++    STORES(32, r)
++#undef STORES
++    return I->getOperand(I->getNumExplicitOperands() - 1).getReg() == Reg;
++  }
++  if (!I->getNumExplicitDefs() || I->getOperand(0).getReg() != Reg)
+     return false;
+ 
+   bool ClearsVC;
+@@ -950,6 +980,42 @@ bool M68kPeephole::removeClear(MachineInstr &MI, unsigned Old) const {
+   return true;
+ }
+ 
++/// Copy an address and change it at the same time:
++///   move.l %a1,%a4 ; addq.l #1,%a4  ->  lea (1,%a1),%a4
++bool M68kPeephole::changeCopyToLea(MachineInstr &MI) const {
++  if ((MI.getOpcode() != M68k::MOV32rr && MI.getOpcode() != M68k::MOV32ar &&
++       MI.getOpcode() != M68k::MOV32aa) ||
++      getCCRUse(MI).Any)
++    return false;
++  Register Dst = MI.getOperand(0).getReg(), Src = MI.getOperand(1).getReg();
++  if (!M68k::AR32RegClass.contains(Dst, Src) || Dst == Src)
++    return false;
++  MachineBasicBlock &MBB = *MI.getParent();
++  auto Next = std::next(MI.getIterator());
++  while (Next != MBB.end() && Next->isDebugInstr())
++    ++Next;
++  if (Next == MBB.end())
++    return false;
++  bool IsAdd = Next->getOpcode() == M68k::ADD32ai;
++  if ((!IsAdd && Next->getOpcode() != M68k::SUB32ai) ||
++      Next->getOperand(0).getReg() != Dst || !Next->getOperand(2).isImm())
++    return false;
++  int64_t Imm = SignExtend64<32>(Next->getOperand(2).getImm());
++  if (!IsAdd)
++    Imm = -Imm;
++  if (!isInt<16>(Imm))
++    return false;
++  // The caller already points to the next instruction, so keep that one.
++  Next->setDesc(TII->get(M68k::LEA32p));
++  while (Next->getNumOperands() > 1)
++    Next->removeOperand(Next->getNumOperands() - 1);
++  Next->addOperand(MachineOperand::CreateImm(Imm));
++  Next->addOperand(MachineOperand::CreateReg(
++      Src, /*isDef=*/false, /*isImp=*/false, MI.getOperand(1).isKill()));
++  MI.eraseFromParent();
++  return true;
++}
++
+ /// Calculate an address in the address register:
+ ///   add.l #160,%d1 ; move.l %d1,%a0  ->  move.l %d1,%a0 ; lea (160,%a0),%a0
+ bool M68kPeephole::changeAddToLea(MachineInstr &MI) const {
+@@ -1573,7 +1639,7 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+                  changeStoreZero(MI) || changeStoreConstant(MI) ||
+                  changeMovem(MI) || changeBoolean(MI) || changeLongImmediate(MI) ||
+                  changeShift(MI) || changeLoopBranch(MI) ||
+-                 changeAddToLea(MI) ||
++                 changeAddToLea(MI) || changeCopyToLea(MI) ||
+                  mergeAddress(MI);
+   if (!IsColdFire)
+     Changed |= removeClears(MF);
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.cpp b/llvm/lib/Target/M68k/M68kSubtarget.cpp
+index f14a443ee..7d5b5201f 100644
+--- a/llvm/lib/Target/M68k/M68kSubtarget.cpp
++++ b/llvm/lib/Target/M68k/M68kSubtarget.cpp
+@@ -20,7 +20,6 @@
+ #include "M68kRegisterInfo.h"
+ #include "M68kSelectionDAGInfo.h"
+ #include "M68kTargetMachine.h"
+-#include "llvm/CodeGen/MachineJumpTableInfo.h"
+ #include "llvm/IR/Attributes.h"
+ #include "llvm/IR/Function.h"
+ #include "llvm/MC/TargetRegistry.h"
+@@ -269,23 +268,6 @@ unsigned char M68kSubtarget::classifyGlobalReference(const GlobalValue *GV,
+   }
+ }
+ 
+-unsigned M68kSubtarget::getJumpTableEncoding() const {
+-  if (isPositionIndependent()) {
+-    // The only time we want to use GOTOFF(used when with EK_Custom32) is when
+-    // the potential delta between the jump target and table base can be larger
+-    // than displacement field, which is True for older CPUs(16 bit disp)
+-    // in Medium model(can have large data way beyond 16 bit).
+-    if ((TM.getCodeModel() == CodeModel::Medium && !atLeastM68020()) ||
+-        TM.getCodeModel() == CodeModel::Large)
+-      return MachineJumpTableInfo::EK_Custom32;
+-
+-    return MachineJumpTableInfo::EK_LabelDifference32;
+-  }
+-
+-  // In non-pic modes, just use the address of a block.
+-  return MachineJumpTableInfo::EK_BlockAddress;
+-}
+-
+ unsigned char
+ M68kSubtarget::classifyGlobalFunctionReference(const GlobalValue *GV) const {
+   return classifyGlobalFunctionReference(GV, *GV->getParent());
+diff --git a/llvm/lib/Target/M68k/M68kSubtarget.h b/llvm/lib/Target/M68k/M68kSubtarget.h
+index 8a6329749..3f1ac0bca 100644
+--- a/llvm/lib/Target/M68k/M68kSubtarget.h
++++ b/llvm/lib/Target/M68k/M68kSubtarget.h
+@@ -153,8 +153,6 @@ public:
+   /// how we should reference it in a non-pcrel context.
+   unsigned char classifyBlockAddressReference() const;
+ 
+-  unsigned getJumpTableEncoding() const;
+-
+   /// TODO this must be controlled by options like -malign-int and -mshort
+   Align getStackAlignment() const { return Align(stackAlignment); }
+ 
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+index ce08d95b0..285332fe5 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -93,8 +93,10 @@ void M68kAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
+   }
+ 
+   unsigned Size = 1 << getFixupKindLog2Size(Fixup.getKind());
+-  if (IsResolved && !isIntN(Size * 8 + (Fixup.isPCRel() ? 0 : 1),
+-                            static_cast<int64_t>(Value))) {
++  // Data can be signed or unsigned.
++  if (IsResolved && !isIntN(Size * 8, static_cast<int64_t>(Value)) &&
++      (Fixup.isPCRel() || (Size < 4 ? !isUIntN(Size * 8, Value)
++                                    : !isInt<33>(Value)))) {
+     getContext().reportError(Fixup.getLoc(), "value out of range");
+     return;
+   }
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h
+index d1119919f..efd7d8245 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.h
+@@ -153,6 +153,14 @@ private:
+     printPCDMem(MI, Address, opNum, O);
+   }
+ 
++  void printPCIWMem(const MCInst *MI, uint64_t Address, unsigned opNum,
++                    raw_ostream &O) {
++    O << '(';
++    printDisp(MI, opNum + M68k::PCRelDisp, O);
++    O << ",%pc,";
++    printOperand(MI, opNum + M68k::PCRelIndex, O);
++    O << ".w)";
++  }
+   void printPCI8Mem(const MCInst *MI, uint64_t Address, unsigned opNum,
+                     raw_ostream &O) {
+     printPCIMem(MI, Address, opNum, O);
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll
+index 6a7be038e..338f50800 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/large-pic.ll
+@@ -135,14 +135,23 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    cmp.l %d1, %d0
+ ; CHECK-NEXT:    bhi .LBB6_12
+ ; CHECK-NEXT:  | %bb.1: | %entry
+-; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+-; CHECK-NEXT:    lsl.l #2, %d0
+-; CHECK-NEXT:    move.l %a0, %a1
+-; CHECK-NEXT:    adda.l #.LJTI6_0@GOTOFF, %a1
+-; CHECK-NEXT:    move.l %a0, %d1
+-; CHECK-NEXT:    add.l (0,%a1,%d0), %d1
+-; CHECK-NEXT:    move.l %d1, %a0
+-; CHECK-NEXT:    jmp (%a0)
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    move.w (.LJTI6_0,%pc,%d0.w), %d0
++; CHECK-NEXT:    jmp (.LJTI6_0,%pc,%d0.w)
++; CHECK-NEXT:  .LJTI6_0:
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
+ ; CHECK-NEXT:  .LBB6_12: | %bb2
+ ; CHECK-NEXT:    bra foo6@PLT | TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: | %bb5
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll b/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll
+index 40ce90785..c0c2092d0 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Large/large-static.ll
+@@ -108,10 +108,23 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    cmp.l %d1, %d0
+ ; CHECK-NEXT:    bhi .LBB6_12
+ ; CHECK-NEXT:  | %bb.1: | %entry
+-; CHECK-NEXT:    lsl.l #2, %d0
+-; CHECK-NEXT:    move.l #.LJTI6_0, %a0
+-; CHECK-NEXT:    move.l (0,%a0,%d0), %a0
+-; CHECK-NEXT:    jmp (%a0)
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    move.w (.LJTI6_0,%pc,%d0.w), %d0
++; CHECK-NEXT:    jmp (.LJTI6_0,%pc,%d0.w)
++; CHECK-NEXT:  .LJTI6_0:
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
+ ; CHECK-NEXT:  .LBB6_12: | %bb2
+ ; CHECK-NEXT:    jmp foo6 | TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: | %bb5
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll
+index 5dbb80213..dc457aba5 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-pic.ll
+@@ -122,14 +122,23 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    cmp.l %d1, %d0
+ ; CHECK-NEXT:    bhi .LBB6_12
+ ; CHECK-NEXT:  | %bb.1: | %entry
+-; CHECK-NEXT:    lea (_GLOBAL_OFFSET_TABLE_@GOTPCREL,%pc), %a0
+-; CHECK-NEXT:    lsl.l #2, %d0
+-; CHECK-NEXT:    move.l %a0, %a1
+-; CHECK-NEXT:    adda.l #.LJTI6_0@GOTOFF, %a1
+-; CHECK-NEXT:    move.l %a0, %d1
+-; CHECK-NEXT:    add.l (0,%a1,%d0), %d1
+-; CHECK-NEXT:    move.l %d1, %a0
+-; CHECK-NEXT:    jmp (%a0)
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    move.w (.LJTI6_0,%pc,%d0.w), %d0
++; CHECK-NEXT:    jmp (.LJTI6_0,%pc,%d0.w)
++; CHECK-NEXT:  .LJTI6_0:
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
+ ; CHECK-NEXT:  .LBB6_12: | %bb2
+ ; CHECK-NEXT:    bra foo6@PLT | TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: | %bb5
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll
+index 42ce07843..51019f92c 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Medium/medium-static.ll
+@@ -108,10 +108,23 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    cmp.l %d1, %d0
+ ; CHECK-NEXT:    bhi .LBB6_12
+ ; CHECK-NEXT:  | %bb.1: | %entry
+-; CHECK-NEXT:    lsl.l #2, %d0
+-; CHECK-NEXT:    move.l #.LJTI6_0, %a0
+-; CHECK-NEXT:    move.l (0,%a0,%d0), %a0
+-; CHECK-NEXT:    jmp (%a0)
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    move.w (.LJTI6_0,%pc,%d0.w), %d0
++; CHECK-NEXT:    jmp (.LJTI6_0,%pc,%d0.w)
++; CHECK-NEXT:  .LJTI6_0:
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
+ ; CHECK-NEXT:  .LBB6_12: | %bb2
+ ; CHECK-NEXT:    jmp foo6 | TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: | %bb5
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Small/small-pic.ll b/llvm/test/CodeGen/M68k/CodeModel/Small/small-pic.ll
+index b2120f955..2e1b17f00 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Small/small-pic.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Small/small-pic.ll
+@@ -116,12 +116,23 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    cmp.l %d1, %d0
+ ; CHECK-NEXT:    bhi .LBB6_12
+ ; CHECK-NEXT:  | %bb.1: | %entry
+-; CHECK-NEXT:    lsl.l #2, %d0
+-; CHECK-NEXT:    lea (.LJTI6_0,%pc), %a0
+-; CHECK-NEXT:    move.l %a0, %d1
+-; CHECK-NEXT:    add.l (0,%a0,%d0), %d1
+-; CHECK-NEXT:    move.l %d1, %a0
+-; CHECK-NEXT:    jmp (%a0)
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    move.w (.LJTI6_0,%pc,%d0.w), %d0
++; CHECK-NEXT:    jmp (.LJTI6_0,%pc,%d0.w)
++; CHECK-NEXT:  .LJTI6_0:
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
+ ; CHECK-NEXT:  .LBB6_12: | %bb2
+ ; CHECK-NEXT:    bra foo6@PLT | TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: | %bb5
+diff --git a/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll b/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll
+index 258202dca..c60644737 100644
+--- a/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll
++++ b/llvm/test/CodeGen/M68k/CodeModel/Small/small-static.ll
+@@ -114,10 +114,23 @@ define void @test7(i32 %n.u) nounwind {
+ ; CHECK-NEXT:    cmp.l %d1, %d0
+ ; CHECK-NEXT:    bhi .LBB6_12
+ ; CHECK-NEXT:  | %bb.1: | %entry
+-; CHECK-NEXT:    lsl.l #2, %d0
+-; CHECK-NEXT:    lea (.LJTI6_0,%pc), %a0
+-; CHECK-NEXT:    move.l (0,%a0,%d0), %a0
+-; CHECK-NEXT:    jmp (%a0)
++; CHECK-NEXT:    add.w %d0, %d0
++; CHECK-NEXT:    move.w (.LJTI6_0,%pc,%d0.w), %d0
++; CHECK-NEXT:    jmp (.LJTI6_0,%pc,%d0.w)
++; CHECK-NEXT:  .LJTI6_0:
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_2-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_5-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_9-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_8-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_12-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
++; CHECK-NEXT:    .short .LBB6_3-.LJTI6_0
+ ; CHECK-NEXT:  .LBB6_12: | %bb2
+ ; CHECK-NEXT:    jmp foo6 | TAILCALL
+ ; CHECK-NEXT:  .LBB6_3: | %bb5
+diff --git a/llvm/test/CodeGen/M68k/byval-copy.ll b/llvm/test/CodeGen/M68k/byval-copy.ll
+index 463bbc330..558beb972 100644
+--- a/llvm/test/CodeGen/M68k/byval-copy.ll
++++ b/llvm/test/CodeGen/M68k/byval-copy.ll
+@@ -13,8 +13,7 @@ define void @caller(ptr %p) nounwind {
+ ; CHECK-NEXT:    move.l %d1, (1008,%sp)
+ ; CHECK-NEXT:    moveq #1, %d1
+ ; CHECK-NEXT:    move.l %d1, (%sp)
+-; CHECK-NEXT:    move.l %sp, %a0
+-; CHECK-NEXT:    addq.l #4, %a0
++; CHECK-NEXT:    lea (4,%sp), %a0
+ ; CHECK-NEXT:    move.l (1016,%sp), %a1
+ ; CHECK-NEXT:    move.w #249, %d0
+ ; CHECK-NEXT:  .LBB0_1: | =>This Inner Loop Header: Depth=1
+diff --git a/llvm/test/CodeGen/M68k/code-size.ll b/llvm/test/CodeGen/M68k/code-size.ll
+index 3006e51ae..96e83a56f 100644
+--- a/llvm/test/CodeGen/M68k/code-size.ll
++++ b/llvm/test/CodeGen/M68k/code-size.ll
+@@ -117,7 +117,6 @@ define i8 @retest(i8 %x, ptr %p) nounwind {
+ ; CHECK-NEXT:    move.b %d0, (%a0)
+ ; CHECK-NEXT:    lea (g,%pc), %a1
+ ; CHECK-NEXT:    move.b %d0, (%a1)
+-; CHECK-NEXT:    tst.b %d0
+ ; CHECK-NEXT:    beq .LBB5_2
+ ; CHECK-NEXT:  | %bb.1: | %store
+ ; CHECK-NEXT:    move.b #5, (%a0)
+diff --git a/llvm/test/CodeGen/M68k/compare-memory.ll b/llvm/test/CodeGen/M68k/compare-memory.ll
+new file mode 100644
+index 000000000..54d4af14e
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/compare-memory.ll
+@@ -0,0 +1,147 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s
++
++; Compare with memory, also if it is the first operand.
++define i32 @below(ptr %p, i32 %n) nounwind {
++; CHECK-LABEL: below:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.l (%a0), %d0
++; CHECK-NEXT:    cmp.l (8,%sp), %d0
++; CHECK-NEXT:    bcc .LBB0_2
++; CHECK-NEXT:  | %bb.1: | %a
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    moveq #1, %d0
++; CHECK-NEXT:    rts
++; CHECK-NEXT:  .LBB0_2: | %b
++; CHECK-NEXT:    moveq #2, %d0
++; CHECK-NEXT:    rts
++  %v = load i32, ptr %p
++  %c = icmp ult i32 %v, %n
++  br i1 %c, label %a, label %b
++a:
++  call void @g()
++  ret i32 1
++b:
++  ret i32 2
++}
++
++define i32 @equal(ptr %p, i8 %n) nounwind {
++; CHECK-LABEL: equal:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.b (%a0), %d0
++; CHECK-NEXT:    cmp.b (11,%sp), %d0
++; CHECK-NEXT:    bne .LBB1_2
++; CHECK-NEXT:  | %bb.1: | %a
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    moveq #1, %d0
++; CHECK-NEXT:    rts
++; CHECK-NEXT:  .LBB1_2: | %b
++; CHECK-NEXT:    moveq #2, %d0
++; CHECK-NEXT:    rts
++  %v = load i8, ptr %p
++  %c = icmp eq i8 %v, %n
++  br i1 %c, label %a, label %b
++a:
++  call void @g()
++  ret i32 1
++b:
++  ret i32 2
++}
++
++; The copy sets the flags.
++define i32 @copy(i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: copy:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l %d3, -(%sp)
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.l (12,%sp), %d1
++; CHECK-NEXT:    add.l (16,%sp), %d1
++; CHECK-NEXT:    movem.l %d1, -(%sp)
++; CHECK-NEXT:    movem.l (%sp)+, %d0
++; CHECK-NEXT:    bpl .LBB2_2
++; CHECK-NEXT:  | %bb.1: | %neg
++; CHECK-NEXT:    move.l %d1, %d0
++; CHECK-NEXT:    neg.l %d0
++; CHECK-NEXT:  .LBB2_2: | %done
++; CHECK-NEXT:    move.l %d1, %d2
++; CHECK-NEXT:    swap %d2
++; CHECK-NEXT:    move.l %d0, %d3
++; CHECK-NEXT:    muls %d2, %d3
++; CHECK-NEXT:    move.l %d0, %d2
++; CHECK-NEXT:    swap %d2
++; CHECK-NEXT:    muls %d1, %d2
++; CHECK-NEXT:    add.w %d3, %d2
++; CHECK-NEXT:    swap %d2
++; CHECK-NEXT:    clr.w %d2
++; CHECK-NEXT:    mulu %d1, %d0
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    move.l (%sp)+, %d3
++; CHECK-NEXT:    rts
++  %x = add i32 %a, %b
++  %c = icmp slt i32 %x, 0
++  br i1 %c, label %neg, label %done
++neg:
++  %n = sub i32 0, %x
++  br label %done
++done:
++  %m = phi i32 [ %x, %0 ], [ %n, %neg ]
++  %r = mul i32 %m, %x
++  ret i32 %r
++}
++
++; The store sets the flags.
++define i32 @store(ptr %p, i32 %a, i32 %b) nounwind {
++; CHECK-LABEL: store:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (12,%sp), %d0
++; CHECK-NEXT:    move.l (8,%sp), %d1
++; CHECK-NEXT:    eor.l %d0, %d1
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.l %d1, (%a0)
++; CHECK-NEXT:    ble .LBB3_2
++; CHECK-NEXT:  | %bb.1: | %t
++; CHECK-NEXT:    jsr g
++; CHECK-NEXT:    moveq #1, %d0
++; CHECK-NEXT:    rts
++; CHECK-NEXT:  .LBB3_2: | %f
++; CHECK-NEXT:    moveq #2, %d0
++; CHECK-NEXT:    rts
++  %x = xor i32 %a, %b
++  store i32 %x, ptr %p
++  %c = icmp sgt i32 %x, 0
++  br i1 %c, label %t, label %f
++t:
++  call void @g()
++  ret i32 1
++f:
++  ret i32 2
++}
++
++; An address is copied and changed in one step.
++define void @copy_address(ptr %p) nounwind {
++; CHECK-LABEL: copy_address:
++; CHECK:       | %bb.0:
++; CHECK-NEXT:    move.l (4,%sp), %a0
++; CHECK-NEXT:    move.l %a0, %a1
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    movep.l %d0,0(%a1)
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    addq.l #1, %a0
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    movep.l %d0,0(%a0)
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    |APP
++; CHECK-NEXT:    movep.l %d0,0(%a1)
++; CHECK-NEXT:    |NO_APP
++; CHECK-NEXT:    rts
++  %q = getelementptr i8, ptr %p, i32 1
++  call void asm sideeffect "movep.l %d0,0($0)", "a"(ptr %p)
++  call void asm sideeffect "movep.l %d0,0($0)", "a"(ptr %q)
++  call void asm sideeffect "movep.l %d0,0($0)", "a"(ptr %p)
++  ret void
++}
++
++declare void @g()
+diff --git a/llvm/test/CodeGen/M68k/jump-table.ll b/llvm/test/CodeGen/M68k/jump-table.ll
+new file mode 100644
+index 000000000..c6261d772
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/jump-table.ll
+@@ -0,0 +1,87 @@
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M680X0
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -relocation-model=pic -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M680X0
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68020 -code-model=large -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,M680X0
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M5206 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,COLDFIRE
++; RUN: llc < %s -mtriple=m68k-linux -mcpu=M68000 -filetype=obj | llvm-objdump -r - | FileCheck %s --check-prefix=RELOC
++
++; The table is behind the jump and has offsets of 16 bits. It needs no
++; relocations.
++; RELOC-NOT: .LJTI
++
++define i32 @small(i32 %n) nounwind {
++; CHECK-LABEL: small:
++; M680X0:        add.w [[R:%d[0-7]]], [[R]]
++; M680X0-NEXT:   move.w (.LJTI0_0,%pc,[[R]].w), [[R]]
++; M680X0-NEXT:   jmp (.LJTI0_0,%pc,[[R]].w)
++; COLDFIRE:      add.l [[R:%d[0-7]]], [[R]]
++; COLDFIRE-NEXT: move.w (.LJTI0_0,%pc,[[R]]), [[R]]
++; COLDFIRE-NEXT: ext.l [[R]]
++; COLDFIRE-NEXT: jmp (.LJTI0_0,%pc,[[R]])
++; CHECK-NEXT:  .LJTI0_0:
++; CHECK-NEXT:    .short .LBB0_{{[0-9]+}}-.LJTI0_0
++entry:
++  switch i32 %n, label %other [
++    i32 0, label %a
++    i32 1, label %b
++    i32 2, label %c
++    i32 3, label %d
++    i32 4, label %e
++  ]
++a:
++  call void asm sideeffect "nop", ""()
++  ret i32 7
++b:
++  call void asm sideeffect "nop", ""()
++  ret i32 19
++c:
++  call void asm sideeffect "nop", ""()
++  ret i32 3
++d:
++  call void asm sideeffect "nop", ""()
++  ret i32 5
++e:
++  call void asm sideeffect "nop", ""()
++  ret i32 1
++other:
++  ret i32 0
++}
++
++; Nobody knows how long this asm statement is: use offsets of 32 bits.
++define i32 @large(i32 %n) nounwind {
++; CHECK-LABEL: large:
++; M680X0:        add.w [[R:%d[0-7]]], [[R]]
++; M680X0-NEXT:   add.w [[R]], [[R]]
++; M680X0-NEXT:   move.l (.LJTI1_0,%pc,[[R]].w), [[R]]
++; M680X0-NEXT:   jmp (.LJTI1_0,%pc,[[R]])
++; COLDFIRE:      add.l [[R:%d[0-7]]], [[R]]
++; COLDFIRE-NEXT: add.l [[R]], [[R]]
++; COLDFIRE-NEXT: move.l (.LJTI1_0,%pc,[[R]]), [[R]]
++; COLDFIRE-NEXT: jmp (.LJTI1_0,%pc,[[R]])
++; CHECK-NEXT:  .LJTI1_0:
++; CHECK-NEXT:    .long .LBB1_{{[0-9]+}}-.LJTI1_0
++entry:
++  switch i32 %n, label %other [
++    i32 0, label %a
++    i32 1, label %b
++    i32 2, label %c
++    i32 3, label %d
++    i32 4, label %e
++  ]
++a:
++  call void asm sideeffect ".space 40000, 0x4e", ""()
++  ret i32 7
++b:
++  call void asm sideeffect "nop", ""()
++  ret i32 19
++c:
++  call void asm sideeffect "nop", ""()
++  ret i32 3
++d:
++  call void asm sideeffect "nop", ""()
++  ret i32 5
++e:
++  call void asm sideeffect "nop", ""()
++  ret i32 1
++other:
++  ret i32 0
++}
+diff --git a/llvm/test/CodeGen/M68k/loops.ll b/llvm/test/CodeGen/M68k/loops.ll
+index ac543bfa9..b9b17850f 100644
+--- a/llvm/test/CodeGen/M68k/loops.ll
++++ b/llvm/test/CodeGen/M68k/loops.ll
+@@ -166,21 +166,17 @@ define dso_local range(i32 -1, 64) i32 @find(ptr nofree noundef readonly capture
+ ; CHECK-LABEL: find:
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+-; CHECK-NEXT:    move.l %d3, -(%sp)
+-; CHECK-NEXT:    .cfi_def_cfa_offset 8
+ ; CHECK-NEXT:    move.l %d2, -(%sp)
+-; CHECK-NEXT:    .cfi_def_cfa_offset 12
+-; CHECK-NEXT:    .cfi_offset %d2, -12
+-; CHECK-NEXT:    .cfi_offset %d3, -8
++; CHECK-NEXT:    .cfi_def_cfa_offset 8
++; CHECK-NEXT:    .cfi_offset %d2, -8
+ ; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    moveq #63, %d1
+-; CHECK-NEXT:    move.b (19,%sp), %d2
+-; CHECK-NEXT:    move.l (12,%sp), %a1
++; CHECK-NEXT:    move.b (15,%sp), %d2
++; CHECK-NEXT:    move.l (8,%sp), %a1
+ ; CHECK-NEXT:    move.w #-1, %a0
+ ; CHECK-NEXT:  .LBB5_1: | %for.body
+ ; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
+-; CHECK-NEXT:    move.b (%a1), %d3
+-; CHECK-NEXT:    cmp.b %d2, %d3
++; CHECK-NEXT:    cmp.b (%a1), %d2
+ ; CHECK-NEXT:    beq .LBB5_4
+ ; CHECK-NEXT:  | %bb.2: | %for.inc
+ ; CHECK-NEXT:    | in Loop: Header=BB5_1 Depth=1
+@@ -191,7 +187,6 @@ define dso_local range(i32 -1, 64) i32 @find(ptr nofree noundef readonly capture
+ ; CHECK-NEXT:    move.l %a0, %d0
+ ; CHECK-NEXT:  .LBB5_4: | %return
+ ; CHECK-NEXT:    move.l (%sp)+, %d2
+-; CHECK-NEXT:    move.l (%sp)+, %d3
+ ; CHECK-NEXT:    rts
+ entry:
+   br label %for.body
+diff --git a/llvm/test/MC/M68k/data-range.s b/llvm/test/MC/M68k/data-range.s
+new file mode 100644
+index 000000000..dc35067ac
+--- /dev/null
++++ b/llvm/test/MC/M68k/data-range.s
+@@ -0,0 +1,12 @@
++| RUN: not llvm-mc -triple=m68k -filetype=obj %s -o /dev/null 2>&1 | FileCheck %s
++
++| An offset that is too large was cut off without a message.
++a:
++	.space 40000
++b:
++	.short b-a
++| CHECK: [[#@LINE+1]]:{{[0-9]+}}: error: value {{.*}}out of range
++	.short a-c
++	bra b
++	.space 40
++c:
+-- 
+2.53.0
+

@@ -1,0 +1,367 @@
+From ba1917e9cbdc3bfd0be50efa90ecd27b2f096d2d Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 01:24:01 +0100
+Subject: [PATCH] [M68k] Do not sign-extend a spilled word in an address
+ register with EXT
+
+A word can be sign-extended to 32 bits in an address register, because MOVEA.W
+does that. When the word was on the stack, the load was combined with the
+extension into MOVSXd32p16, which became MOVE.W and EXT.L. There is no EXT for
+address registers: "ext.l %a5" was encoded as "ext.l %d5" and changed another
+register.
+
+- The loads of words that sign-extend accept address registers, as MOVEA.W.
+- A value on the stack is only combined with an instruction if the new
+  instruction accepts all registers of the old one.
+- An error if an instruction gets an address register where only a data register
+  is possible, or the other way round, instead of wrong code.
+
+Also correct the kill flags when a comparison is moved behind a copy, and when
+a repeated test is removed. A register that is still needed was marked as free.
+---
+ llvm/lib/Target/M68k/M68kExpandPseudo.cpp     |  4 +-
+ llvm/lib/Target/M68k/M68kInstrData.td         | 16 ++---
+ llvm/lib/Target/M68k/M68kInstrInfo.cpp        | 47 ++++++++++++++-
+ llvm/lib/Target/M68k/M68kPeephole.cpp         |  1 +
+ .../M68k/MCTargetDesc/M68kMCCodeEmitter.cpp   | 18 +++++-
+ .../test/CodeGen/M68k/copy-behind-compare.mir | 60 +++++++++++++++++++
+ llvm/test/CodeGen/M68k/extend-spilled-word.ll | 33 ++++++++++
+ llvm/test/CodeGen/M68k/extend-unused.mir      | 15 +++++
+ 8 files changed, 180 insertions(+), 14 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/copy-behind-compare.mir
+ create mode 100644 llvm/test/CodeGen/M68k/extend-spilled-word.ll
+ create mode 100644 llvm/test/CodeGen/M68k/extend-unused.mir
+
+diff --git a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+index 9ee2be42d..39ca36397 100644
+--- a/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
++++ b/llvm/lib/Target/M68k/M68kExpandPseudo.cpp
+@@ -200,7 +200,7 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+     return TII->ExpandMOVSZX_RM(MIB, true, TII->get(M68k::MOV8dq), MVT::i32,
+                                 MVT::i8);
+   case M68k::MOVSXd32q16:
+-    return TII->ExpandMOVSZX_RM(MIB, true, TII->get(M68k::MOV16dq), MVT::i32,
++    return TII->ExpandMOVSZX_RM(MIB, true, TII->get(M68k::MOV16rq), MVT::i32,
+                                 MVT::i16);
+ 
+   case M68k::MOVZXd16q8:
+@@ -210,7 +210,7 @@ bool M68kExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
+     return TII->ExpandMOVSZX_RM(MIB, false, TII->get(M68k::MOV8dq), MVT::i32,
+                                 MVT::i8);
+   case M68k::MOVZXd32q16:
+-    return TII->ExpandMOVSZX_RM(MIB, false, TII->get(M68k::MOV16dq), MVT::i32,
++    return TII->ExpandMOVSZX_RM(MIB, false, TII->get(M68k::MOV16rq), MVT::i32,
+                                 MVT::i16);
+ 
+   // ColdFire has only MOVEM.L. The slots are large enough for that, see
+diff --git a/llvm/lib/Target/M68k/M68kInstrData.td b/llvm/lib/Target/M68k/M68kInstrData.td
+index 891f948f7..ea5bf8a14 100644
+--- a/llvm/lib/Target/M68k/M68kInstrData.td
++++ b/llvm/lib/Target/M68k/M68kInstrData.td
+@@ -764,38 +764,38 @@ def MOVI32ri : MxPseudoMove_DI<MxType32r>;
+ /// extend the value if the registers are completely different we need to move
+ /// first.
+ foreach EXT = ["S", "Z"] in {
++  // MOVEA.W sign-extends, but nothing can zero-extend in an address register.
++  defvar Ext32 = !if(!eq(EXT, "S"), MxType32r, MxType32d);
+   let hasSideEffects = 0 in {
+ 
+     def MOV#EXT#Xd16d8  : MxPseudoMove_RR<MxType16d,  MxType8d>;
+     // Two different registers allow moveq #0 and move instead of a long AND.
+     let Constraints = !if(!eq(EXT, "Z"), "@earlyclobber $dst", "") in
+     def MOV#EXT#Xd32d8  : MxPseudoMove_RR<MxType32d,  MxType8d>;
+-    // MOVEA.W sign-extends, but nothing can zero-extend in an address register.
+     let Constraints = !if(!eq(EXT, "Z"), "@earlyclobber $dst", "") in
+-    def MOV#EXT#Xd32d16
+-        : MxPseudoMove_RR<!if(!eq(EXT, "S"), MxType32r, MxType32d), MxType16r>;
++    def MOV#EXT#Xd32d16 : MxPseudoMove_RR<Ext32, MxType16r>;
+ 
+     let mayLoad = 1 in {
+ 
+       def MOV#EXT#Xd16j8   : MxPseudoMove_RM<MxType16d,  MxType8.JOp>;
+       def MOV#EXT#Xd32j8   : MxPseudoMove_RM<MxType32d,  MxType8.JOp>;
+-      def MOV#EXT#Xd32j16  : MxPseudoMove_RM<MxType32d, MxType16.JOp>;
++      def MOV#EXT#Xd32j16  : MxPseudoMove_RM<Ext32, MxType16.JOp>;
+ 
+       def MOV#EXT#Xd16p8   : MxPseudoMove_RM<MxType16d,  MxType8.POp>;
+       def MOV#EXT#Xd32p8   : MxPseudoMove_RM<MxType32d,  MxType8.POp>;
+-      def MOV#EXT#Xd32p16  : MxPseudoMove_RM<MxType32d, MxType16.POp>;
++      def MOV#EXT#Xd32p16  : MxPseudoMove_RM<Ext32, MxType16.POp>;
+ 
+       def MOV#EXT#Xd16f8   : MxPseudoMove_RM<MxType16d,  MxType8.FOp>;
+       def MOV#EXT#Xd32f8   : MxPseudoMove_RM<MxType32d,  MxType8.FOp>;
+-      def MOV#EXT#Xd32f16  : MxPseudoMove_RM<MxType32d, MxType16.FOp>;
++      def MOV#EXT#Xd32f16  : MxPseudoMove_RM<Ext32, MxType16.FOp>;
+ 
+       def MOV#EXT#Xd16b8   : MxPseudoMove_RM<MxType16d,  MxType8.BOp>;
+       def MOV#EXT#Xd32b8   : MxPseudoMove_RM<MxType32d,  MxType8.BOp>;
+-      def MOV#EXT#Xd32b16  : MxPseudoMove_RM<MxType32d,  MxType16.BOp>;
++      def MOV#EXT#Xd32b16  : MxPseudoMove_RM<Ext32, MxType16.BOp>;
+ 
+       def MOV#EXT#Xd16q8   : MxPseudoMove_RM<MxType16d,  MxType8.QOp>;
+       def MOV#EXT#Xd32q8   : MxPseudoMove_RM<MxType32d,  MxType8.QOp>;
+-      def MOV#EXT#Xd32q16  : MxPseudoMove_RM<MxType32d,  MxType16.QOp>;
++      def MOV#EXT#Xd32q16  : MxPseudoMove_RM<Ext32, MxType16.QOp>;
+ 
+     }
+   }
+diff --git a/llvm/lib/Target/M68k/M68kInstrInfo.cpp b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+index f6cabbb93..01c4761d6 100644
+--- a/llvm/lib/Target/M68k/M68kInstrInfo.cpp
++++ b/llvm/lib/Target/M68k/M68kInstrInfo.cpp
+@@ -582,11 +582,21 @@ bool M68kInstrInfo::ExpandMOVSZX_RM(MachineInstrBuilder &MIB, bool IsSigned,
+   MIB->setDesc(Desc);
+   MIB->getOperand(0).setReg(SubDst);
+ 
++  // MOVEA.W always sign-extends.
++  if (M68k::AR32RegClass.contains(Dst)) {
++    assert(IsSigned && MVTSrc == MVT::i16 && "Cannot extend this in An");
++    MIB.addReg(Dst, RegState::ImplicitDefine);
++    return true;
++  }
++
+   if (ClearFirst) {
+     MIB.addReg(Dst, RegState::Implicit).addReg(Dst, RegState::ImplicitDefine);
+     return true;
+   }
+ 
++  // The extension uses it, even if nothing uses the result.
++  MIB->getOperand(0).setIsDead(false);
++
+   MachineBasicBlock::iterator I = MIB.getInstr();
+   I++;
+ 
+@@ -924,15 +934,26 @@ static bool moveCompareBehind(const M68kInstrInfo &TII,
+       }
+     if (!Scratch)
+       return false;
++    for (auto I = std::next(Compare); I != MI; ++I)
++      I->clearRegisterKills(Overwritten, &RI);
+     BuildMI(MBB, MI, DL, TII.get(Move), Scratch).addReg(Overwritten);
+     for (MachineOperand &MO : Compare->explicit_operands())
+       if (MO.isReg() && MO.getReg() == Overwritten)
+         MO.setReg(Scratch);
+   }
+-  // What these instructions use is still needed behind them.
+-  for (MachineOperand &MO : Compare->explicit_operands())
++  // The comparison of a part of a register can also have the whole register as
++  // an operand. Behind the copy that is another value, which is not dead.
++  for (unsigned I = Compare->getNumOperands(); I-- > 0;) {
++    const MachineOperand &MO = Compare->getOperand(I);
++    if (MO.isReg() && MO.isImplicit() && MO.isUse() &&
++        RI.regsOverlap(MO.getReg(), DstReg))
++      Compare->removeOperand(I);
++  }
++  // What the comparison uses is still needed behind these instructions and
++  // behind the copy.
++  for (MachineOperand &MO : Compare->operands())
+     if (MO.isReg())
+-      for (auto I = std::next(Compare); I != MI; ++I)
++      for (auto I = std::next(Compare); I != std::next(MI); ++I)
+         I->clearRegisterKills(MO.getReg(), &RI);
+   MBB.splice(std::next(MI), &MBB, Compare);
+   return true;
+@@ -1493,6 +1514,26 @@ MachineInstr *M68kInstrInfo::foldMemoryOperandImpl(
+     Offset += 3 - Bit / 8;
+   }
+ 
++  // The form with memory can have fewer registers to choose from.
++  auto IsAllowed = [&](const MachineOperand &Op, unsigned NewOpNum) {
++    if (!Op.isReg() || Op.isImplicit())
++      return true;
++    const TargetRegisterClass *RC = GetClass(Op);
++    const TargetRegisterClass *NewRC = getRegClass(Desc, NewOpNum);
++    return RC && (!NewRC || NewRC->hasSubClassEq(RC));
++  };
++  // An address has two operands.
++  unsigned NewOpNum = 0;
++  if (IsCompare && !IsAllowed(MI.getOperand(1), NewOpNum++))
++    return nullptr;
++  for (const auto &[I, Op] : llvm::enumerate(MI.operands())) {
++    if (I == OpNum)
++      NewOpNum += 2;
++    else if (!(IsReadWrite && I == 1) && !(IsCompare && I == 1) &&
++             !IsAllowed(Op, NewOpNum++))
++      return nullptr;
++  }
++
+   MachineInstrBuilder MIB(
+       MF, MF.CreateMachineInstr(Desc, MI.getDebugLoc(), /*NoImplicit=*/true));
+   if (IsCompare)
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index 02d776341..4f31504e9 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -386,6 +386,7 @@ bool M68kPeephole::changeCompareWithZero(MachineInstr &MI) const {
+     MachineBasicBlock::iterator I = MI;
+     do {
+       --I;
++      I->clearRegisterKills(M68k::CCR, TRI);
+       for (MachineOperand &MO : I->operands())
+         if (MO.isReg() && MO.isDef() && MO.getReg() == M68k::CCR)
+           MO.setIsDead(false);
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+index 3cbf107b0..1d194f478 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+@@ -16,6 +16,7 @@
+ #include "MCTargetDesc/M68kFixupKinds.h"
+ #include "MCTargetDesc/M68kMCTargetDesc.h"
+ 
++#include "llvm/ADT/STLExtras.h"
+ #include "llvm/MC/MCCodeEmitter.h"
+ #include "llvm/MC/MCContext.h"
+ #include "llvm/MC/MCExpr.h"
+@@ -377,7 +378,22 @@ void M68kMCCodeEmitter::encodeInstruction(const MCInst &MI,
+     return;
+   }
+ 
+-  // Try using the new method first.
++  // Three bits for a register do not tell %a5 from %d5.
++  const MCRegisterInfo &RI = *Ctx.getRegisterInfo();
++  for (const auto &[Op, Info] :
++       llvm::zip(MI, MCII.get(MI.getOpcode()).operands())) {
++    int16_t ClassID = MCII.getOpRegClassID(Info, 0);
++    if (!Op.isReg() || !Op.getReg() || ClassID < 0)
++      continue;
++    const MCRegisterClass &RC = RI.getRegClass(ClassID);
++    bool IsAddress = M68kII::isAddressRegister(Op.getReg());
++    if (none_of(RC, [&](MCPhysReg Reg) {
++          return M68kII::isAddressRegister(Reg) == IsAddress;
++        }))
++      report_fatal_error(Twine("Wrong kind of register for ") +
++                         MCII.getName(MI.getOpcode()));
++  }
++
+   APInt EncodedInst(16, 0U);
+   APInt Scratch(64, 0U); // One APInt word is enough.
+   unsigned FirstFixup = Fixups.size();
+diff --git a/llvm/test/CodeGen/M68k/copy-behind-compare.mir b/llvm/test/CodeGen/M68k/copy-behind-compare.mir
+new file mode 100644
+index 000000000..5616642c2
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/copy-behind-compare.mir
+@@ -0,0 +1,60 @@
++# RUN: llc -mtriple=m68k -mcpu=M68020 -run-pass=postrapseudos -verify-machineinstrs \
++# RUN:   %s -o - | FileCheck %s
++
++# A copy does not keep the condition codes, so the comparison moves behind it.
++# Kill flags of the old place must not remain: %d7 has another value there, and
++# %d2 is still needed.
++
++--- |
++  define void @new_value() { ret void }
++  define void @killed_between() { ret void }
++  define void @killed_by_copy() { ret void }
++...
++---
++name: new_value
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $bd0, $bd3, $d7
++    ; CHECK-LABEL: name: new_value
++    ; CHECK:      $bd1 = MOV8dd $bd7
++    ; CHECK-NEXT: $bd7 = MOV8dd $bd3
++    ; CHECK-NEXT: CMP8dd killed $bd0, $bd1, implicit-def $ccr{{$}}
++    CMP8dd killed $bd0, $bd7, implicit-def $ccr, implicit killed $d7
++    $bd7 = COPY killed $bd3
++    $bd3 = SETd8ne implicit killed $ccr
++    CMP8di 0, $bd7, implicit-def $ccr
++    $bd2 = SETd8ne implicit killed $ccr
++    RTS implicit $bd3, implicit $bd2
++...
++---
++name: killed_between
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $d2, $d6
++    ; CHECK-LABEL: name: killed_between
++    ; CHECK:      MOVM32pm_P 4, $sp, $d2
++    ; CHECK-NEXT: $bd0 = MOV8dd $bd2
++    ; CHECK-NEXT: $d2 = MOV32rr $d6
++    ; CHECK-NEXT: CMP8dd $bd0, $bd6
++    CMP8dd $bd2, $bd6, implicit-def $ccr
++    MOVM32pm_P 4, $sp, killed $d2
++    $d2 = COPY killed $d6
++    $bd3 = SETd8ne implicit killed $ccr
++    RTS implicit $bd3, implicit $d2
++...
++---
++name: killed_by_copy
++tracksRegLiveness: true
++body: |
++  bb.0:
++    liveins: $wd2, $bd1
++    ; CHECK-LABEL: name: killed_by_copy
++    ; CHECK-NOT: killed $wd2
++    ; CHECK:     RTS
++    CMP8dd $bd2, killed $bd1, implicit-def $ccr
++    $bd1 = COPY $bd2, implicit killed $wd2
++    $bd3 = SETd8gt implicit killed $ccr
++    RTS implicit $bd3, implicit $bd1
++...
+diff --git a/llvm/test/CodeGen/M68k/extend-spilled-word.ll b/llvm/test/CodeGen/M68k/extend-spilled-word.ll
+new file mode 100644
+index 000000000..3b8533805
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/extend-spilled-word.ll
+@@ -0,0 +1,33 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68020 -O1 -code-model=large \
++; RUN:   -relocation-model=static -verify-machineinstrs | FileCheck %s
++
++; A sign-extended word can live in an address register. When the word was on the
++; stack, the load and the extension were combined into a load followed by EXT,
++; which does not exist for address registers: "ext.l %a5" was encoded as
++; "ext.l %d5". MOVEA.W extends the value itself.
++
++; CHECK-LABEL: t2:
++; CHECK:     move.w ({{[0-9]+}},%sp), %a{{[0-9]}}
++; CHECK-NOT: ext.l %a
++
++define i8 @t2(i32 %v0, i8 %v1, i1 %cmp85, i64 %conv87, i64 %conv103) {
++entry:
++  %conv12 = sext i8 %v1 to i16
++  %rem = urem i32 1, %v0
++  br label %for.body
++
++for.cond.cleanup:                                 ; preds = %for.body
++  %cond187.in.idx = select i1 %cmp97, i32 0, i32 0
++  ret i8 %v1
++
++for.body:                                         ; preds = %for.body, %entry
++  %v7.0262 = phi i8 [ 0, %entry ], [ %conv108, %for.body ]
++  %call10 = tail call i8 null(i64 0, i64 %conv87, i16 signext %conv12)
++  %conv96 = sext i8 %v7.0262 to i32
++  %cmp97 = icmp ne i32 0, %conv96
++  %conv99 = zext i1 %cmp97 to i64
++  %cmp104 = icmp slt i64 %conv99, %conv103
++  %conv108 = sext i1 %cmp104 to i8
++  %conv16211 = trunc i32 %rem to i16
++  br i1 %cmp85, label %for.cond.cleanup, label %for.body
++}
+diff --git a/llvm/test/CodeGen/M68k/extend-unused.mir b/llvm/test/CodeGen/M68k/extend-unused.mir
+new file mode 100644
+index 000000000..45a2b77bc
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/extend-unused.mir
+@@ -0,0 +1,15 @@
++# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=m68k-expand-pseudo \
++# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
++
++# A volatile load whose value is not used. The extension uses the register.
++
++# CHECK:      $wd0 = MOV16rp 4, $sp
++# CHECK-NEXT: $d0 = EXT32 $d0
++---
++name: unused
++tracksRegLiveness: true
++body: |
++  bb.0:
++    dead $d0 = MOVSXd32p16 4, $sp, implicit-def dead $ccr
++    RTS
++...
+-- 
+2.53.0
+
