@@ -7,9 +7,6 @@ has the rest: how to change the compiler, how to check a change, and what is nex
 State of 1 January 2027: patches 0001 to 0038 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
-Patch 0038 passes the LLVM and clang tests, `tests/run.sh`, `abi.sh`, the FPU and software floating point tests and the
-games. When it was pushed, GCC's test suites, the random programs and ColdFire were still running with it.
-
 ## Goal
 
 A good C compiler for the 68000 (Atari ST, Amiga), as close to gcc as possible in size

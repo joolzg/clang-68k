@@ -226,7 +226,7 @@ of the GCC programs at -O2 and -Os for each CPU.
 
 `tests/random-int.py` makes random programs with 8 to 64-bit arithmetic and compares them with the compiler of the
 PC. It also checks the code with LLVM's verifier, which finds mistakes that do not change the result of the program.
-It found the bugs of patches 0030 and 0035. With patch 0037, 4400 programs for the 68000, 68020, 68040 and three
+It found the bugs of patches 0030 and 0035. With patch 0038, 4400 programs for the 68000, 68020, 68040 and three
 ColdFire CPUs at -O0 to -O3 and -Os give no difference.
 
 ColdFire was tested with qemu, against gcc:
