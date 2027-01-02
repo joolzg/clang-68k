@@ -1,0 +1,1366 @@
+From deb83bf3dad85e35dee0cca3b8797acc7f91c98d Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 00:24:11 +0100
+Subject: [PATCH] [M68k] End loops with DBcc, and count 32 bits with DBRA
+
+- A branch out of a loop and the DBRA right after it become one DBcc, e.g.
+  "bls exit ; dbra %d0,loop" -> "dbls %d0,loop ; bls exit".
+- A 32-bit variable that counts down to zero uses DBRA for its low half. Behind
+  the loop, CLR.W, SUBQ.L and BCC borrow from the high half. Not at -Os.
+- "while (x && --n)" is split before instruction selection, so that the counter
+  has its own branch.
+- The register of a byte or word that a loop loads with zeros above it is
+  cleared once before the loop. Where the register is also part of the address,
+  this replaces SWAP, CLR, SWAP.
+- The assembler checks the distance of DBcc with every condition, and uses a
+  longer branch where it is too far.
+---
+ llvm/lib/Target/M68k/M68kInstrControl.td      |  51 ++-
+ llvm/lib/Target/M68k/M68kLoopCounter.cpp      | 147 ++++++-
+ llvm/lib/Target/M68k/M68kPeephole.cpp         | 369 +++++++++++++++++-
+ .../M68k/MCTargetDesc/M68kAsmBackend.cpp      |  20 +
+ .../M68k/MCTargetDesc/M68kMCCodeEmitter.cpp   |  26 +-
+ .../CodeGen/M68k/Arith/division-guarded.ll    |  23 +-
+ .../CodeGen/M68k/Control/ccr-live-copy.ll     |  18 +-
+ llvm/test/CodeGen/M68k/dbcc.ll                | 197 ++++++++++
+ llvm/test/CodeGen/M68k/late-peephole.ll       |  11 +-
+ llvm/test/CodeGen/M68k/loops.ll               |   7 +-
+ llvm/test/CodeGen/M68k/outer-loops.ll         |  10 +-
+ llvm/test/CodeGen/M68k/push-arguments.ll      |   9 +-
+ llvm/test/CodeGen/M68k/search-loop.ll         |   5 +-
+ llvm/test/MC/M68k/Control/dbcc.s              |  47 +++
+ 14 files changed, 876 insertions(+), 64 deletions(-)
+ create mode 100644 llvm/test/CodeGen/M68k/dbcc.ll
+ create mode 100644 llvm/test/MC/M68k/Control/dbcc.s
+
+diff --git a/llvm/lib/Target/M68k/M68kInstrControl.td b/llvm/lib/Target/M68k/M68kInstrControl.td
+index f64a072ed..bf7b4fcc2 100644
+--- a/llvm/lib/Target/M68k/M68kInstrControl.td
++++ b/llvm/lib/Target/M68k/M68kInstrControl.td
+@@ -281,17 +281,28 @@ def : Pat<(br bb:$target), (BRA8 MxBrTarget8:$target)>;
+ ///  16-BIT DISPLACEMENT
+ /// -------------------------------------------------
+ // Decrements the low word of the register and branches unless it is -1 then. CCR
+-// does not change. This is made of SUB and BCC after register allocation.
+-let isBranch = 1, isTerminator = 1, Constraints = "$src = $dst" in
+-def DBRA : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxBrTarget16:$target),
+-                  "dbra\t$dst, $target", []> {
++// does not change. This is made of SUB and BCC after register allocation. With a
++// condition, the instruction does nothing at all if that is true.
++class MxDBcc<string cc, string condition>
++    : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxBrTarget16:$target),
++             "db"#cc#"\t$dst, $target", []> {
++  let isBranch = 1;
++  let isTerminator = 1;
++  let Constraints = "$src = $dst";
+   let Predicates = [IsM680x0];
+   let Inst = (ascend
+-    (descend 0b0101, MxCCf.Value, 0b11001, (operand "$dst", 3)),
++    (descend 0b0101, !cast<MxEncCondOp>("MxCC"#condition).Value, 0b11001,
++             (operand "$dst", 3)),
+     (operand "$target", 16, (encoder "encodePCRelImm<16>"))
+   );
+ }
+ 
++def DBRA : MxDBcc<"ra", "f">;
++let Uses = [CCR] in
++foreach cc = [ "cc", "ls", "lt", "eq", "mi", "ne", "ge",
++               "cs", "pl", "gt", "hi", "vc", "le", "vs"] in
++  def DB#cc : MxDBcc<cc, cc>;
++
+ // The assembler backend replaces branches that are out of range by these. The
+ // 68000 has no long branches: the opposite condition branches over a JMP.
+ let isBranch = 1, isTerminator = 1, isCodeGenOnly = 1 in {
+@@ -315,12 +326,14 @@ foreach CC = [["cc", "cs"], ["ls", "hi"], ["lt", "ge"], ["eq", "ne"],
+ }
+ 
+ // dbra Dn, 1f ; bra.s 2f ; 1: jmp target ; 2:
+-let Constraints = "$src = $dst" in {
+-def DBRAFar : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxAL32:$target),
+-                     "dbra\t$dst, $target", []> {
++class MxDBccFar<string cc, string condition>
++    : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxAL32:$target),
++             "db"#cc#"\t$dst, $target", []> {
++  let Constraints = "$src = $dst";
+   let Predicates = [IsM680x0];
+   let Inst = (ascend
+-    (descend 0b0101, MxCCf.Value, 0b11001, (operand "$dst", 3)),
++    (descend 0b0101, !cast<MxEncCondOp>("MxCC"#condition).Value, 0b11001,
++             (operand "$dst", 3)),
+     0b0000000000000100, 0b0110000000000110,
+     (descend 0b0100111011, MxEncAddrMode_abs<"target", true>.EA),
+     (operand "$target", 32, (encoder "encodeRelocImm<32>"),
+@@ -329,17 +342,27 @@ def DBRAFar : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxAL32:$target),
+ }
+ 
+ // The same with BRA.L
+-def DBRA32 : MxInst<(outs MxDRD16:$dst),
+-                    (ins MxDRD16:$src, MxBrTarget32:$target),
+-                    "dbra\t$dst, $target", []> {
++class MxDBcc32<string cc, string condition>
++    : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxBrTarget32:$target),
++             "db"#cc#"\t$dst, $target", []> {
++  let Constraints = "$src = $dst";
++  let Predicates = [AtLeastM68020];
+   let Inst = (ascend
+-    (descend 0b0101, MxCCf.Value, 0b11001, (operand "$dst", 3)),
++    (descend 0b0101, !cast<MxEncCondOp>("MxCC"#condition).Value, 0b11001,
++             (operand "$dst", 3)),
+     0b0000000000000100, 0b0110000000000110, 0b0110000011111111,
+     (operand "$target", 32, (encoder "encodePCRelImm<32>"),
+                             (decoder "DecodeImm32"))
+   );
+-  let Predicates = [AtLeastM68020];
+ }
++
++def DBRAFar : MxDBccFar<"ra", "f">;
++def DBRA32 : MxDBcc32<"ra", "f">;
++let Uses = [CCR] in
++foreach cc = [ "cc", "ls", "lt", "eq", "mi", "ne", "ge",
++               "cs", "pl", "gt", "hi", "vc", "le", "vs"] in {
++  def DB#cc#"Far" : MxDBccFar<cc, cc>;
++  def DB#cc#"32" : MxDBcc32<cc, cc>;
+ }
+ }
+ 
+diff --git a/llvm/lib/Target/M68k/M68kLoopCounter.cpp b/llvm/lib/Target/M68k/M68kLoopCounter.cpp
+index f9fa35f4d..22c939b15 100644
+--- a/llvm/lib/Target/M68k/M68kLoopCounter.cpp
++++ b/llvm/lib/Target/M68k/M68kLoopCounter.cpp
+@@ -15,6 +15,10 @@
+ /// The late peephole pass makes one DBRA of these, if they are still together
+ /// and the counter is in a data register.
+ ///
++/// A 32-bit variable that only counts down to zero gets the same form, if the
++/// number of repetitions may need more than 16 bits. The peephole pass makes
++/// DBRA and a second step for the high half of that.
++///
+ /// This is done after loop strength reduction. M68kTTIImpl::canSaveCmp tells it
+ /// for which loops the comparison is going to disappear, so that it does not
+ /// keep a variable for it.
+@@ -34,12 +38,14 @@
+ #include "llvm/IR/IRBuilder.h"
+ #include "llvm/IR/Instructions.h"
+ #include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/PatternMatch.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+ #include "llvm/Transforms/Utils/Local.h"
+ #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
+ 
+ using namespace llvm;
++using namespace llvm::PatternMatch;
+ 
+ #define DEBUG_TYPE "m68k-loop-counter"
+ #define PASS_NAME "M68k loop counters"
+@@ -74,8 +80,10 @@ public:
+   bool runOnFunction(Function &F) override;
+ 
+   void getAnalysisUsage(AnalysisUsage &AU) const override {
+-    AU.setPreservesCFG();
++    AU.addRequired<DominatorTreeWrapperPass>();
++    AU.addPreserved<DominatorTreeWrapperPass>();
+     AU.addRequired<LoopInfoWrapperPass>();
++    AU.addPreserved<LoopInfoWrapperPass>();
+     AU.addRequired<ScalarEvolutionWrapperPass>();
+     AU.addRequired<TargetTransformInfoWrapperPass>();
+     AU.addRequired<TargetPassConfig>();
+@@ -89,6 +97,7 @@ char M68kLoopCounter::ID = 0;
+ } // end anonymous namespace
+ 
+ INITIALIZE_PASS_BEGIN(M68kLoopCounter, DEBUG_TYPE, PASS_NAME, false, false)
++INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
+ INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
+ INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
+ INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
+@@ -122,6 +131,31 @@ static bool isFreeCompare(ICmpInst *Cmp, const Loop *L) {
+   return false;
+ }
+ 
++/// Replace the counter at the end of \p L by one that ends below zero.
++static void setCounter(Loop *L, Value *Start, ScalarEvolution &SE) {
++  BasicBlock *Header = L->getHeader(), *Latch = L->getLoopLatch();
++  auto *Branch = cast<CondBrInst>(Latch->getTerminator());
++  auto *Cmp = cast<ICmpInst>(Branch->getCondition());
++  Type *CountTy = Start->getType();
++
++  IRBuilder<> B(Header, Header->begin());
++  PHINode *Counter = B.CreatePHI(CountTy, 2, "dbra.count");
++  B.SetInsertPoint(Branch);
++  Value *Sub = B.CreateBinaryIntrinsic(Intrinsic::usub_with_overflow, Counter,
++                                       ConstantInt::get(CountTy, 1));
++  Value *Next = B.CreateExtractValue(Sub, 0, "dbra.next");
++  Value *Done = B.CreateExtractValue(Sub, 1, "dbra.done");
++  Counter->addIncoming(Start, L->getLoopPreheader());
++  Counter->addIncoming(Next, Latch);
++  Branch->setCondition(Done);
++  if (Branch->getSuccessor(0) == Header)
++    Branch->swapSuccessors();
++
++  SE.forgetLoop(L);
++  RecursivelyDeleteTriviallyDeadInstructions(Cmp);
++  DeleteDeadPHIs(Header);
++}
++
+ bool M68kLoopCounter::addCounter(Loop *L, ScalarEvolution &SE,
+                                  const TargetTransformInfo &TTI) {
+   const SCEV *Taken;
+@@ -132,10 +166,8 @@ bool M68kLoopCounter::addCounter(Loop *L, ScalarEvolution &SE,
+   if (isFreeCompare(Cmp, L))
+     return false;
+ 
+-  BasicBlock *Preheader = L->getLoopPreheader(), *Header = L->getHeader(),
+-             *Latch = L->getLoopLatch();
+-  Instruction *At = Preheader->getTerminator();
+-  Type *CountTy = Type::getInt16Ty(Header->getContext());
++  Instruction *At = L->getLoopPreheader()->getTerminator();
++  Type *CountTy = Type::getInt16Ty(At->getContext());
+   Taken = SE.getTruncateOrZeroExtend(Taken, CountTy);
+   SCEVExpander Expander(SE, "dbra");
+   if (!Expander.isSafeToExpandAt(Taken, At) ||
+@@ -143,22 +175,92 @@ bool M68kLoopCounter::addCounter(Loop *L, ScalarEvolution &SE,
+     return false;
+   Value *Start = Expander.expandCodeFor(Taken, CountTy, At);
+ 
+-  IRBuilder<> B(Header, Header->begin());
+-  PHINode *Counter = B.CreatePHI(CountTy, 2, "dbra.count");
+-  B.SetInsertPoint(Branch);
+-  Value *Sub = B.CreateBinaryIntrinsic(Intrinsic::usub_with_overflow, Counter,
+-                                       ConstantInt::get(CountTy, 1));
+-  Value *Next = B.CreateExtractValue(Sub, 0, "dbra.next");
+-  Value *Done = B.CreateExtractValue(Sub, 1, "dbra.done");
+-  Counter->addIncoming(Start, Preheader);
+-  Counter->addIncoming(Next, Latch);
+-  Branch->setCondition(Done);
+-  if (Branch->getSuccessor(0) == Header)
+-    Branch->swapSuccessors();
++  setCounter(L, Start, SE);
++  return true;
++}
++
++/// If \p Cond is --n == 0 or --n != 0 with a variable of \p L that nothing else
++/// uses, return the variable.
++static PHINode *getDownCounter(Value *Cond, const Loop *L,
++                               CmpPredicate Predicate) {
++  auto *Cmp = dyn_cast<ICmpInst>(Cond);
++  if (!Cmp || Cmp->getPredicate() != Predicate || !Cmp->hasOneUse() ||
++      !match(Cmp->getOperand(1), m_Zero()))
++    return nullptr;
++  Value *Next = Cmp->getOperand(0), *Old;
++  if (!match(Next, m_Add(m_Value(Old), m_AllOnes())))
++    return nullptr;
++  auto *Phi = dyn_cast<PHINode>(Old);
++  if (!Phi || Phi->getParent() != L->getHeader() || !Phi->hasOneUse() ||
++      !Next->hasNUses(2) ||
++      Phi->getIncomingValueForBlock(L->getLoopLatch()) != Next)
++    return nullptr;
++  return Phi;
++}
++
++/// Make two branches of "while (x && --n != 0)", so that the second one is only
++/// for the counter. Instruction selection does the same, but it is too late.
++static bool splitLatch(Loop *L, ScalarEvolution &SE, DominatorTree &DT,
++                       LoopInfo &LI) {
++  BasicBlock *Header = L->getHeader(), *Latch = L->getLoopLatch();
++  if (!Latch || !L->getLoopPreheader() || Header->getParent()->hasOptSize())
++    return false;
++  auto *Branch = dyn_cast<CondBrInst>(Latch->getTerminator());
++  if (!Branch || Branch->getSuccessor(0) == Branch->getSuccessor(1))
++    return false;
++  // Continue if both are true, or leave if one of them is.
++  bool IsAnd = Branch->getSuccessor(0) == Header;
++  Value *Cond = Branch->getCondition(), *Other, *Count;
++  if (!Cond->hasOneUse() ||
++      !(IsAnd ? match(Cond, m_LogicalAnd(m_Value(Other), m_Value(Count)))
++              : match(Cond, m_LogicalOr(m_Value(Other), m_Value(Count)))))
++    return false;
++  CmpPredicate Predicate = IsAnd ? ICmpInst::ICMP_NE : ICmpInst::ICMP_EQ;
++  if (!getDownCounter(Count, L, Predicate)) {
++    // A select does not evaluate the second one if the first one decides.
++    std::swap(Other, Count);
++    if (isa<SelectInst>(Cond) || !getDownCounter(Count, L, Predicate))
++      return false;
++  }
+ 
++  BasicBlock *Exit = Branch->getSuccessor(IsAnd ? 1 : 0);
++  BasicBlock *Test = SplitBlock(Latch, Branch, &DT, &LI);
++  Instruction *Jump = Latch->getTerminator();
++  IRBuilder<> B(Jump);
++  if (IsAnd)
++    B.CreateCondBr(Other, Test, Exit);
++  else
++    B.CreateCondBr(Other, Exit, Test);
++  Jump->eraseFromParent();
++  for (PHINode &Phi : Exit->phis())
++    Phi.addIncoming(Phi.getIncomingValueForBlock(Test), Latch);
++  DT.insertEdge(Latch, Exit);
++  Branch->setCondition(Count);
++  cast<Instruction>(Cond)->eraseFromParent();
+   SE.forgetLoop(L);
+-  RecursivelyDeleteTriviallyDeadInstructions(Cmp);
+-  DeleteDeadPHIs(Header);
++  return true;
++}
++
++/// do { ... } while (--n != 0) with a 32-bit n that nothing else uses. There is
++/// more code behind the loop for the high half, so this is only for speed.
++static bool changeLongCounter(Loop *L, ScalarEvolution &SE) {
++  BasicBlock *Header = L->getHeader(), *Latch = L->getLoopLatch(),
++             *Preheader = L->getLoopPreheader();
++  if (!Latch || !Preheader || Header->getParent()->hasOptSize())
++    return false;
++  auto *Branch = dyn_cast<CondBrInst>(Latch->getTerminator());
++  if (!Branch || Branch->getSuccessor(0) == Branch->getSuccessor(1))
++    return false;
++  PHINode *Phi = getDownCounter(
++      Branch->getCondition(), L,
++      Branch->getSuccessor(0) == Header ? ICmpInst::ICMP_NE : ICmpInst::ICMP_EQ);
++  if (!Phi || !Phi->getType()->isIntegerTy(32))
++    return false;
++
++  IRBuilder<> B(Preheader->getTerminator());
++  Value *Start = B.CreateSub(Phi->getIncomingValueForBlock(Preheader),
++                             ConstantInt::get(Phi->getType(), 1));
++  setCounter(L, Start, SE);
+   return true;
+ }
+ 
+@@ -171,11 +273,14 @@ bool M68kLoopCounter::runOnFunction(Function &F) {
+           .getSubtargetImpl(F)
+           ->isColdFire())
+     return false;
++  auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
+   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
+   auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
+   auto &TTI = getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
+   bool Changed = false;
+-  for (Loop *L : LI.getLoopsInPreorder())
+-    Changed |= addCounter(L, SE, TTI);
++  for (Loop *L : LI.getLoopsInPreorder()) {
++    Changed |= splitLatch(L, SE, DT, LI);
++    Changed |= addCounter(L, SE, TTI) || changeLongCounter(L, SE);
++  }
+   return Changed;
+ }
+diff --git a/llvm/lib/Target/M68k/M68kPeephole.cpp b/llvm/lib/Target/M68k/M68kPeephole.cpp
+index cb27d37a9..5d57a0ec9 100644
+--- a/llvm/lib/Target/M68k/M68kPeephole.cpp
++++ b/llvm/lib/Target/M68k/M68kPeephole.cpp
+@@ -21,6 +21,7 @@
+ ///   seq %d0; andi.b #1,%d0  ->  seq %d0; neg.b %d0
+ ///   subq.w #1,%d0; bcc x    ->  dbra    %d0,x
+ ///   subq.w #1,%d0; bcs y; bra x               ->  dbra %d0,x; bra y
++///   bls y; dbra %d0,x       ->  dbls    %d0,x ; bls y
+ ///   lea (60,%sp),%a0; move.l (0,%a0,%d0),%d1  ->  move.l (60,%sp,%d0),%d1
+ ///   move.l #5,-(%sp)        ->  pea     5.w
+ ///   move.l (0,%sp),%d0      ->  move.l  (%sp),%d0
+@@ -36,11 +37,14 @@
+ 
+ #include "llvm/ADT/DepthFirstIterator.h"
+ #include "llvm/ADT/PostOrderIterator.h"
++#include "llvm/ADT/SmallSet.h"
+ #include "llvm/CodeGen/LivePhysRegs.h"
+ #include "llvm/CodeGen/LiveRegUnits.h"
++#include "llvm/CodeGen/MachineDominators.h"
+ #include "llvm/CodeGen/MachineFrameInfo.h"
+ #include "llvm/CodeGen/MachineFunctionPass.h"
+ #include "llvm/CodeGen/MachineInstrBuilder.h"
++#include "llvm/CodeGen/MachineLoopInfo.h"
+ #include "llvm/MC/MCDwarf.h"
+ 
+ #include <array>
+@@ -97,8 +101,16 @@ private:
+   void updateBits(const MachineInstr &MI, DataRegisterBits &Bits) const;
+   bool removeClear(MachineInstr &MI, unsigned Old) const;
+   bool removeClears(MachineFunction &MF) const;
++  bool keepZeros(MachineFunction &MF) const;
++  bool keepZero(MachineLoop &L, MachineInstr &Load) const;
++  bool hoistZero(MachineLoop &L, MCRegister Zero) const;
++  MachineBasicBlock::iterator getZeroPosition(MachineLoop &L,
++                                              MCRegister Zero) const;
++  void setZeroBefore(MachineLoop &L, MCRegister Zero,
++                     MachineBasicBlock::iterator At, const DebugLoc &DL) const;
+   bool isZeroExtendedByte(MachineInstr &MI, MCRegister Reg) const;
+   bool changeLoopBranch(MachineInstr &MI) const;
++  bool joinLoopExit(MachineBasicBlock &MBB) const;
+   bool copyLoopTest(MachineBasicBlock &MBB) const;
+   bool mergeAddress(MachineInstr &MI) const;
+   bool changeSavedRegisters(MachineBasicBlock &MBB) const;
+@@ -950,6 +962,204 @@ bool M68kPeephole::removeClears(MachineFunction &MF) const {
+   return Changed;
+ }
+ 
++/// Keep zeros in the upper part of a register during a whole loop.
++bool M68kPeephole::keepZeros(MachineFunction &MF) const {
++  auto IsClear = [](const MachineInstr &MI) {
++    return MI.getOpcode() == M68k::MOVQ && MI.getOperand(1).isImm() &&
++           MI.getOperand(1).getImm() == 0;
++  };
++  SmallVector<MachineInstr *, 4> Loads;
++  SmallVector<std::pair<MachineBasicBlock *, MCRegister>, 8> Clears;
++  for (MachineBasicBlock &MBB : MF)
++    for (MachineInstr &MI : MBB) {
++      if (IsClear(MI))
++        Clears.push_back({&MBB, MI.getOperand(0).getReg().asMCReg()});
++      if (MI.getOpcode() != M68k::SWAP32d || MI.getIterator() == MBB.begin())
++        continue;
++      MachineInstr &Load = *std::prev(MI.getIterator());
++      if (Load.mayLoad() && !Load.mayStore() &&
++          getWrittenBits(Load, MI.getOperand(0).getReg()) == 16)
++        Loads.push_back(&Load);
++    }
++  if (Loads.empty() && Clears.empty())
++    return false;
++  // The blocks are not those of before this pass.
++  MachineDominatorTree DT(MF);
++  MachineLoopInfo LI(DT);
++  bool Changed = false;
++  for (MachineInstr *Load : Loads)
++    if (MachineLoop *L = LI.getLoopFor(Load->getParent()))
++      Changed |= keepZero(*L, *Load);
++  SmallSet<std::pair<MachineLoop *, MCRegister>, 8> Done;
++  for (auto [MBB, Zero] : Clears)
++    if (MachineLoop *L = LI.getLoopFor(MBB))
++      if (Done.insert({L, Zero}).second)
++        Changed |= hoistZero(*L, Zero);
++  return Changed;
++}
++
++/// Return the place before \p L for MOVEQ #0 to \p Zero, or the end of the
++/// function if there is none. MOVEQ changes CCR, so it must be before an
++/// instruction that sets it.
++MachineBasicBlock::iterator
++M68kPeephole::getZeroPosition(MachineLoop &L, MCRegister Zero) const {
++  MachineBasicBlock *Before = L.getLoopPreheader();
++  if (!Before)
++    return MachineBasicBlock::iterator();
++  LiveRegUnits Entry(*TRI), After(*TRI);
++  Entry.addLiveIns(*L.getHeader());
++  After.addLiveOuts(*Before);
++  if (!Entry.available(Zero) || !After.available(Zero))
++    return MachineBasicBlock::iterator();
++  auto At = Before->end();
++  while (At != Before->begin() &&
++         (std::prev(At)->isTerminator() || !After.available(M68k::CCR))) {
++    --At;
++    if (At->isDebugInstr())
++      continue;
++    if (At->readsRegister(Zero, TRI) || At->modifiesRegister(Zero, TRI))
++      return MachineBasicBlock::iterator();
++    After.stepBackward(*At);
++  }
++  return After.available(M68k::CCR) ? At : MachineBasicBlock::iterator();
++}
++
++/// Clear \p Zero before \p L. It is live in the whole loop then.
++void M68kPeephole::setZeroBefore(MachineLoop &L, MCRegister Zero,
++                                 MachineBasicBlock::iterator At,
++                                 const DebugLoc &DL) const {
++  BuildMI(*L.getLoopPreheader(), At, DL, TII->get(M68k::MOVQ), Zero).addImm(0);
++  for (MachineBasicBlock *MBB : L.blocks()) {
++    MBB->removeLiveIn(Zero);
++    for (MCRegister Part : TRI->subregs(Zero))
++      MBB->removeLiveIn(Part);
++    MBB->addLiveIn(Zero);
++    MBB->sortUniqueLiveIns();
++    for (MachineInstr &MI : *MBB)
++      MI.clearRegisterKills(Zero, TRI);
++  }
++}
++
++/// Words that a loop loads with zeros above them, into a register that is also
++/// part of the address, need SWAP, CLR, SWAP. Use another register that has the
++/// zeros during the whole loop:
++///
++///   loop: ... ; move.w (%a0,%d0.l),%d0 ; swap %d0 ; clr.w %d0 ; swap %d0
++///   moveq #0,%d1 ; loop: ... ; move.w (%a0,%d0.l),%d1 ; move.l %d1,%d0
++bool M68kPeephole::keepZero(MachineLoop &L, MachineInstr &Load) const {
++  MachineBasicBlock &MBB = *Load.getParent();
++  MachineFunction &MF = *MBB.getParent();
++  MachineBasicBlock::iterator First = std::next(Load.getIterator());
++  MCRegister Reg = First->getOperand(0).getReg().asMCReg();
++  if (std::distance(First, MBB.end()) < 3)
++    return false;
++  auto Clear = std::next(First), Last = std::next(Clear);
++  if (Clear->getOpcode() != M68k::CLR16d ||
++      Clear->getOperand(0).getReg() !=
++          TRI->getSubReg(Reg, M68k::MxSubRegIndex16Lo) ||
++      Last->getOpcode() != M68k::SWAP32d || Last->getOperand(0).getReg() != Reg)
++    return false;
++
++  LiveRegUnits Live(*TRI);
++  Live.addLiveOuts(MBB);
++  for (auto I = std::prev(MBB.end()); I != Last; --I)
++    if (!I->isDebugInstr())
++      Live.stepBackward(*I);
++
++  const MachineFrameInfo &MFI = MF.getFrameInfo();
++  for (MCRegister Zero : M68k::DR32RegClass) {
++    if (Zero == Reg || !Live.available(Zero))
++      continue;
++    if (Zero != M68k::D0 && Zero != M68k::D1 &&
++        none_of(MFI.getCalleeSavedInfo(), [&](const CalleeSavedInfo &Info) {
++          return Info.getReg() == Zero;
++        }))
++      continue;
++    // Nothing in the loop may write more than the low word.
++    if (any_of(L.blocks(), [&](const MachineBasicBlock *B) {
++          return B->isEHPad() || any_of(*B, [&](const MachineInstr &MI) {
++                   if (MI.isDebugInstr() || !MI.modifiesRegister(Zero, TRI))
++                     return false;
++                   unsigned Bits = getWrittenBits(MI, Zero);
++                   return Bits != 8 && Bits != 16;
++                 });
++        }))
++      continue;
++    auto At = getZeroPosition(L, Zero);
++    if (At == MachineBasicBlock::iterator())
++      continue;
++
++    setZeroBefore(L, Zero, At, Load.getDebugLoc());
++    Load.getOperand(0).setReg(TRI->getSubReg(Zero, M68k::MxSubRegIndex16Lo));
++    for (unsigned N = Load.getNumOperands();
++         N-- > Load.getNumExplicitOperands();) {
++      const MachineOperand &MO = Load.getOperand(N);
++      if (MO.isReg() && MO.isDef() && TRI->regsOverlap(MO.getReg(), Reg))
++        Load.removeOperand(N);
++    }
++    BuildMI(MBB, First, First->getDebugLoc(), TII->get(M68k::MOV32dd), Reg)
++        .addReg(Zero);
++    Last->eraseFromParent();
++    Clear->eraseFromParent();
++    First->eraseFromParent();
++    return true;
++  }
++  return false;
++}
++
++/// A register that the loop clears before each load of a byte or word, and uses
++/// for nothing else, needs to be cleared only once:
++///
++///   loop: moveq #0,%d1 ; move.w (%a0)+,%d1 ; add.l %d1,%d0 ; ...
++///   moveq #0,%d1 ; loop: move.w (%a0)+,%d1 ; add.l %d1,%d0 ; ...
++bool M68kPeephole::hoistZero(MachineLoop &L, MCRegister Zero) const {
++  SmallVector<MachineInstr *, 4> Clears;
++  unsigned Loaded = 32, Written = 0;
++  for (MachineBasicBlock *MBB : L.blocks()) {
++    if (MBB->isEHPad())
++      return false;
++    for (MachineInstr &MI : *MBB) {
++      if (MI.isDebugInstr() || !MI.modifiesRegister(Zero, TRI))
++        continue;
++      unsigned Bits = getWrittenBits(MI, Zero);
++      if (Bits == 8 || Bits == 16) {
++        Written = std::max(Written, Bits);
++        continue;
++      }
++      if (MI.getOpcode() != M68k::MOVQ || !MI.getOperand(1).isImm() ||
++          MI.getOperand(1).getImm() != 0 || getCCRUse(MI).Any)
++        return false;
++      // The next instruction with the register has to write it.
++      auto Next = std::next(MI.getIterator());
++      while (Next != MBB->end() &&
++             (Next->isDebugInstr() || (!Next->readsRegister(Zero, TRI) &&
++                                       !Next->modifiesRegister(Zero, TRI))))
++        ++Next;
++      if (Next == MBB->end())
++        return false;
++      unsigned Width = getWrittenBits(*Next, Zero);
++      if ((Width != 8 && Width != 16) ||
++          any_of(Next->explicit_uses(), [&](const MachineOperand &MO) {
++            return MO.isReg() && MO.getReg() &&
++                   TRI->regsOverlap(MO.getReg(), Zero);
++          }))
++        return false;
++      Loaded = std::min(Loaded, Width);
++      Clears.push_back(&MI);
++    }
++  }
++  // A word would leave something above the next byte.
++  if (Clears.empty() || Written > Loaded)
++    return false;
++  auto At = getZeroPosition(L, Zero);
++  if (At == MachineBasicBlock::iterator())
++    return false;
++  setZeroBefore(L, Zero, At, Clears.front()->getDebugLoc());
++  for (MachineInstr *MI : Clears)
++    MI->eraseFromParent();
++  return true;
++}
++
+ /// Remove \p MI if only the lowest \p Old bits of its register can be set before
+ /// it, and the next instruction with the register writes these.
+ bool M68kPeephole::removeClear(MachineInstr &MI, unsigned Old) const {
+@@ -1593,7 +1803,10 @@ bool M68kPeephole::mergeAddress(MachineInstr &MI) const {
+   return true;
+ }
+ 
+-/// SUB sets the carry if the counter was 0 and is -1 now.
++/// SUB sets the carry if the counter was 0 and is -1 now. For a counter with 32
++/// bits, a block behind the loop borrows from the high half:
++///
++///   dbra %d0,x ; clr.w %d0 ; subq.l #1,%d0 ; bcc x
+ bool M68kPeephole::changeLoopBranch(MachineInstr &MI) const {
+   MachineBasicBlock &MBB = *MI.getParent();
+   auto Previous = [&](MachineBasicBlock::iterator I) -> MachineInstr * {
+@@ -1619,8 +1832,11 @@ bool M68kPeephole::changeLoopBranch(MachineInstr &MI) const {
+     if (!Sub)
+       return false;
+   } while (!changesCCR(*Sub, TRI));
+-  if ((Sub->getOpcode() != M68k::SUB16di &&
++  bool IsLong = Sub->getOpcode() == M68k::SUB32di ||
++                Sub->getOpcode() == M68k::SUBQ32di;
++  if ((!IsLong && Sub->getOpcode() != M68k::SUB16di &&
+        Sub->getOpcode() != M68k::SUBQ16di) ||
++      (IsLong && MBB.getParent()->getFunction().hasOptSize()) ||
+       !Sub->getOperand(2).isImm() || Sub->getOperand(2).getImm() != 1)
+     return false;
+   Register Counter = Sub->getOperand(0).getReg();
+@@ -1628,6 +1844,48 @@ bool M68kPeephole::changeLoopBranch(MachineInstr &MI) const {
+     if (!I->isDebugInstr() &&
+         (I->readsRegister(Counter, TRI) || I->modifiesRegister(Counter, TRI)))
+       return false;
++  if (IsLong) {
++    Register Low = TRI->getSubReg(Counter, M68k::MxSubRegIndex16Lo);
++    // This is the second step already.
++    const MachineInstr *Clear = Previous(Sub);
++    if (Clear && Clear->getOpcode() == M68k::CLR16d &&
++        Clear->getOperand(0).getReg() == Low)
++      return false;
++    MachineFunction &MF = *MBB.getParent();
++    MachineBasicBlock *Loop = MI.getOperand(0).getMBB();
++    const DebugLoc DL = Branch->getDebugLoc();
++    MachineBasicBlock *High = MF.CreateMachineBasicBlock(MBB.getBasicBlock());
++    MF.insert(std::next(MBB.getIterator()), High);
++    // Everything but the loop is now behind the second test.
++    for (MachineBasicBlock *Succ : to_vector(MBB.successors()))
++      High->addSuccessor(Succ, MBB.getSuccProbability(find(MBB.successors(), Succ)));
++    for (MachineBasicBlock *Succ : to_vector(MBB.successors()))
++      if (Succ != Loop)
++        MBB.replaceSuccessor(Succ, High);
++    BuildMI(MBB, Branch, DL, TII->get(M68k::DBRA), Low)
++        .addReg(Low)
++        .addMBB(Loop)
++        .addReg(Counter, RegState::Implicit)
++        .addReg(Counter, RegState::ImplicitDefine);
++    BuildMI(High, DL, TII->get(M68k::CLR16d), Low);
++    BuildMI(High, DL, TII->get(M68k::SUBQ32di), Counter)
++        .addReg(Counter)
++        .addImm(1);
++    BuildMI(High, DL, TII->get(M68k::Bcc8)).addMBB(Loop);
++    // BRA to the exit, if that does not follow
++    High->splice(High->end(), &MBB, std::next(MI.getIterator()), MBB.end());
++    if (Branch != &MI) {
++      MachineBasicBlock *Exit = Branch->getOperand(0).getMBB();
++      Branch->eraseFromParent();
++      if (!High->isLayoutSuccessor(Exit))
++        BuildMI(High, DL, TII->get(M68k::BRA8)).addMBB(Exit);
++    }
++    Sub->eraseFromParent();
++    MI.eraseFromParent();
++    LivePhysRegs LiveRegs;
++    computeAndAddLiveIns(LiveRegs, *High);
++    return true;
++  }
+   BuildMI(MBB, Branch, Branch->getDebugLoc(), TII->get(M68k::DBRA), Counter)
+       .addReg(Counter)
+       .add(MI.getOperand(0));
+@@ -1644,6 +1902,97 @@ bool M68kPeephole::changeLoopBranch(MachineInstr &MI) const {
+   return true;
+ }
+ 
++static unsigned getDBcc(M68k::CondCode CC) {
++  switch (CC) {
++#define DBCC(COND, NAME)                                                       \
++  case M68k::COND_##COND:                                                      \
++    return M68k::DB##NAME;
++    DBCC(CC, cc)
++    DBCC(LS, ls)
++    DBCC(LT, lt)
++    DBCC(EQ, eq)
++    DBCC(MI, mi)
++    DBCC(NE, ne)
++    DBCC(GE, ge)
++    DBCC(CS, cs)
++    DBCC(PL, pl)
++    DBCC(GT, gt)
++    DBCC(HI, hi)
++    DBCC(VC, vc)
++    DBCC(LE, le)
++    DBCC(VS, vs)
++#undef DBCC
++  default:
++    return 0;
++  }
++}
++
++/// If \p MBB is only DBRA, and the block before it ends with a branch out of the
++/// loop, join them. The branch is still needed behind DBcc, which also ends with
++/// the counter:
++///
++///   bls exit ; dbra %d0,loop  ->  dbls %d0,loop ; bls exit
++bool M68kPeephole::joinLoopExit(MachineBasicBlock &MBB) const {
++  MachineBasicBlock *Prev = MBB.getPrevNode();
++  if (!Prev || MBB.pred_size() != 1 || *MBB.pred_begin() != Prev ||
++      MBB.isEHPad() || MBB.hasAddressTaken())
++    return false;
++  auto Count = MBB.getFirstNonDebugInstr(), Last = Prev->getLastNonDebugInstr();
++  if (Count == MBB.end() || Count->getOpcode() != M68k::DBRA ||
++      !Count->getOperand(2).isMBB() || Last == Prev->end() ||
++      Prev->getFirstTerminator() != Last || !Last->getOperand(0).isMBB())
++    return false;
++  unsigned Opcode = getDBcc(M68k::GetCondFromBranchOpc(Last->getOpcode()));
++  MachineBasicBlock *Loop = Count->getOperand(2).getMBB();
++  MachineBasicBlock *Exit = Last->getOperand(0).getMBB();
++  if (!Opcode || Exit == &MBB || Exit == Loop)
++    return false;
++
++  // Both ways out of the loop can go to the same block.
++  auto Next = std::next(Count);
++  while (Next != MBB.end() && Next->isDebugInstr())
++    ++Next;
++  bool IsSameExit = Next == MBB.end()
++                        ? MBB.isLayoutSuccessor(Exit)
++                        : Next->getOpcode() == M68k::BRA8 &&
++                              Next->getOperand(0).isMBB() &&
++                              Next->getOperand(0).getMBB() == Exit;
++
++  BranchProbability Leave = Prev->getSuccProbability(find(Prev->successors(), Exit));
++  BranchProbability Repeat = MBB.getSuccProbability(find(MBB.successors(), Loop));
++  Count->setDesc(TII->get(Opcode));
++  Count->addOperand(*MBB.getParent(),
++                    MachineOperand::CreateReg(M68k::CCR, /*isDef=*/false,
++                                              /*isImp=*/true));
++  Prev->splice(Last, &MBB, Count);
++  if (IsSameExit) {
++    Last->eraseFromParent();
++  } else if (Next != MBB.end() && MBB.isLayoutSuccessor(Exit)) {
++    // beq 1f ; bra x ; 1:  ->  bne x
++    MachineBasicBlock *End = Next->getOperand(0).getMBB();
++    M68k::CondCode CC = M68k::GetCondFromBranchOpc(Last->getOpcode());
++    Last->setDesc(TII->get(
++        M68k::GetCondBranchFromCond(M68k::GetOppositeBranchCondition(CC))));
++    Last->getOperand(0).setMBB(End);
++    MBB.splice(Next, Prev, Last);
++    Next->eraseFromParent();
++  } else {
++    MBB.splice(MBB.getFirstNonDebugInstr(), Prev, Last);
++  }
++
++  Prev->removeSuccessor(Exit);
++  Prev->addSuccessor(Loop, Leave.getCompl() * Repeat);
++  MBB.removeSuccessor(Loop);
++  if (!MBB.isSuccessor(Exit))
++    MBB.addSuccessor(Exit, Leave);
++  Prev->normalizeSuccProbs();
++  MBB.normalizeSuccProbs();
++  MBB.clearLiveIns();
++  LivePhysRegs LiveRegs;
++  computeAndAddLiveIns(LiveRegs, MBB);
++  return true;
++}
++
+ /// If \p MBB jumps back to a short block that counts and leaves the loop at the
+ /// end, do that here, so that it becomes DBRA:
+ ///
+@@ -1682,7 +2031,8 @@ bool M68kPeephole::copyLoopTest(MachineBasicBlock &MBB) const {
+       !Instrs.back()->getOperand(0).isMBB() || getCCRUse(*Instrs.back()).Any)
+     return false;
+   const MachineInstr &Sub = *Instrs[Instrs.size() - 2];
+-  if (Sub.getOpcode() != M68k::SUB16di || !Sub.getOperand(2).isImm() ||
++  if ((Sub.getOpcode() != M68k::SUB16di && Sub.getOpcode() != M68k::SUB32di) ||
++      !Sub.getOperand(2).isImm() ||
+       Sub.getOperand(2).getImm() != 1)
+     return false;
+   MachineBasicBlock *Exit = Instrs.back()->getOperand(0).getMBB();
+@@ -1756,15 +2106,24 @@ bool M68kPeephole::runOnMachineFunction(MachineFunction &MF) {
+       Changed |= changeAddSub(MI) || changeCompareWithZero(MI) ||
+                  changeStoreZero(MI) || changeStoreConstant(MI) ||
+                  changeMovem(MI) || changeBoolean(MI) || changeLongImmediate(MI) ||
+-                 changeShift(MI) || changeLoopBranch(MI) ||
++                 changeShift(MI) ||
+                  changeAddToLea(MI) || changeCopyToLea(MI) ||
+                  mergeAddress(MI);
++  // This can move the rest of the block to a new one.
++  for (MachineBasicBlock &MBB : MF)
++    Changed |= any_of(MBB.terminators(), [&](MachineInstr &MI) {
++      return changeLoopBranch(MI);
++    });
++  for (MachineBasicBlock &MBB : MF)
++    Changed |= joinLoopExit(MBB);
+   // A separate step, because a test of the loaded value is removed above.
+   for (MachineBasicBlock &MBB : MF)
+     for (MachineInstr &MI : make_early_inc_range(MBB))
+       Changed |= joinLoadAndStore(MI);
+-  if (!IsColdFire)
++  if (!IsColdFire) {
+     Changed |= removeClears(MF);
++    Changed |= keepZeros(MF);
++  }
+   // A separate step, because the others look for displacements.
+   for (MachineBasicBlock &MBB : MF)
+     for (MachineInstr &MI : MBB)
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+index 285332fe5..b5acde474 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kAsmBackend.cpp
+@@ -167,6 +167,24 @@ static unsigned getRelaxedOpcodeBranch(unsigned Op) {
+   // 16 -> 32
+   case M68k::DBRA:
+     return M68k::DBRA32;
++#define DBCC(CC)                                                               \
++  case M68k::DB##CC:                                                           \
++    return M68k::DB##CC##32;
++    DBCC(cc)
++    DBCC(ls)
++    DBCC(lt)
++    DBCC(eq)
++    DBCC(mi)
++    DBCC(ne)
++    DBCC(ge)
++    DBCC(cs)
++    DBCC(pl)
++    DBCC(gt)
++    DBCC(hi)
++    DBCC(vc)
++    DBCC(le)
++    DBCC(vs)
++#undef DBCC
+   case M68k::BRA16:
+     return M68k::BRA32;
+   case M68k::Bcc16:
+@@ -228,6 +246,8 @@ static unsigned getFarOpcode(unsigned Op) {
+   case M68k::DBRA:
+     return M68k::DBRAFar;
+ #define FAR(CC)                                                                \
++  case M68k::DB##CC:                                                           \
++    return M68k::DB##CC##Far;                                                  \
+   case M68k::B##CC##16:                                                        \
+     return M68k::B##CC##Far;
+     FAR(cc)
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+index 1d194f478..8a2a1ebfd 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kMCCodeEmitter.cpp
+@@ -214,6 +214,30 @@ void M68kMCCodeEmitter::shortenAddresses(SmallVectorImpl<uint16_t> &Words,
+   }
+ }
+ 
++/// The displacement belongs to the BRA.L at the end of these.
++static bool isLongDBcc(unsigned Opcode) {
++  switch (Opcode) {
++  case M68k::DBRA32:
++  case M68k::DBcc32:
++  case M68k::DBls32:
++  case M68k::DBlt32:
++  case M68k::DBeq32:
++  case M68k::DBmi32:
++  case M68k::DBne32:
++  case M68k::DBge32:
++  case M68k::DBcs32:
++  case M68k::DBpl32:
++  case M68k::DBgt32:
++  case M68k::DBhi32:
++  case M68k::DBvc32:
++  case M68k::DBle32:
++  case M68k::DBvs32:
++    return true;
++  default:
++    return false;
++  }
++}
++
+ template <unsigned Size>
+ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
+                                        unsigned InsertPos, APInt &Value,
+@@ -242,7 +266,7 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
+       if (LabelOffset)
+         Expr = MCBinaryExpr::createAdd(
+             Expr, MCConstantExpr::create(LabelOffset, Ctx), Ctx);
+-    } else if (Size == 32 && InsertByte > 2 && MI.getOpcode() != M68k::DBRA32) {
++    } else if (Size == 32 && InsertByte > 2 && !isLongDBcc(MI.getOpcode())) {
+       // A base displacement: PC is pointing at the extension word before it. A
+       // branch has its displacement right behind the opcode word instead.
+       Expr = MCBinaryExpr::createAdd(Expr, MCConstantExpr::create(2, Ctx), Ctx);
+diff --git a/llvm/test/CodeGen/M68k/Arith/division-guarded.ll b/llvm/test/CodeGen/M68k/Arith/division-guarded.ll
+index 097709be6..de7c824d6 100644
+--- a/llvm/test/CodeGen/M68k/Arith/division-guarded.ll
++++ b/llvm/test/CodeGen/M68k/Arith/division-guarded.ll
+@@ -7,27 +7,34 @@ define i32 @guarded(ptr %p, i32 %n, i32 %x, i32 %d) nounwind {
+ ; CHECK-LABEL: guarded:
+ ; CHECK:       | %bb.0: | %entry
+ ; CHECK-NEXT:    movem.l %d2-%d4, -(%sp) | 16-byte Folded Spill
++; CHECK-NEXT:    move.l (20,%sp), %d1
++; CHECK-NEXT:    subq.l #1, %d1
+ ; CHECK-NEXT:    moveq #0, %d0
+-; CHECK-NEXT:    move.l (28,%sp), %d1
+-; CHECK-NEXT:    move.l (24,%sp), %d2
+-; CHECK-NEXT:    move.l (20,%sp), %d3
++; CHECK-NEXT:    move.l (28,%sp), %d2
++; CHECK-NEXT:    move.l (24,%sp), %d3
+ ; CHECK-NEXT:    move.l (16,%sp), %a0
+ ; CHECK-NEXT:    bra .LBB0_1
+ ; CHECK-NEXT:  .LBB0_3: | %next
+ ; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
+ ; CHECK-NEXT:    addq.l #4, %a0
+-; CHECK-NEXT:    subq.l #1, %d3
+-; CHECK-NEXT:    beq .LBB0_4
++; CHECK-NEXT:    subq.l #1, %d1
++; CHECK-NEXT:    bcs .LBB0_4
+ ; CHECK-NEXT:  .LBB0_1: | %loop
+ ; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
+ ; CHECK-NEXT:    tst.l (%a0)
+ ; CHECK-NEXT:    beq .LBB0_3
+ ; CHECK-NEXT:  | %bb.2: | %div
+ ; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
+-; CHECK-NEXT:    move.l %d2, %d4
+-; CHECK-NEXT:    divs.l %d1, %d4
++; CHECK-NEXT:    move.l %d3, %d4
++; CHECK-NEXT:    divs.l %d2, %d4
+ ; CHECK-NEXT:    add.l %d4, %d0
+-; CHECK-NEXT:    bra .LBB0_3
++; CHECK-NEXT:    addq.l #4, %a0
++; CHECK-NEXT:    dbra %d1, .LBB0_1
++; CHECK-NEXT:  | %bb.5: | %div
++; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    subq.l #1, %d1
++; CHECK-NEXT:    bcc .LBB0_1
+ ; CHECK-NEXT:  .LBB0_4: | %exit
+ ; CHECK-NEXT:    movem.l (%sp)+, %d2-%d4 | 16-byte Folded Reload
+ ; CHECK-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll b/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
+index 9832a7336..175976571 100644
+--- a/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
++++ b/llvm/test/CodeGen/M68k/Control/ccr-live-copy.ll
+@@ -11,8 +11,9 @@ define i32 @sum(ptr %p, i32 %n) nounwind {
+ ; M68000:       | %bb.0: | %entry
+ ; M68000-NEXT:    movem.l %d2-%d4, -(%sp) | 16-byte Folded Spill
+ ; M68000-NEXT:    subq.l #4, %sp
+-; M68000-NEXT:    moveq #0, %d2
+ ; M68000-NEXT:    move.l (24,%sp), %d3
++; M68000-NEXT:    subq.l #1, %d3
++; M68000-NEXT:    moveq #0, %d2
+ ; M68000-NEXT:    move.l (20,%sp), %d4
+ ; M68000-NEXT:  .LBB0_1: | %loop
+ ; M68000-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -20,8 +21,12 @@ define i32 @sum(ptr %p, i32 %n) nounwind {
+ ; M68000-NEXT:    jsr get
+ ; M68000-NEXT:    add.l %d0, %d2
+ ; M68000-NEXT:    addq.l #4, %d4
++; M68000-NEXT:    dbra %d3, .LBB0_1
++; M68000-NEXT:  | %bb.3: | %loop
++; M68000-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; M68000-NEXT:    clr.w %d3
+ ; M68000-NEXT:    subq.l #1, %d3
+-; M68000-NEXT:    bne .LBB0_1
++; M68000-NEXT:    bcc .LBB0_1
+ ; M68000-NEXT:  | %bb.2: | %exit
+ ; M68000-NEXT:    move.l %d2, %d0
+ ; M68000-NEXT:    addq.l #4, %sp
+@@ -32,8 +37,9 @@ define i32 @sum(ptr %p, i32 %n) nounwind {
+ ; M68020:       | %bb.0: | %entry
+ ; M68020-NEXT:    movem.l %d2-%d4, -(%sp) | 16-byte Folded Spill
+ ; M68020-NEXT:    subq.l #4, %sp
+-; M68020-NEXT:    moveq #0, %d2
+ ; M68020-NEXT:    move.l (24,%sp), %d3
++; M68020-NEXT:    subq.l #1, %d3
++; M68020-NEXT:    moveq #0, %d2
+ ; M68020-NEXT:    move.l (20,%sp), %d4
+ ; M68020-NEXT:  .LBB0_1: | %loop
+ ; M68020-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -41,8 +47,12 @@ define i32 @sum(ptr %p, i32 %n) nounwind {
+ ; M68020-NEXT:    jsr get
+ ; M68020-NEXT:    add.l %d0, %d2
+ ; M68020-NEXT:    addq.l #4, %d4
++; M68020-NEXT:    dbra %d3, .LBB0_1
++; M68020-NEXT:  | %bb.3: | %loop
++; M68020-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; M68020-NEXT:    clr.w %d3
+ ; M68020-NEXT:    subq.l #1, %d3
+-; M68020-NEXT:    bne .LBB0_1
++; M68020-NEXT:    bcc .LBB0_1
+ ; M68020-NEXT:  | %bb.2: | %exit
+ ; M68020-NEXT:    move.l %d2, %d0
+ ; M68020-NEXT:    addq.l #4, %sp
+diff --git a/llvm/test/CodeGen/M68k/dbcc.ll b/llvm/test/CodeGen/M68k/dbcc.ll
+new file mode 100644
+index 000000000..f435bc947
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/dbcc.ll
+@@ -0,0 +1,197 @@
++; NOTE: Assertions have been autogenerated by utils/update_llc_test_checks.py UTC_ARGS: --version 6
++; RUN: llc -mtriple=m68k -mcpu=M68000 -verify-machineinstrs %s -o - | FileCheck %s
++
++; A 32-bit counter uses DBRA for the low half, and a second step for the high
++; half. A branch out of the loop right before that is part of DBcc. In chain, one
++; register keeps its upper half clear, in place of SWAP, CLR, SWAP.
++
++define i32 @chain(i32 noundef %at, ptr nofree noundef readonly captures(none) %next, i32 noundef %limit, i32 noundef %n, ptr nofree noundef readonly captures(none) %a, ptr nofree noundef readonly captures(none) %b) nounwind {
++; CHECK-LABEL: chain:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    movem.l %d2-%d4/%a2, -(%sp) | 20-byte Folded Spill
++; CHECK-NEXT:    move.l (32,%sp), %d1
++; CHECK-NEXT:    subq.l #1, %d1
++; CHECK-NEXT:    move.l (40,%sp), %a0
++; CHECK-NEXT:    move.l (36,%sp), %a1
++; CHECK-NEXT:    move.l (28,%sp), %d2
++; CHECK-NEXT:    move.l (24,%sp), %a2
++; CHECK-NEXT:    move.l (20,%sp), %d0
++; CHECK-NEXT:    moveq #0, %d3
++; CHECK-NEXT:    moveq #0, %d4
++; CHECK-NEXT:  .LBB0_1: | %do.body
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.b (0,%a1,%d0), %d4
++; CHECK-NEXT:    cmp.b (0,%a0,%d0), %d4
++; CHECK-NEXT:    beq .LBB0_5
++; CHECK-NEXT:  | %bb.2: | %do.cond
++; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; CHECK-NEXT:    add.l %d0, %d0
++; CHECK-NEXT:    move.w (0,%a2,%d0), %d4
++; CHECK-NEXT:    move.l %d4, %d0
++; CHECK-NEXT:    cmp.l %d0, %d2
++; CHECK-NEXT:    dbcc %d1, .LBB0_1
++; CHECK-NEXT:  | %bb.3: | %do.cond.split
++; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; CHECK-NEXT:    bcc .LBB0_4
++; CHECK-NEXT:  | %bb.6: | %do.cond.split
++; CHECK-NEXT:    | in Loop: Header=BB0_1 Depth=1
++; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    subq.l #1, %d1
++; CHECK-NEXT:    bcc .LBB0_1
++; CHECK-NEXT:  .LBB0_4:
++; CHECK-NEXT:    move.l %d3, %d0
++; CHECK-NEXT:  .LBB0_5: | %return
++; CHECK-NEXT:    movem.l (%sp)+, %d2-%d4/%a2 | 20-byte Folded Reload
++; CHECK-NEXT:    rts
++entry:
++  br label %do.body
++
++do.body:                                          ; preds = %do.cond, %entry
++  %n.addr.0 = phi i32 [ %n, %entry ], [ %dec, %do.cond ]
++  %at.addr.0 = phi i32 [ %at, %entry ], [ %conv5, %do.cond ]
++  %arrayidx = getelementptr inbounds nuw i8, ptr %a, i32 %at.addr.0
++  %0 = load i8, ptr %arrayidx, align 1
++  %arrayidx1 = getelementptr inbounds nuw i8, ptr %b, i32 %at.addr.0
++  %1 = load i8, ptr %arrayidx1, align 1
++  %cmp = icmp eq i8 %0, %1
++  br i1 %cmp, label %return, label %do.cond
++
++do.cond:                                          ; preds = %do.body
++  %arrayidx4 = getelementptr inbounds nuw [2 x i8], ptr %next, i32 %at.addr.0
++  %2 = load i16, ptr %arrayidx4, align 2
++  %conv5 = zext i16 %2 to i32
++  %cmp6 = icmp uge i32 %limit, %conv5
++  %dec = add i32 %n.addr.0, -1
++  %cmp8.not = icmp eq i32 %dec, 0
++  %or.cond = select i1 %cmp6, i1 true, i1 %cmp8.not
++  br i1 %or.cond, label %return, label %do.body
++
++return:                                           ; preds = %do.cond, %do.body
++  %retval.0 = phi i32 [ %at.addr.0, %do.body ], [ 0, %do.cond ]
++  ret i32 %retval.0
++}
++
++define i32 @sum(ptr nofree noundef readonly captures(none) %p, i32 noundef %n) nounwind {
++; CHECK-LABEL: sum:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    move.l (12,%sp), %d1
++; CHECK-NEXT:    subq.l #1, %d1
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    moveq #0, %d2
++; CHECK-NEXT:  .LBB1_1: | %do.body
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.w (%a0)+, %d2
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    dbra %d1, .LBB1_1
++; CHECK-NEXT:  | %bb.3: | %do.body
++; CHECK-NEXT:    | in Loop: Header=BB1_1 Depth=1
++; CHECK-NEXT:    clr.w %d1
++; CHECK-NEXT:    subq.l #1, %d1
++; CHECK-NEXT:    bcc .LBB1_1
++; CHECK-NEXT:  | %bb.2: | %do.end
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++entry:
++  br label %do.body
++
++do.body:                                          ; preds = %do.body, %entry
++  %p.addr.0 = phi ptr [ %p, %entry ], [ %incdec.ptr, %do.body ]
++  %n.addr.0 = phi i32 [ %n, %entry ], [ %dec, %do.body ]
++  %s.0 = phi i32 [ 0, %entry ], [ %add, %do.body ]
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.0, i32 2
++  %0 = load i16, ptr %p.addr.0, align 2
++  %conv = zext i16 %0 to i32
++  %add = add i32 %s.0, %conv
++  %dec = add i32 %n.addr.0, -1
++  %tobool.not = icmp eq i32 %dec, 0
++  br i1 %tobool.not, label %do.end, label %do.body
++
++do.end:                                           ; preds = %do.body
++  ret i32 %add
++}
++
++define range(i32 0, 2) i32 @find(ptr nofree noundef readonly captures(none) %p, i16 noundef signext %n, i8 noundef signext %c) nounwind {
++; CHECK-LABEL: find:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.w (14,%sp), %d1
++; CHECK-NEXT:    beq .LBB2_5
++; CHECK-NEXT:  | %bb.1: | %while.body.preheader
++; CHECK-NEXT:    move.b (19,%sp), %d2
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    subq.w #1, %d1
++; CHECK-NEXT:    move.w #1, %a1
++; CHECK-NEXT:  .LBB2_3: | %while.body
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    cmp.b (%a0)+, %d2
++; CHECK-NEXT:    dbeq %d1, .LBB2_3
++; CHECK-NEXT:  | %bb.2: | %while.cond
++; CHECK-NEXT:    bne .LBB2_5
++; CHECK-NEXT:  | %bb.4:
++; CHECK-NEXT:    move.l %a1, %d0
++; CHECK-NEXT:  .LBB2_5: | %return
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++entry:
++  %tobool.not3 = icmp eq i16 %n, 0
++  br i1 %tobool.not3, label %return, label %while.body
++
++while.cond:                                       ; preds = %while.body
++  %dec = add i16 %n.addr.05, -1
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.04, i32 1
++  %tobool.not = icmp eq i16 %dec, 0
++  br i1 %tobool.not, label %return, label %while.body
++
++while.body:                                       ; preds = %entry, %while.cond
++  %n.addr.05 = phi i16 [ %dec, %while.cond ], [ %n, %entry ]
++  %p.addr.04 = phi ptr [ %incdec.ptr, %while.cond ], [ %p, %entry ]
++  %0 = load i8, ptr %p.addr.04, align 1
++  %cmp = icmp eq i8 %0, %c
++  br i1 %cmp, label %while.body.return_crit_edge, label %while.cond
++
++while.body.return_crit_edge:                      ; preds = %while.body
++  br label %return
++
++return:                                           ; preds = %while.cond, %while.body.return_crit_edge, %entry
++  %retval.0 = phi i32 [ 1, %while.body.return_crit_edge ], [ 0, %entry ], [ 0, %while.cond ]
++  ret i32 %retval.0
++}
++
++define i32 @small(ptr nofree noundef readonly captures(none) %p, i32 noundef %n) nounwind optsize {
++; CHECK-LABEL: small:
++; CHECK:       | %bb.0: | %entry
++; CHECK-NEXT:    move.l %d2, -(%sp)
++; CHECK-NEXT:    moveq #0, %d0
++; CHECK-NEXT:    move.l (12,%sp), %d1
++; CHECK-NEXT:    move.l (8,%sp), %a0
++; CHECK-NEXT:    moveq #0, %d2
++; CHECK-NEXT:  .LBB3_1: | %do.body
++; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
++; CHECK-NEXT:    move.w (%a0)+, %d2
++; CHECK-NEXT:    add.l %d2, %d0
++; CHECK-NEXT:    subq.l #1, %d1
++; CHECK-NEXT:    bne .LBB3_1
++; CHECK-NEXT:  | %bb.2: | %do.end
++; CHECK-NEXT:    move.l (%sp)+, %d2
++; CHECK-NEXT:    rts
++entry:
++  br label %do.body
++
++do.body:                                          ; preds = %do.body, %entry
++  %p.addr.0 = phi ptr [ %p, %entry ], [ %incdec.ptr, %do.body ]
++  %n.addr.0 = phi i32 [ %n, %entry ], [ %dec, %do.body ]
++  %s.0 = phi i32 [ 0, %entry ], [ %add, %do.body ]
++  %incdec.ptr = getelementptr inbounds nuw i8, ptr %p.addr.0, i32 2
++  %0 = load i16, ptr %p.addr.0, align 2
++  %conv = zext i16 %0 to i32
++  %add = add i32 %s.0, %conv
++  %dec = add i32 %n.addr.0, -1
++  %tobool.not = icmp eq i32 %dec, 0
++  br i1 %tobool.not, label %do.end, label %do.body
++
++do.end:                                           ; preds = %do.body
++  ret i32 %add
++}
+diff --git a/llvm/test/CodeGen/M68k/late-peephole.ll b/llvm/test/CodeGen/M68k/late-peephole.ll
+index 5dd9226e5..5ce7cd036 100644
+--- a/llvm/test/CodeGen/M68k/late-peephole.ll
++++ b/llvm/test/CodeGen/M68k/late-peephole.ll
+@@ -123,8 +123,9 @@ define i16 @copy_in_loop(ptr %p, i32 %n) nounwind {
+ ; CHECK-LABEL: copy_in_loop:
+ ; CHECK:       | %bb.0: | %entry
+ ; CHECK-NEXT:    move.l %d2, -(%sp)
+-; CHECK-NEXT:    move.l (12,%sp), %d1
+-; CHECK-NEXT:    move.l %d1, %d2
++; CHECK-NEXT:    move.l (12,%sp), %d2
++; CHECK-NEXT:    move.l %d2, %d1
++; CHECK-NEXT:    subq.l #1, %d1
+ ; CHECK-NEXT:    add.l %d2, %d2
+ ; CHECK-NEXT:    add.l (8,%sp), %d2
+ ; CHECK-NEXT:    moveq #0, %d0
+@@ -134,8 +135,12 @@ define i16 @copy_in_loop(ptr %p, i32 %n) nounwind {
+ ; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
+ ; CHECK-NEXT:    add.w %d0, %d0
+ ; CHECK-NEXT:    or.w -(%a0), %d0
++; CHECK-NEXT:    dbra %d1, .LBB10_1
++; CHECK-NEXT:  | %bb.3: | %loop
++; CHECK-NEXT:    | in Loop: Header=BB10_1 Depth=1
++; CHECK-NEXT:    clr.w %d1
+ ; CHECK-NEXT:    subq.l #1, %d1
+-; CHECK-NEXT:    bne .LBB10_1
++; CHECK-NEXT:    bcc .LBB10_1
+ ; CHECK-NEXT:  | %bb.2: | %exit
+ ; CHECK-NEXT:    move.l (%sp)+, %d2
+ ; CHECK-NEXT:    rts
+diff --git a/llvm/test/CodeGen/M68k/loops.ll b/llvm/test/CodeGen/M68k/loops.ll
+index 79b59a239..caae1a53c 100644
+--- a/llvm/test/CodeGen/M68k/loops.ll
++++ b/llvm/test/CodeGen/M68k/loops.ll
+@@ -212,12 +212,17 @@ define dso_local void @big(ptr nofree noundef writeonly captures(none) %p, i32 n
+ ; CHECK:         .cfi_startproc
+ ; CHECK-NEXT:  | %bb.0: | %entry
+ ; CHECK-NEXT:    move.l (8,%sp), %d0
++; CHECK-NEXT:    subq.l #1, %d0
+ ; CHECK-NEXT:    move.l (4,%sp), %a0
+ ; CHECK-NEXT:  .LBB6_1: | %do.body
+ ; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
+ ; CHECK-NEXT:    move.b #7, (%a0)+
++; CHECK-NEXT:    dbra %d0, .LBB6_1
++; CHECK-NEXT:  | %bb.3: | %do.body
++; CHECK-NEXT:    | in Loop: Header=BB6_1 Depth=1
++; CHECK-NEXT:    clr.w %d0
+ ; CHECK-NEXT:    subq.l #1, %d0
+-; CHECK-NEXT:    bne .LBB6_1
++; CHECK-NEXT:    bcc .LBB6_1
+ ; CHECK-NEXT:  | %bb.2: | %do.end
+ ; CHECK-NEXT:    rts
+ entry:
+diff --git a/llvm/test/CodeGen/M68k/outer-loops.ll b/llvm/test/CodeGen/M68k/outer-loops.ll
+index a00d8c6af..e9fd9cd13 100644
+--- a/llvm/test/CodeGen/M68k/outer-loops.ll
++++ b/llvm/test/CodeGen/M68k/outer-loops.ll
+@@ -38,11 +38,15 @@ exit:
+   ret void
+ }
+ 
+-; The counter of a loop that ends with two conditions needs only SUBQ and BNE.
++; A loop that ends with two conditions needs only one instruction for its counter
++; and both of them.
+ 
+ ; CHECK-LABEL: chain:
+-; CHECK:      subq.l #1, [[N:%d[0-7]]]
+-; CHECK-NEXT: bne
++; CHECK:      cmp{{a?}}.l
++; CHECK-NEXT: dbcc [[N:%d[0-7]]], .LBB
++; CHECK:      clr.w [[N]]
++; CHECK-NEXT: subq.l #1, [[N]]
++; CHECK-NEXT: bcc
+ ; CHECK-NOT:  tst.l
+ ; CHECK:      rts
+ define i32 @chain(ptr %prev, i32 %cur, i32 %limit, i32 %n) {
+diff --git a/llvm/test/CodeGen/M68k/push-arguments.ll b/llvm/test/CodeGen/M68k/push-arguments.ll
+index 8fd144455..99c99dcbd 100644
+--- a/llvm/test/CodeGen/M68k/push-arguments.ll
++++ b/llvm/test/CodeGen/M68k/push-arguments.ll
+@@ -146,8 +146,9 @@ define i32 @loop(i32 %n) nounwind {
+ ; CHECK-NEXT:    move.l %d3, -(%sp)
+ ; CHECK-NEXT:    move.l %d2, -(%sp)
+ ; CHECK-NEXT:    subq.l #8, %sp
+-; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.l (20,%sp), %d2
++; CHECK-NEXT:    subq.l #1, %d2
++; CHECK-NEXT:    moveq #0, %d0
+ ; CHECK-NEXT:    move.l %d0, %d3
+ ; CHECK-NEXT:  .LBB6_1: | %body
+ ; CHECK-NEXT:    | =>This Inner Loop Header: Depth=1
+@@ -155,8 +156,12 @@ define i32 @loop(i32 %n) nounwind {
+ ; CHECK-NEXT:    move.l %d3, (%sp)
+ ; CHECK-NEXT:    addq.l #1, %d3
+ ; CHECK-NEXT:    jsr two
++; CHECK-NEXT:    dbra %d2, .LBB6_1
++; CHECK-NEXT:  | %bb.3: | %body
++; CHECK-NEXT:    | in Loop: Header=BB6_1 Depth=1
++; CHECK-NEXT:    clr.w %d2
+ ; CHECK-NEXT:    subq.l #1, %d2
+-; CHECK-NEXT:    bne .LBB6_1
++; CHECK-NEXT:    bcc .LBB6_1
+ ; CHECK-NEXT:  | %bb.2: | %exit
+ ; CHECK-NEXT:    addq.l #8, %sp
+ ; CHECK-NEXT:    move.l (%sp)+, %d2
+diff --git a/llvm/test/CodeGen/M68k/search-loop.ll b/llvm/test/CodeGen/M68k/search-loop.ll
+index bc118d8cb..7dbcb6bd3 100644
+--- a/llvm/test/CodeGen/M68k/search-loop.ll
++++ b/llvm/test/CodeGen/M68k/search-loop.ll
+@@ -7,9 +7,10 @@
+ ; CHECK-LABEL: find:
+ ; CHECK:      [[LOOP:\.LBB[0-9_]+]]:
+ ; CHECK:      cmp.b (%a1)+, %d1
+-; CHECK-NEXT: beq [[FOUND:\.LBB[0-9_]+]]
++; CHECK-NEXT: dbeq %d0, [[LOOP]]
++; CHECK:      beq [[FOUND:\.LBB[0-9_]+]]
+ ; CHECK-NOT:  addq
+-; CHECK:      bne [[LOOP]]
++; CHECK:      bcc [[LOOP]]
+ ; CHECK:      [[FOUND]]:
+ ; CHECK-NEXT: lea (-1,%a1), %a0
+ ; CHECK-NEXT: rts
+diff --git a/llvm/test/MC/M68k/Control/dbcc.s b/llvm/test/MC/M68k/Control/dbcc.s
+new file mode 100644
+index 000000000..3986c8918
+--- /dev/null
++++ b/llvm/test/MC/M68k/Control/dbcc.s
+@@ -0,0 +1,47 @@
++| RUN: llvm-mc -triple=m68k -mcpu=M68000 -show-encoding %s | FileCheck %s
++| RUN: llvm-mc -triple=m68k -mcpu=M68000 -filetype=obj %s -o - \
++| RUN:   | llvm-objdump -s -j .text -j .far - | FileCheck --check-prefix=FAR00 %s
++| RUN: llvm-mc -triple=m68k -mcpu=M68020 -filetype=obj %s -o - \
++| RUN:   | llvm-objdump -s -j .text -j .far - | FileCheck --check-prefix=FAR20 %s
++
++1:
++| CHECK: dbhi %d0, {{.*}} encoding: [0x52,0xc8,A,A]
++	dbhi	%d0, 1b
++| CHECK: dbls %d1, {{.*}} encoding: [0x53,0xc9,A,A]
++	dbls	%d1, 1b
++| CHECK: dbcc %d2, {{.*}} encoding: [0x54,0xca,A,A]
++	dbcc	%d2, 1b
++| CHECK: dbcs %d3, {{.*}} encoding: [0x55,0xcb,A,A]
++	dbcs	%d3, 1b
++| CHECK: dbne %d4, {{.*}} encoding: [0x56,0xcc,A,A]
++	dbne	%d4, 1b
++| CHECK: dbeq %d5, {{.*}} encoding: [0x57,0xcd,A,A]
++	dbeq	%d5, 1b
++| CHECK: dbvc %d6, {{.*}} encoding: [0x58,0xce,A,A]
++	dbvc	%d6, 1b
++| CHECK: dbvs %d7, {{.*}} encoding: [0x59,0xcf,A,A]
++	dbvs	%d7, 1b
++| CHECK: dbpl %d0, {{.*}} encoding: [0x5a,0xc8,A,A]
++	dbpl	%d0, 1b
++| CHECK: dbmi %d1, {{.*}} encoding: [0x5b,0xc9,A,A]
++	dbmi	%d1, 1b
++| CHECK: dbge %d2, {{.*}} encoding: [0x5c,0xca,A,A]
++	dbge	%d2, 1b
++| CHECK: dblt %d3, {{.*}} encoding: [0x5d,0xcb,A,A]
++	dblt	%d3, 1b
++| CHECK: dbgt %d4, {{.*}} encoding: [0x5e,0xcc,A,A]
++	dbgt	%d4, 1b
++| CHECK: dble %d5, {{.*}} encoding: [0x5f,0xcd,A,A]
++	dble	%d5, 1b
++| CHECK: dbra %d6, {{.*}} encoding: [0x51,0xce,A,A]
++	dbra	%d6, 1b
++
++| Branches that are too far away go to a longer one:
++|   dbeq %d1, 1f ; bra.s 2f ; 1: jmp loop (or bra.l loop) ; 2:
++| FAR00:      {{[0-9a-f]+}} 57c90004 60064ef9 00000000 4e75
++| FAR20:      {{[0-9a-f]+}} 57c90004 600660ff ffff7ff8 4e75
++	.section .far, "ax"
++far:
++	.space 32768
++	dbeq	%d1, far
++	rts
+-- 
+2.53.0
+

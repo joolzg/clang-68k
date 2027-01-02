@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 1 January 2027: patches 0001 to 0039 for LLVM 23.1.8, all tests in the
+State of 2 January 2027: patches 0001 to 0040 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -15,7 +15,7 @@ then size and speed. The two games are a benchmark, not something to tune for.
 
 **Speed target: within 1% of the patched gcc** (the one in `GCC68K`, not stock 16.2.0), with each program in the README's table.
 On 1 January 2027 the slowest ones were zlib (+12.9%) and CoreMark (+11.1%), then Galaga (+4.9% when played), Phoenix
-(+3.8%) and Doom (+2.6%). That gcc is rebuilt often: measure it again before each comparison, and never compare with
+(+3.8%) and Doom (+2.6%). Patch 0040 brings zlib to +3.7% for compression, and CoreMark to +9.6%, Galaga to +4.7% and Doom to +2.4%. That gcc is rebuilt often: measure it again before each comparison, and never compare with
 saved numbers.
 
 ## How the repository works
@@ -225,13 +225,16 @@ Newer sources give other numbers, with the same compiler too.
      every column, and uses a jump table where gcc compares), `R_DrawMaskedColumn` 1.0, `R_DrawColumnFlat` 0.7,
      `R_DrawFuzzColumn` 0.6, `memchr` 0.5 (gcc uses `dbeq`), `R_LoadColorMap` 0.4, and the division library about 1.2.
      `R_DrawColumnSprite` is as fast as with gcc for each pixel.
-   - **Next step:** `longest_match` and the library function `bcmp` in zlib (5.4), which clang calls instead of `memcmp`.
+   - **Next step:** the `switch` change below, then `deflate_slow` in zlib (5.5% slower than gcc), then the Linux test
+     at the end of this list. After that `inflate_fast` (10.9%) and the matrix functions of CoreMark (together 15% slower, 59% of its gap). `longest_match` is as fast as with gcc since
+     patch 0040, and so is `bcmp` in the run-time library, once the library is built with that patch.
+   - `joinLoopExit`, `changeLoopBranch` and `keepZeros` in `M68kPeephole.cpp` make the ends of loops. A loop with only one or two
+     passes becomes a little slower with a 32-bit counter (`R_DrawColumnFlat`, 1.7%).
    - Division: the library compares before it uses `divu`. To use `divu` and test for an overflow with `bvs` saves 12
      cycles for each fast division, if an overflow takes about 10 cycles as in the manual. Musashi counts 140 cycles for
      every `divu`, so Doom became slower in it (by 1.2 million) and this was not kept. Measure it in Hatari first.
    - LLVM's optimizer makes selects from branches. `getCmpSelInstrCost` in `M68kTargetTransformInfo.h` tells it that they
      are slow, and `foldTwoEntryPHINode` in `SimplifyCFG.cpp` uses that. This costs Galaga 0.3% and helps the others.
-   - zlib: `longest_match` 13.7, `deflate_slow` 3.5, `slide_hash` 2.5. CoreMark: the matrix functions.
    - Multiplication by a constant: `MulByConstant` in `M68kISelLowering.cpp` searches for the cheapest shifts and additions
      on the 68000 and 68010 and compares them with `mulu`, `muls` (38 + 2n cycles) and the long sequence. The 68020 and
      later still use LLVM's rule with two shifts; they shift by any count in the same time and need their own numbers.
@@ -256,6 +259,16 @@ Newer sources give other numbers, with the same compiler too.
 6. **Not investigated:** `printf-chk-1`, `vprintf-chk-1`, and the few programs of the GCC suite
    that do not link.
 7. **Not done at all:** a run on real hardware, and sending the patches upstream.
+
+- **Linux for the Atari ST as a test** ([stlx](https://github.com/udoschneider/stlx), Linux 7.3.5 on a 68000 without an
+  MMU). The patched gcc is tested with it: `bench/linux.sh` of gcc-68k builds the kernel, boots it in Hatari and runs the
+  kernel's own tests. To do for clang, in this order: build the kernel (`CC=clang`, GNU `as` and `ld`, `-Os`), boot it, run the same
+  tests (`test` and `test2`) and compare the results, the size and the speed with the latest gcc. Not tried yet; the first
+  problems will probably be inline assembly and flags that only gcc knows.
+
+- **Check the fixes against LLVM's main branch**, after the Linux test and before `LLVM_READ_THIS.md` is published: build main
+  in a separate folder (this compiler stays on 23.1.8), run a small program for every bug in that file with it, and
+  mark the ones that main has fixed already.
 
 ### Bugs found, not fixed
 
