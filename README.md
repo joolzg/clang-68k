@@ -177,7 +177,8 @@ for calls in loops.
 | 0042 | Loops that end with a condition had one `bra` too many in each pass, because their end was put at the top. Loops such as `while (n-- != 0)` compared with -1. `x = s->n++` needed four instructions instead of a load and `addq.l #1,(4,a0)`. `and.l #255` after loading a byte with an index |
 
 They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0042 has
-been submitted upstream.
+been submitted upstream. [LLVM_READ_THIS.md](LLVM_READ_THIS.md) is a summary for the LLVM developers: 16 of 17 bugs that
+were tried are still in LLVM's main branch of 1 January 2027.
 
 ## Test results
 
@@ -251,6 +252,10 @@ The 68000 tests need an emulator built from `tests/m68000/run68000.c` and
 see [HANDOVER.md](HANDOVER.md), which also explains how to change the compiler and
 what is planned.
 
+Linux 7.3.5 for the Atari ST ([stlx](https://github.com/udoschneider/stlx)) on the 68000, built with clang, GNU as and ld: it boots in
+Hatari, and the kernel's own tests give the same results as with the patched gcc. This needed three fixes, for
+`-fno-integrated-as` and `__REGISTER_PREFIX__` (see the known problems), which are not in this repository yet. The code at -Os is 21.8% larger than gcc's, at -O2 7.1% to 8.1% smaller.
+
 ## Software floating point on the 68000
 
 The library gives the same bits as the hardware of a PC, also for infinity, NaN and denormals
@@ -287,6 +292,9 @@ The library gives the same bits as the hardware of a PC, also for infinity, NaN 
   integers or as the bits in hexadecimal (`#0x3f800000`). Of the additions in later CPUs it
   only knows what the compiler uses. For other instructions use a separate file for
   GNU as, or `-fno-integrated-as`.
+- `-fno-integrated-as`: constant addresses such as `$ffff8260` become undefined symbols, and GNU as is not told the CPU. Also,
+  all branches have at least 4 bytes, which makes the code of Linux 6% larger. Clang's own assembler does not have these problems.
+- `__REGISTER_PREFIX__` is empty; with gcc it is `%`.
 - With `-fPIC` or `-fPIE` on the 68000, a branch over more than 32 KB is rejected with
   "branch target out of range", because `jmp` needs a fixed address. `bra.w` and other
   branches with an explicit size in assembly are never made longer.

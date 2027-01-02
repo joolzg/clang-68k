@@ -262,14 +262,31 @@ Newer sources give other numbers, with the same compiler too.
 7. **Not done at all:** a run on real hardware, and sending the patches upstream.
 
 - **Linux for the Atari ST as a test** ([stlx](https://github.com/udoschneider/stlx), Linux 7.3.5 on a 68000 without an
-  MMU). The patched gcc is tested with it: `bench/linux.sh` of gcc-68k builds the kernel, boots it in Hatari and runs the
-  kernel's own tests. To do for clang, in this order: build the kernel (`CC=clang`, GNU `as` and `ld`, `-Os`), boot it, run the same
-  tests (`test` and `test2`) and compare the results, the size and the speed with the latest gcc. Not tried yet; the first
-  problems will probably be inline assembly and flags that only gcc knows.
+  MMU), done on 2 January 2027. Clang builds the whole kernel with GNU `as` and `ld` and patch 0043 (see below), and it boots in Hatari. The kernel's
+  own tests (`test` and `test2` of `bench/linux.sh` in gcc-68k) give the same results as with gcc: all 791 of `test2`, and the 232 of `test` that gcc
+  reaches before its time limit. The 2 failures (`kunit_platform_device`) are the same. What is left is size and speed, compared with the patched gcc:
+  - Code at -Os: 1,383,234 bytes, gcc 1,135,712 (+21.8%). At -O2 clang's is smaller: 2,250,839 against 2,447,935 (-8.1%) for `test2`, 2,399,609
+    against 2,582,791 (-7.1%) for `test`.
+  - **Short branches, the easiest next step.** GNU `as` makes every `beq`, `bra` ... without a size 4 bytes long; only `jeq`, `jra` ... become
+    short. Clang writes `beq`. 41,433 branches of the kernel could be short: 82,866 bytes, 6.0% of its code and 33% of the difference.
+    Only `-fno-integrated-as` is affected; clang's own assembler shortens them.
+  - Copies of a struct that may have an odd address are split into values and stored byte by byte: 2058 bytes instead of 426 in `cp_statx`
+    (SROA makes this from `memcpy`). Divisions of 64 bits by a constant are inline; not measured.
+  - The long tests of `test2` take 1.0% more time and those of `test` 18.5%. Most of that is `lib/crc`: `crc64_be` +26.5%, `crc7_be` +23.0%,
+    `crc16` +16.5%. gcc clears the register of the index once before the loop (`moveq #0`), clang in every pass. `test_hash_or` +15.4%.
+    The checksum tests are 24% to 25% faster than with gcc.
+  - Not a bug: `test_rhashtable` prints `max_size 65536` with clang and 8192 with gcc. A `printk` there reads a variable and calls a function
+    that changes it, and C does not define the order of arguments.
 
-- **Check the fixes against LLVM's main branch**, after the Linux test and before `LLVM_READ_THIS.md` is published: build main
-  in a separate folder (this compiler stays on 23.1.8), run a small program for every bug in that file with it, and
-  mark the ones that main has fixed already.
+- **Patch 0043** is finished and passes all checks, but is not in the repository yet. It has the three fixes that Linux
+  needed: absolute addresses are written as `0x8260` because GNU `as` takes `$8260` for a symbol, `as` gets the CPU, and
+  `__REGISTER_PREFIX__` is `%`.
+
+- **The fixes compared with LLVM's main branch** (`f68abb1b0` of 1 January 2027, built in a separate folder): 17 bugs of
+  [LLVM_READ_THIS.md](LLVM_READ_THIS.md) have a small program or machine-code test each. All 17 show up in the unpatched 23.1.8, and 16 in
+  main. Main passes only the one for a copy between a comparison and its branch (patch 0003). The vector comparison (#244587) is right there
+  at -O2 only. Two points were removed from that text: the crash with `-g` came from our own patch 0003, and the extending loads (patch 0008)
+  could not be shown to give wrong code.
 
 ### Bugs found, not fixed
 
