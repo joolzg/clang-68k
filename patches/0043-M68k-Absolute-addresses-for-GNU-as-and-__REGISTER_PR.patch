@@ -1,0 +1,750 @@
+From abadfa2a6c6f392f777e5db61772f76b503c3c79 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 11:01:34 +0100
+Subject: [PATCH] [M68k] Absolute addresses for GNU as, and __REGISTER_PREFIX__
+
+Found by compiling Linux for the Atari ST.
+
+- Absolute addresses were printed as $ffff8260. GNU as takes that as the name
+  of a symbol, so programs that are assembled with it did not link if they use
+  addresses of hardware registers. Print 0xffff8260. Object files written
+  directly were not affected.
+- Define __REGISTER_PREFIX__ as %, like GCC. Assembly files use it in front of
+  the names of registers.
+- Tell GNU as the CPU (-mcpu=68000), and --pcrel for position-independent
+  code. It used instructions of the 68020 such as BSR.L otherwise.
+---
+ clang/lib/Basic/Targets/M68k.cpp              |  1 +
+ clang/lib/Driver/ToolChains/Gnu.cpp           | 16 ++++++
+ clang/test/Driver/m68k-as.c                   | 12 ++++
+ clang/test/Driver/m68k-macros.cpp             |  4 ++
+ .../M68k/MCTargetDesc/M68kInstPrinter.cpp     |  3 +-
+ llvm/test/CodeGen/M68k/absolute-address.ll    | 14 +++++
+ .../CodeGen/M68k/global-address-register.ll   |  2 +-
+ llvm/test/MC/Disassembler/M68k/arithmetic.txt |  8 +--
+ llvm/test/MC/Disassembler/M68k/control.txt    | 10 ++--
+ llvm/test/MC/Disassembler/M68k/data.txt       |  4 +-
+ llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s    | 12 ++--
+ llvm/test/MC/M68k/Atomics/cas.s               |  6 +-
+ llvm/test/MC/M68k/Control/Classes/MxBRA.s     |  6 +-
+ llvm/test/MC/M68k/Control/Classes/MxBcc.s     | 56 +++++++++----------
+ llvm/test/MC/M68k/Control/Classes/MxCALL.s    |  4 +-
+ llvm/test/MC/M68k/Data/Classes/MxMove_MM.s    |  6 +-
+ llvm/test/MC/M68k/Data/Classes/MxMove_RM.s    |  6 +-
+ llvm/test/MC/M68k/Relaxations/PIC/branch.s    |  6 +-
+ llvm/test/MC/M68k/Relaxations/PIC/branch32.s  |  8 +--
+ llvm/test/MC/M68k/Relaxations/PIC/bsr.s       |  6 +-
+ llvm/test/MC/M68k/Relaxations/branch.s        |  6 +-
+ llvm/test/MC/M68k/Relaxations/branch32.s      |  8 +--
+ llvm/test/MC/M68k/Relaxations/bsr.s           |  6 +-
+ llvm/test/MC/M68k/absolute-short.s            | 22 ++++----
+ 24 files changed, 140 insertions(+), 92 deletions(-)
+ create mode 100644 clang/test/Driver/m68k-as.c
+ create mode 100644 llvm/test/CodeGen/M68k/absolute-address.ll
+
+diff --git a/clang/lib/Basic/Targets/M68k.cpp b/clang/lib/Basic/Targets/M68k.cpp
+index c9d4afbb6..dbbabf846 100644
+--- a/clang/lib/Basic/Targets/M68k.cpp
++++ b/clang/lib/Basic/Targets/M68k.cpp
+@@ -82,6 +82,7 @@ void M68kTargetInfo::getTargetDefines(const LangOptions &Opts,
+   using llvm::Twine;
+ 
+   Builder.defineMacro("__m68k__");
++  Builder.defineMacro("__REGISTER_PREFIX__", "%");
+ 
+   DefineStd(Builder, "mc68000", Opts);
+ 
+diff --git a/clang/lib/Driver/ToolChains/Gnu.cpp b/clang/lib/Driver/ToolChains/Gnu.cpp
+index 2fad9327d..862db319d 100644
+--- a/clang/lib/Driver/ToolChains/Gnu.cpp
++++ b/clang/lib/Driver/ToolChains/Gnu.cpp
+@@ -10,6 +10,7 @@
+ #include "Arch/ARM.h"
+ #include "Arch/CSKY.h"
+ #include "Arch/LoongArch.h"
++#include "Arch/M68k.h"
+ #include "Arch/Mips.h"
+ #include "Arch/PPC.h"
+ #include "Arch/RISCV.h"
+@@ -875,6 +876,21 @@ void tools::gnutools::Assembler::ConstructJob(Compilation &C,
+     CmdArgs.push_back(Args.MakeArgString("-march=" + CPUName));
+     break;
+   }
++  case llvm::Triple::m68k: {
++    // Without the CPU, GNU as uses instructions of the 68020, such as BSR.L.
++    std::string CPU = m68k::getM68kTargetCPU(Args);
++    if (StringRef(CPU).starts_with("M"))
++      CmdArgs.push_back(Args.MakeArgString("-mcpu=" + CPU.substr(1)));
++    if (Arg *A = Args.getLastArg(options::OPT_msoft_float,
++                                 options::OPT_mhard_float, options::OPT_m68881))
++      if ((CPU == "M68000" || CPU == "M68010") &&
++          !A->getOption().matches(options::OPT_msoft_float))
++        CmdArgs.push_back("-m68881");
++    // Branches must not become jumps to absolute addresses.
++    if (RelocationModel != llvm::Reloc::Static)
++      CmdArgs.push_back("--pcrel");
++    break;
++  }
+   case llvm::Triple::ve:
+     DefaultAssembler = "nas";
+   }
+diff --git a/clang/test/Driver/m68k-as.c b/clang/test/Driver/m68k-as.c
+new file mode 100644
+index 000000000..4fa917afb
+--- /dev/null
++++ b/clang/test/Driver/m68k-as.c
+@@ -0,0 +1,12 @@
++// GNU as must know the CPU, it uses instructions of the 68020 otherwise.
++// RUN: %clang -### --target=m68k-linux-gnu -fno-integrated-as -fno-pic -m68000 -c %s 2>&1 | FileCheck --check-prefix=CPU00 %s
++// RUN: %clang -### --target=m68k-linux-gnu -fno-integrated-as -fno-pic -mcpu=68000 -c %s 2>&1 | FileCheck --check-prefix=CPU00 %s
++// RUN: %clang -### --target=m68k-linux-gnu -fno-integrated-as -fPIC -m68000 -c %s 2>&1 | FileCheck --check-prefix=PIC %s
++// RUN: %clang -### --target=m68k-linux-gnu -fno-integrated-as -fno-pic -m68000 -m68881 -c %s 2>&1 | FileCheck --check-prefix=FPU %s
++// RUN: %clang -### --target=m68k-linux-gnu -fno-integrated-as -fno-pic -mcpu=68040 -c %s 2>&1 | FileCheck --check-prefix=CPU40 %s
++// RUN: %clang -### --target=m68k-linux-gnu -fno-integrated-as -fno-pic -mcpu=5475 -c %s 2>&1 | FileCheck --check-prefix=CF %s
++// CPU00: as{{[^"]*}}" "-mcpu=68000" "-o"
++// PIC: as{{[^"]*}}" "-mcpu=68000" "--pcrel" "-o"
++// FPU: as{{[^"]*}}" "-mcpu=68000" "-m68881" "-o"
++// CPU40: as{{[^"]*}}" "-mcpu=68040" "-o"
++// CF: as{{[^"]*}}" "-mcpu=5475" "-o"
+diff --git a/clang/test/Driver/m68k-macros.cpp b/clang/test/Driver/m68k-macros.cpp
+index ae5b3e0dd..03f4e53ab 100644
+--- a/clang/test/Driver/m68k-macros.cpp
++++ b/clang/test/Driver/m68k-macros.cpp
+@@ -62,3 +62,7 @@
+ // CHECK-MX60: #define __mc68060__ 1
+ // CHECK-MX60-GNU: #define mc68000 1
+ // CHECK-MX60-GNU: #define mc68060 1
++
++// Assembly files use it in front of the names of registers, as with GCC.
++// RUN: %clang --target=m68k-unknown-linux -m68000 -dM -E -x c /dev/null | FileCheck --check-prefix=CHECK-PREFIX %s
++// CHECK-PREFIX: #define __REGISTER_PREFIX__ %
+diff --git a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
+index 196b4430e..e6e55dcdf 100644
+--- a/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
++++ b/llvm/lib/Target/M68k/MCTargetDesc/M68kInstPrinter.cpp
+@@ -226,5 +226,6 @@ void M68kInstPrinter::printAbsMem(const MCInst *MI, unsigned opNum,
+   int64_t Address = MO.getImm();
+   if (isInt<32>(Address))
+     Address = static_cast<uint32_t>(Address);
+-  O << format("$%0" PRIx64, (uint64_t)Address);
++  // GNU as takes "$4f2" as the name of a symbol.
++  O << format("0x%" PRIx64, (uint64_t)Address);
+ }
+diff --git a/llvm/test/CodeGen/M68k/absolute-address.ll b/llvm/test/CodeGen/M68k/absolute-address.ll
+new file mode 100644
+index 000000000..1be9e1765
+--- /dev/null
++++ b/llvm/test/CodeGen/M68k/absolute-address.ll
+@@ -0,0 +1,14 @@
++; RUN: llc < %s -mtriple=m68k-linux-gnu -mcpu=M68000 | FileCheck %s
++
++; "$ffff8260" is the name of a symbol for GNU as.
++define void @hardware(i8 %x) {
++; CHECK-LABEL: hardware:
++; CHECK:      move.b %d0, 0xfffffa07
++; CHECK-NEXT: move.w #7, 0xffff8260
++; CHECK-NEXT: move.b %d0, 0x4f2
++; CHECK-NEXT: rts
++  store volatile i8 %x, ptr inttoptr (i32 -1529 to ptr)
++  store volatile i16 7, ptr inttoptr (i32 -32160 to ptr)
++  store volatile i8 %x, ptr inttoptr (i32 1266 to ptr)
++  ret void
++}
+diff --git a/llvm/test/CodeGen/M68k/global-address-register.ll b/llvm/test/CodeGen/M68k/global-address-register.ll
+index 9cbe77591..76ccbcbe0 100644
+--- a/llvm/test/CodeGen/M68k/global-address-register.ll
++++ b/llvm/test/CodeGen/M68k/global-address-register.ll
+@@ -65,7 +65,7 @@ define void @distant() nounwind {
+ define void @hardware() nounwind {
+ ; CHECK-LABEL: hardware:
+ ; CHECK:       | %bb.0:
+-; CHECK-NEXT:    lea $ffff8240, %a0
++; CHECK-NEXT:    lea 0xffff8240, %a0
+ ; CHECK-NEXT:    move.w #1, (%a0)+
+ ; CHECK-NEXT:    move.w #2, (%a0)+
+ ; CHECK-NEXT:    move.w #3, (%a0)+
+diff --git a/llvm/test/MC/Disassembler/M68k/arithmetic.txt b/llvm/test/MC/Disassembler/M68k/arithmetic.txt
+index 814202494..e3cdb5aaa 100644
+--- a/llvm/test/MC/Disassembler/M68k/arithmetic.txt
++++ b/llvm/test/MC/Disassembler/M68k/arithmetic.txt
+@@ -59,7 +59,7 @@
+ # CHECK: add.l    (4660,%sp), %d5
+ 0xda 0xaf 0x12 0x34
+ 
+-# CHECK: cmpi.w  #769, $20220301
++# CHECK: cmpi.w  #769, 0x20220301
+ 0x0c 0x79 0x03 0x01 0x20 0x22 0x03 0x01
+ 
+ # CHECK: cmpi.w  #5416, %d7
+@@ -71,10 +71,10 @@
+ # CHECK: cmpi.l  #50402614, (51,%a5,%d7)
+ 0x0c 0xb5 0x03 0x01 0x15 0x36 0x78 0x33
+ 
+-# CHECK: cmpi.l  #50403411, $1
++# CHECK: cmpi.l  #50403411, 0x1
+ 0x0c 0xb9 0x03 0x01 0x18 0x53 0x00 0x01 0x00 0x00
+ 
+-# CHECK: cmpi.b  #64, $3011540
++# CHECK: cmpi.b  #64, 0x3011540
+ 0x0c 0x39 0x00 0x40 0x03 0x01 0x15 0x40
+ 
+ # CHECK: cmp.b   %d5, %d7
+@@ -221,5 +221,5 @@
+ # CHECK: or.l %d1, %d6
+ 0x8c 0x81
+ 
+-# CHECK: adda.l  $f0001, %a0
++# CHECK: adda.l  0xf0001, %a0
+ 0xd1 0xf9 0x00 0x0f 0x00 0x01
+diff --git a/llvm/test/MC/Disassembler/M68k/control.txt b/llvm/test/MC/Disassembler/M68k/control.txt
+index 58d562985..7681a277d 100644
+--- a/llvm/test/MC/Disassembler/M68k/control.txt
++++ b/llvm/test/MC/Disassembler/M68k/control.txt
+@@ -1,8 +1,8 @@
+ # RUN: llvm-mc -disassemble -triple m68k -mcpu=M68020 %s | FileCheck %s
+ 
+-# CHECK: bra $0
++# CHECK: bra 0x0
+ 0x60 0x00 0x00 0x00
+-# CHECK: jsr $0
++# CHECK: jsr 0x0
+ 0x4e 0xb9 0x00 0x00 0x00 0x00
+ # CHECK: rts
+ 0x4e 0x75
+@@ -13,11 +13,11 @@
+ # CHECK: nop
+ 0x4e 0x71
+ 
+-# CHECK: bsr.b $1
++# CHECK: bsr.b 0x1
+ 0x61 0x01
+ 
+-# CHECK: bsr.w $f01
++# CHECK: bsr.w 0xf01
+ 0x61 0x00 0x0f 0x01
+ 
+-# CHECK: bsr.l $f0001
++# CHECK: bsr.l 0xf0001
+ 0x61 0xff 0x00 0x0f 0x00 0x01
+diff --git a/llvm/test/MC/Disassembler/M68k/data.txt b/llvm/test/MC/Disassembler/M68k/data.txt
+index 41e82c985..c2ccfd9a0 100644
+--- a/llvm/test/MC/Disassembler/M68k/data.txt
++++ b/llvm/test/MC/Disassembler/M68k/data.txt
+@@ -51,10 +51,10 @@
+ # CHECK: moveq #100, %d2
+ 0x74 0x64
+ 
+-# CHECK: move.l $f0000000, %a5
++# CHECK: move.l 0xf0000000, %a5
+ 0x2a 0x79 0xf0 0x00 0x00 0x00
+ 
+-# CHECK: move.l $10000, %d0
++# CHECK: move.l 0x10000, %d0
+ 0x20 0x39 0x00 0x01 0x00 0x00
+ 
+ # CHECK: move.l (32768,%pc), %a2
+diff --git a/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s b/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s
+index 05c8033c6..0908182fe 100644
+--- a/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s
++++ b/llvm/test/MC/M68k/Arith/Classes/MxCMP_BI.s
+@@ -1,20 +1,20 @@
+ | RUN: llvm-mc -triple=m68k -motorola-integers -show-encoding %s | FileCheck %s
+ 
+-| CHECK:      cmpi.b  #0, $ffffffff
++| CHECK:      cmpi.b  #0, 0xffffffff
+ | CHECK-SAME: encoding: [0x0c,0x38,0x00,0x00,0xff,0xff]
+ cmpi.b	#0, $ffffffffffffffff
+-| CHECK:      cmpi.b  #-1, $0
++| CHECK:      cmpi.b  #-1, 0x0
+ | CHECK-SAME: encoding: [0x0c,0x38,0x00,0xff,0x00,0x00]
+ cmpi.b	#-1, $0
+-| CHECK:      cmpi.w  #0, $0
++| CHECK:      cmpi.w  #0, 0x0
+ | CHECK-SAME: encoding: [0x0c,0x78,0x00,0x00,0x00,0x00]
+ cmpi.w	#0, $0
+-| CHECK:      cmpi.w  #37, $ffffffff
++| CHECK:      cmpi.w  #37, 0xffffffff
+ | CHECK-SAME: encoding: [0x0c,0x78,0x00,0x25,0xff,0xff]
+ cmpi.w	#37, $ffffffffffffffff
+-| CHECK:      cmpi.l  #-1, $0
++| CHECK:      cmpi.l  #-1, 0x0
+ | CHECK-SAME: encoding: [0x0c,0xb8,0xff,0xff,0xff,0xff,0x00,0x00]
+ cmpi.l	#-1, $0
+-| CHECK:      cmpi.l  #42, $ffffffff
++| CHECK:      cmpi.l  #42, 0xffffffff
+ | CHECK-SAME: encoding: [0x0c,0xb8,0x00,0x00,0x00,0x2a,0xff,0xff]
+ cmpi.l	#42, $ffffffffffffffff
+diff --git a/llvm/test/MC/M68k/Atomics/cas.s b/llvm/test/MC/M68k/Atomics/cas.s
+index 587d09c2d..04df8e918 100644
+--- a/llvm/test/MC/M68k/Atomics/cas.s
++++ b/llvm/test/MC/M68k/Atomics/cas.s
+@@ -40,14 +40,14 @@ cas.w %d4, %d5, (6, %a3, %d1)
+ cas.l %d6, %d7, (7, %a4, %d1)
+ 
+ | Absolute Long Address
+-| CHECK: cas.b %d3, %d2, $ffffffff
++| CHECK: cas.b %d3, %d2, 0xffffffff
+ | CHECK-SAME: | encoding: [0x0a,0xf8,0x00,0x83,0xff,0xff]
+ cas.b %d3, %d2, $ffffffffffffffff
+ 
+-| CHECK: cas.w %d4, %d5, $ffffffff
++| CHECK: cas.w %d4, %d5, 0xffffffff
+ | CHECK-SAME: | encoding: [0x0c,0xf8,0x01,0x44,0xff,0xff]
+ cas.w %d4, %d5, $ffffffffffffffff
+ 
+-| CHECK: cas.l %d6, %d7, $ffffffff
++| CHECK: cas.l %d6, %d7, 0xffffffff
+ | CHECK-SAME: | encoding: [0x0e,0xf8,0x01,0xc6,0xff,0xff]
+ cas.l %d6, %d7, $ffffffffffffffff
+diff --git a/llvm/test/MC/M68k/Control/Classes/MxBRA.s b/llvm/test/MC/M68k/Control/Classes/MxBRA.s
+index ba403e649..af28f7f75 100644
+--- a/llvm/test/MC/M68k/Control/Classes/MxBRA.s
++++ b/llvm/test/MC/M68k/Control/Classes/MxBRA.s
+@@ -1,11 +1,11 @@
+ | RUN: llvm-mc -triple=m68k -motorola-integers -show-encoding %s | FileCheck %s
+ 
+-| CHECK:      bra  $1
++| CHECK:      bra  0x1
+ | CHECK-SAME: encoding: [0x60,0x01]
+ bra	$1
+-| CHECK:      bra  $2a
++| CHECK:      bra  0x2a
+ | CHECK-SAME: encoding: [0x60,0x2a]
+ bra	$2a
+-| CHECK:      bra  $3fc
++| CHECK:      bra  0x3fc
+ | CHECK-SAME: encoding: [0x60,0x00,0x03,0xfc]
+ bra	$3fc
+diff --git a/llvm/test/MC/M68k/Control/Classes/MxBcc.s b/llvm/test/MC/M68k/Control/Classes/MxBcc.s
+index 5f2d4ed3e..a9317d8d2 100644
+--- a/llvm/test/MC/M68k/Control/Classes/MxBcc.s
++++ b/llvm/test/MC/M68k/Control/Classes/MxBcc.s
+@@ -1,87 +1,87 @@
+ | RUN: llvm-mc -triple=m68k -motorola-integers -show-encoding %s | FileCheck %s
+ 
+-| CHECK:      bhi  $1
++| CHECK:      bhi  0x1
+ | CHECK-SAME: encoding: [0x62,0x01]
+ bhi	$1
+-| CHECK:      bls  $2a
++| CHECK:      bls  0x2a
+ | CHECK-SAME: encoding: [0x63,0x2a]
+ bls	$2a
+-| CHECK:      bcc  $1
++| CHECK:      bcc  0x1
+ | CHECK-SAME: encoding: [0x64,0x01]
+ bcc	$1
+-| CHECK:      bcs  $1
++| CHECK:      bcs  0x1
+ | CHECK-SAME: encoding: [0x65,0x01]
+ bcs	$1
+-| CHECK:      bne  $1
++| CHECK:      bne  0x1
+ | CHECK-SAME: encoding: [0x66,0x01]
+ bne	$1
+-| CHECK:      beq  $1
++| CHECK:      beq  0x1
+ | CHECK-SAME: encoding: [0x67,0x01]
+ beq	$1
+-| CHECK:      bvc  $1
++| CHECK:      bvc  0x1
+ | CHECK-SAME: encoding: [0x68,0x01]
+ bvc	$1
+-| CHECK:      bvs  $1
++| CHECK:      bvs  0x1
+ | CHECK-SAME: encoding: [0x69,0x01]
+ bvs	$1
+-| CHECK:      bpl  $1
++| CHECK:      bpl  0x1
+ | CHECK-SAME: encoding: [0x6a,0x01]
+ bpl	$1
+-| CHECK:      bmi  $1
++| CHECK:      bmi  0x1
+ | CHECK-SAME: encoding: [0x6b,0x01]
+ bmi	$1
+-| CHECK:      bge  $1
++| CHECK:      bge  0x1
+ | CHECK-SAME: encoding: [0x6c,0x01]
+ bge	$1
+-| CHECK:      blt  $1
++| CHECK:      blt  0x1
+ | CHECK-SAME: encoding: [0x6d,0x01]
+ blt	$1
+-| CHECK:      bgt  $1
++| CHECK:      bgt  0x1
+ | CHECK-SAME: encoding: [0x6e,0x01]
+ bgt	$1
+-| CHECK:      ble  $1
++| CHECK:      ble  0x1
+ | CHECK-SAME: encoding: [0x6f,0x01]
+ ble	$1
+ 
+-| CHECK:      bhi  $3fc
++| CHECK:      bhi  0x3fc
+ | CHECK-SAME: encoding: [0x62,0x00,0x03,0xfc]
+ bhi	$3fc
+-| CHECK:      bls  $3fc
++| CHECK:      bls  0x3fc
+ | CHECK-SAME: encoding: [0x63,0x00,0x03,0xfc]
+ bls	$3fc
+-| CHECK:      bcc  $3fc
++| CHECK:      bcc  0x3fc
+ | CHECK-SAME: encoding: [0x64,0x00,0x03,0xfc]
+ bcc	$3fc
+-| CHECK:      bcs  $3fc
++| CHECK:      bcs  0x3fc
+ | CHECK-SAME: encoding: [0x65,0x00,0x03,0xfc]
+ bcs	$3fc
+-| CHECK:      bne  $3fc
++| CHECK:      bne  0x3fc
+ | CHECK-SAME: encoding: [0x66,0x00,0x03,0xfc]
+ bne	$3fc
+-| CHECK:      beq  $3fc
++| CHECK:      beq  0x3fc
+ | CHECK-SAME: encoding: [0x67,0x00,0x03,0xfc]
+ beq	$3fc
+-| CHECK:      bvc  $3fc
++| CHECK:      bvc  0x3fc
+ | CHECK-SAME: encoding: [0x68,0x00,0x03,0xfc]
+ bvc	$3fc
+-| CHECK:      bvs  $3fc
++| CHECK:      bvs  0x3fc
+ | CHECK-SAME: encoding: [0x69,0x00,0x03,0xfc]
+ bvs	$3fc
+-| CHECK:      bpl  $3fc
++| CHECK:      bpl  0x3fc
+ | CHECK-SAME: encoding: [0x6a,0x00,0x03,0xfc]
+ bpl	$3fc
+-| CHECK:      bmi  $3fc
++| CHECK:      bmi  0x3fc
+ | CHECK-SAME: encoding: [0x6b,0x00,0x03,0xfc]
+ bmi	$3fc
+-| CHECK:      bge  $3fc
++| CHECK:      bge  0x3fc
+ | CHECK-SAME: encoding: [0x6c,0x00,0x03,0xfc]
+ bge	$3fc
+-| CHECK:      blt  $3fc
++| CHECK:      blt  0x3fc
+ | CHECK-SAME: encoding: [0x6d,0x00,0x03,0xfc]
+ blt	$3fc
+-| CHECK:      bgt  $3fc
++| CHECK:      bgt  0x3fc
+ | CHECK-SAME: encoding: [0x6e,0x00,0x03,0xfc]
+ bgt	$3fc
+-| CHECK:      ble  $3fc
++| CHECK:      ble  0x3fc
+ | CHECK-SAME: encoding: [0x6f,0x00,0x03,0xfc]
+ ble	$3fc
+diff --git a/llvm/test/MC/M68k/Control/Classes/MxCALL.s b/llvm/test/MC/M68k/Control/Classes/MxCALL.s
+index df4170a4b..97c8f3ef0 100644
+--- a/llvm/test/MC/M68k/Control/Classes/MxCALL.s
++++ b/llvm/test/MC/M68k/Control/Classes/MxCALL.s
+@@ -17,10 +17,10 @@ jsr	(0,%pc)
+ | CHECK-SAME: encoding: [0x4e,0xba,0x7f,0xff]
+ jsr	(32767,%pc)
+ 
+-| CHECK:      jsr  $2a
++| CHECK:      jsr  0x2a
+ | CHECK-SAME: encoding: [0x4e,0xb8,0x00,0x2a]
+ jsr	$2a
+-| CHECK:      jsr  $ffffffff
++| CHECK:      jsr  0xffffffff
+ | CHECK-SAME: encoding: [0x4e,0xb8,0xff,0xff]
+ jsr	$ffffffffffffffff
+ 
+diff --git a/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s b/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s
+index daad2c69c..c2a2347e2 100644
+--- a/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s
++++ b/llvm/test/MC/M68k/Data/Classes/MxMove_MM.s
+@@ -48,12 +48,12 @@ move.l	(42,%a1), (-1,%a1)
+ 
+ | FIXME: Currently we don't have the 'B' encoding
+ | (i.e. abs.W) so we're always using 32-bit absolute address.
+-| CHECK:      move.b  $ffffffff, $0
++| CHECK:      move.b  0xffffffff, 0x0
+ | CHECK-SAME: encoding: [0x11,0xf8,0xff,0xff,0x00,0x00]
+ move.b	$ffffffffffffffff, $0
+-| CHECK:      move.l  $0, $ffffffff
++| CHECK:      move.l  0x0, 0xffffffff
+ | CHECK-SAME: encoding: [0x21,0xf8,0x00,0x00,0xff,0xff]
+ move.l	$0, $ffffffffffffffff
+-| CHECK:      move.l  $7fffffff, $0
++| CHECK:      move.l  0x7fffffff, 0x0
+ | CHECK-SAME: encoding: [0x21,0xf9,0x7f,0xff,0xff,0xff,0x00,0x00]
+ move.l	$7fffffff, $0
+diff --git a/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s b/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s
+index fe15b91b5..9c02a1c36 100644
+--- a/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s
++++ b/llvm/test/MC/M68k/Data/Classes/MxMove_RM.s
+@@ -48,12 +48,12 @@ move.l	(-1,%a1), %a0
+ 
+ | FIXME: Currently we don't have the 'B' encoding
+ | (i.e. abs.W) so we're always using 32-bit absolute address.
+-| CHECK:      move.b  $0, %d0
++| CHECK:      move.b  0x0, %d0
+ | CHECK-SAME: encoding: [0x10,0x38,0x00,0x00]
+ move.b	$0, %d0
+-| CHECK:      move.l  $0, %d3
++| CHECK:      move.l  0x0, %d3
+ | CHECK-SAME: encoding: [0x26,0x38,0x00,0x00]
+ move.l	$0, %d3
+-| CHECK:      move.l  $0, %a4
++| CHECK:      move.l  0x0, %a4
+ | CHECK-SAME: encoding: [0x28,0x78,0x00,0x00]
+ move.l	$0, %a4
+diff --git a/llvm/test/MC/M68k/Relaxations/PIC/branch.s b/llvm/test/MC/M68k/Relaxations/PIC/branch.s
+index c8728ba0c..32c210e56 100644
+--- a/llvm/test/MC/M68k/Relaxations/PIC/branch.s
++++ b/llvm/test/MC/M68k/Relaxations/PIC/branch.s
+@@ -5,7 +5,7 @@
+ 
+ | CHECK-LABEL: <TIGHT>:
+ TIGHT:
+-	| CHECK: bra  $7f
++	| CHECK: bra  0x7f
+ 	| INSTR: bra .LBB0_2 | encoding: [0x60,A]
+ 	bra	.LBB0_2
+ 	.space 0x7F  | i8::MAX
+@@ -15,7 +15,7 @@ TIGHT:
+ 
+ | CHECK-LABEL: <RELAXED>:
+ RELAXED:
+-	| CHECK: bra  $82
++	| CHECK: bra  0x82
+ 	| INSTR: bra .LBB1_2 | encoding: [0x60,A]
+ 	bra	.LBB1_2
+ 	.space 0x80  | Greater than i8::MAX
+@@ -25,7 +25,7 @@ RELAXED:
+ 
+ | CHECK-LABEL: <ZERO>:
+ ZERO:
+-	| CHECK: bra  $2
++	| CHECK: bra  0x2
+ 	| INSTR: bra .LBB3_1 | encoding: [0x60,A]
+ 	bra	.LBB3_1
+ .LBB3_1:
+diff --git a/llvm/test/MC/M68k/Relaxations/PIC/branch32.s b/llvm/test/MC/M68k/Relaxations/PIC/branch32.s
+index 4ff762971..7070b400b 100644
+--- a/llvm/test/MC/M68k/Relaxations/PIC/branch32.s
++++ b/llvm/test/MC/M68k/Relaxations/PIC/branch32.s
+@@ -8,7 +8,7 @@
+ 
+ | CHECK-LABEL: <TIGHT>:
+ TIGHT:
+-	| CHECK: bra  $7f
++	| CHECK: bra  0x7f
+ 	| INSTR: bra .LBB0_2 | encoding: [0x60,A]
+ 	bra	.LBB0_2
+ 	.space 0x7F  | i8::MAX
+@@ -18,7 +18,7 @@ TIGHT:
+ 
+ | CHECK-LABEL: <RELAXED>:
+ RELAXED:
+-	| CHECK: bra  $82
++	| CHECK: bra  0x82
+ 	| INSTR: bra .LBB1_2 | encoding: [0x60,A]
+ 	bra	.LBB1_2
+ 	.space 0x80  | Greater than i8::MAX
+@@ -28,7 +28,7 @@ RELAXED:
+ 
+ | CHECK-LABEL: <RELAXED_32>:
+ RELAXED_32:
+-	| CHECK: bra  $ff
++	| CHECK: bra  0xff
+ 	| CHECK-NEXT: 00 00
+ 	| CHECK-NEXT: 80 04
+ 	| INSTR: bra .LBB2_1 | encoding: [0x60,A]
+@@ -40,7 +40,7 @@ RELAXED_32:
+ 
+ | CHECK-LABEL: <ZERO>:
+ ZERO:
+-	| CHECK: bra  $2
++	| CHECK: bra  0x2
+ 	| INSTR: bra .LBB3_1 | encoding: [0x60,A]
+ 	bra	.LBB3_1
+ .LBB3_1:
+diff --git a/llvm/test/MC/M68k/Relaxations/PIC/bsr.s b/llvm/test/MC/M68k/Relaxations/PIC/bsr.s
+index 0f3966d69..3289a7e95 100644
+--- a/llvm/test/MC/M68k/Relaxations/PIC/bsr.s
++++ b/llvm/test/MC/M68k/Relaxations/PIC/bsr.s
+@@ -3,7 +3,7 @@
+ 
+ | CHECK-LABEL: <TIGHT>:
+ TIGHT:
+-  | CHECK: bsr.w   $7a
++  | CHECK: bsr.w   0x7a
+ 	bsr.w	.LBB0_2
+ 	move.l	$0.l, $0.l
+ 	move.l	$0.l, $0.l
+@@ -23,7 +23,7 @@ TIGHT:
+ 
+ | CHECK-LABEL: <SHORT>:
+ SHORT:
+-  | CHECK: bsr.b   $78
++  | CHECK: bsr.b   0x78
+ 	bsr.b	.LBB1_2
+ 	move.l	$0.l, $0.l
+ 	move.l	$0.l, $0.l
+@@ -43,7 +43,7 @@ SHORT:
+ 
+ | CHECK-LABEL: <ZERO>:
+ ZERO:
+-  | CHECK: bsr.w    $2
++  | CHECK: bsr.w    0x2
+ 	bsr.w	.LBB2_1
+ .LBB2_1:
+ 	add.l	#0, %d0
+diff --git a/llvm/test/MC/M68k/Relaxations/branch.s b/llvm/test/MC/M68k/Relaxations/branch.s
+index e3e2f5558..d9524ed49 100644
+--- a/llvm/test/MC/M68k/Relaxations/branch.s
++++ b/llvm/test/MC/M68k/Relaxations/branch.s
+@@ -3,7 +3,7 @@
+ 
+ | CHECK-LABEL: <TIGHT>:
+ TIGHT:
+-        | CHECK: bra  $78
++        | CHECK: bra  0x78
+ 	bra	.LBB0_2
+ 	move.l	$0.l, $0.l
+ 	move.l	$0.l, $0.l
+@@ -23,7 +23,7 @@ TIGHT:
+ 
+ | CHECK-LABEL: <RELAXED>:
+ RELAXED:
+-        | CHECK: bra  $84
++        | CHECK: bra  0x84
+ 	bra	.LBB1_2
+ 	move.l	$0.l, $0.l
+ 	move.l	$0.l, $0.l
+@@ -44,7 +44,7 @@ RELAXED:
+ 
+ | CHECK-LABEL: <ZERO>:
+ ZERO:
+-        | CHECK: bra  $2
++        | CHECK: bra  0x2
+ 	bra	.LBB2_1
+ .LBB2_1:
+ 	add.l	#0, %d0
+diff --git a/llvm/test/MC/M68k/Relaxations/branch32.s b/llvm/test/MC/M68k/Relaxations/branch32.s
+index 5846ea335..e9e144de2 100644
+--- a/llvm/test/MC/M68k/Relaxations/branch32.s
++++ b/llvm/test/MC/M68k/Relaxations/branch32.s
+@@ -5,7 +5,7 @@
+ 
+ | CHECK-LABEL: <TIGHT>:
+ TIGHT:
+-	| CHECK: bra  $7f
++	| CHECK: bra  0x7f
+ 	| INSTR: bra .LBB0_2 | encoding: [0x60,A]
+ 	bra	.LBB0_2
+ 	.space 0x7F  | i8::MAX
+@@ -15,7 +15,7 @@ TIGHT:
+ 
+ | CHECK-LABEL: <RELAXED>:
+ RELAXED:
+-	| CHECK: bra  $82
++	| CHECK: bra  0x82
+ 	| INSTR: bra .LBB1_2 | encoding: [0x60,A]
+ 	bra	.LBB1_2
+ 	.space 0x80  | Greater than i8::MAX
+@@ -25,7 +25,7 @@ RELAXED:
+ 
+ | CHECK-LABEL: <RELAXED_32>:
+ RELAXED_32:
+-	| CHECK: bra  $ff
++	| CHECK: bra  0xff
+ 	| CHECK-NEXT: 00 00
+ 	| CHECK-NEXT: 80 04
+ 	| INSTR: bra .LBB2_1 | encoding: [0x60,A]
+@@ -37,7 +37,7 @@ RELAXED_32:
+ 
+ | CHECK-LABEL: <ZERO>:
+ ZERO:
+-	| CHECK: bra  $2
++	| CHECK: bra  0x2
+ 	| INSTR: bra .LBB3_1 | encoding: [0x60,A]
+ 	bra	.LBB3_1
+ .LBB3_1:
+diff --git a/llvm/test/MC/M68k/Relaxations/bsr.s b/llvm/test/MC/M68k/Relaxations/bsr.s
+index ad10cbc66..7991326f9 100644
+--- a/llvm/test/MC/M68k/Relaxations/bsr.s
++++ b/llvm/test/MC/M68k/Relaxations/bsr.s
+@@ -3,7 +3,7 @@
+ 
+ | CHECK-LABEL: <TIGHT>:
+ TIGHT:
+-  | CHECK: bsr.w   $7a
++  | CHECK: bsr.w   0x7a
+ 	bsr.w	.LBB0_2
+ 	move.l	$0.l, $0.l
+ 	move.l	$0.l, $0.l
+@@ -23,7 +23,7 @@ TIGHT:
+ 
+ | CHECK-LABEL: <SHORT>:
+ SHORT:
+-  | CHECK: bsr.b   $78
++  | CHECK: bsr.b   0x78
+ 	bsr.b	.LBB1_2
+ 	move.l	$0.l, $0.l
+ 	move.l	$0.l, $0.l
+@@ -43,7 +43,7 @@ SHORT:
+ 
+ | CHECK-LABEL: <ZERO>:
+ ZERO:
+-  | CHECK: bsr.w    $2
++  | CHECK: bsr.w    0x2
+ 	bsr.w	.LBB2_1
+ .LBB2_1:
+ 	add.l	#0, %d0
+diff --git a/llvm/test/MC/M68k/absolute-short.s b/llvm/test/MC/M68k/absolute-short.s
+index 73436348c..81bdf050b 100644
+--- a/llvm/test/MC/M68k/absolute-short.s
++++ b/llvm/test/MC/M68k/absolute-short.s
+@@ -4,33 +4,33 @@
+ 
+ | An address that is a constant and fits in 16 bits is short, unless it has a size.
+ 
+-| DIS:   30 38 82 40  move.w $ffff8240, %d0
++| DIS:   30 38 82 40  move.w 0xffff8240, %d0
+ 	move.w	0xffff8240, %d0
+ | CHECK: encoding: [0x31,0xc0,0x01,0x00]
+-| DIS:   31 c0 01 00  move.w %d0, $100
++| DIS:   31 c0 01 00  move.w %d0, 0x100
+ 	move.w	%d0, 0x100
+ | CHECK: encoding: [0x23,0xf8,0x01,0x00,0x12,0x34,0x56,0x78]
+-| DIS:   23 f8 01 00 12 34 56 78  move.l $100, $12345678
++| DIS:   23 f8 01 00 12 34 56 78  move.l 0x100, 0x12345678
+ 	move.l	0x100, 0x12345678
+ | CHECK: encoding: [0x21,0xf9,0x12,0x34,0x56,0x78,0x01,0x00]
+-| DIS:   21 f9 12 34 56 78 01 00  move.l $12345678, $100
++| DIS:   21 f9 12 34 56 78 01 00  move.l 0x12345678, 0x100
+ 	move.l	0x12345678, 0x100
+-| DIS:   31 f8 82 40 01 00  move.w $ffff8240, $100
++| DIS:   31 f8 82 40 01 00  move.w 0xffff8240, 0x100
+ 	move.w	0xffff8240, 0x100
+ | CHECK: encoding: [0x21,0xfc,0x12,0x34,0x56,0x78,0x01,0x00]
+-| DIS:   21 fc 12 34 56 78 01 00  move.l #305419896, $100
++| DIS:   21 fc 12 34 56 78 01 00  move.l #305419896, 0x100
+ 	move.l	#0x12345678, 0x100
+-| DIS:   08 f8 00 03 fa 07  bset #3, $fffffa07
++| DIS:   08 f8 00 03 fa 07  bset #3, 0xfffffa07
+ 	bset	#3, 0xfffffa07
+ | CHECK: encoding: [0x4e,0xb8,0x01,0x00]
+-| DIS:   4e b8 01 00  jsr $100
++| DIS:   4e b8 01 00  jsr 0x100
+ 	jsr	0x100
+ | 0x8000 would be 0xffff8000.
+-| DIS:   30 39 00 00 80 00  move.w $8000, %d0
++| DIS:   30 39 00 00 80 00  move.w 0x8000, %d0
+ 	move.w	0x8000, %d0
+-| DIS:   30 39 00 00 01 00  move.w $100, %d0
++| DIS:   30 39 00 00 01 00  move.w 0x100, %d0
+ 	move.w	0x100.l, %d0
+-| DIS:   30 38 01 00  move.w $100, %d0
++| DIS:   30 38 01 00  move.w 0x100, %d0
+ 	move.w	0x100.w, %d0
+ 
+ | The other operand has a relocation behind the short address.
+-- 
+2.53.0
+

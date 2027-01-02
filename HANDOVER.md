@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 2 January 2027: patches 0001 to 0042 for LLVM 23.1.8, all tests in the
+State of 2 January 2027: patches 0001 to 0043 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -73,7 +73,7 @@ not installed.
 | LLVM tests | `build/bin/llvm-lit llvm-project/llvm/test/{CodeGen,MC,MC/Disassembler,Transforms/SimplifyCFG}/M68k` | 254 pass |
 | clang tests | the `RUN:` lines in `clang/test/CodeGen/M68k` | all pass |
 | Programs, 68020 and 68040; `guarded.c`, `asmregs.c` and `globalregs.c` on all CPUs | `tests/run.sh` | 360 pass |
-| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 76 pass |
+| Calls between gcc and clang, long branches, globals, loops, interrupts | `tests/m68000/abi.sh` | 78 pass |
 | Software floating point, compared with the PC | `tests/softfloat.sh` | 8 pass; after a change of `runtime/float68000.S` or `double68000.S` with 3000000 rounds |
 | The FPU, compared with the PC and with gcc | `tests/fpu.sh` | 64 pass |
 | Random programs with floating point and conditions | `tests/fpu-random.py 1 100` | 0 failures |
@@ -262,7 +262,7 @@ Newer sources give other numbers, with the same compiler too.
 7. **Not done at all:** a run on real hardware, and sending the patches upstream.
 
 - **Linux for the Atari ST as a test** ([stlx](https://github.com/udoschneider/stlx), Linux 7.3.5 on a 68000 without an
-  MMU), done on 2 January 2027. Clang builds the whole kernel with GNU `as` and `ld` and patch 0043 (see below), and it boots in Hatari. The kernel's
+  MMU), done on 2 January 2027. Clang builds the whole kernel with GNU `as` and `ld` and patch 0043, and it boots in Hatari. The kernel's
   own tests (`test` and `test2` of `bench/linux.sh` in gcc-68k) give the same results as with gcc: all 791 of `test2`, and the 232 of `test` that gcc
   reaches before its time limit. The 2 failures (`kunit_platform_device`) are the same. What is left is size and speed, compared with the patched gcc:
   - Code at -Os: 1,383,234 bytes, gcc 1,135,712 (+21.8%). At -O2 clang's is smaller: 2,250,839 against 2,447,935 (-8.1%) for `test2`, 2,399,609
@@ -277,10 +277,6 @@ Newer sources give other numbers, with the same compiler too.
     The checksum tests are 24% to 25% faster than with gcc.
   - Not a bug: `test_rhashtable` prints `max_size 65536` with clang and 8192 with gcc. A `printk` there reads a variable and calls a function
     that changes it, and C does not define the order of arguments.
-
-- **Patch 0043** is finished and passes all checks, but is not in the repository yet. It has the three fixes that Linux
-  needed: absolute addresses are written as `0x8260` because GNU `as` takes `$8260` for a symbol, `as` gets the CPU, and
-  `__REGISTER_PREFIX__` is `%`.
 
 - **The fixes compared with LLVM's main branch** (`f68abb1b0` of 1 January 2027, built in a separate folder): 17 bugs of
   [LLVM_READ_THIS.md](LLVM_READ_THIS.md) have a small program or machine-code test each. All 17 show up in the unpatched 23.1.8, and 16 in

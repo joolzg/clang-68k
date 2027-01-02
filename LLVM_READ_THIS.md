@@ -1,7 +1,7 @@
 # M68k backend: bug fixes and 68000 code quality, based on LLVM 23.1.8
 
 I have been testing clang on the whole 680x0 family and ColdFire, with the plain 68000 (Atari ST, Amiga) first. The
-result is a series of 42 patches (about 13,600 lines added in `llvm/` and `clang/`, plus tests):
+result is a series of 43 patches (about 13,600 lines added in `llvm/` and `clang/`, plus tests):
 https://github.com/joolzg/clang-68k. None of my own fixes has been submitted yet. I would like to know which parts you
 want, and in what order.
 
@@ -71,7 +71,7 @@ I ran a small program or machine-code test for 17 of the bugs below with unpatch
   is a known M68k bug.
 - 4,400 random integer programs across the 68000, 68020, 68040 and ColdFire, compared with a PC: no differences.
 - Linux 7.3.5 for the Atari ST, built with clang, GNU `as` and `ld`, boots in an emulator. The kernel's own tests give the
-  same results as with GCC. This needed three more small fixes, which are not in the 42 patches.
+  same results as with GCC. This needed three more small fixes (patch 0043).
 - The LLVM M68k tests pass, but I regenerated the expected output of most of them because the generated code changed.
 
 ## Limits
