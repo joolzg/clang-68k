@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 2 January 2027: patches 0001 to 0041 for LLVM 23.1.8, all tests in the
+State of 2 January 2027: patches 0001 to 0042 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -225,9 +225,14 @@ Newer sources give other numbers, with the same compiler too.
      every column, and uses a jump table where gcc compares), `R_DrawMaskedColumn` 1.0, `R_DrawColumnFlat` 0.7,
      `R_DrawFuzzColumn` 0.6, `memchr` 0.5 (gcc uses `dbeq`), `R_LoadColorMap` 0.4, and the division library about 1.2.
      `R_DrawColumnSprite` is as fast as with gcc for each pixel.
-   - **Next step:** `deflate_slow` in zlib (5.5% slower than gcc), then the Linux test
-     at the end of this list. After that `inflate_fast` (10.9%) and the matrix functions of CoreMark (together 15% slower, 59% of its gap). `longest_match` is as fast as with gcc since
-     patch 0040, and so is `bcmp` in the run-time library, once the library is built with that patch.
+   - **Next step:** `inflate_fast` (10.9% slower than gcc) and `crc32_z` (19%) in zlib, and the matrix functions of CoreMark
+     (together 15% slower, 59% of its gap). `longest_match` and `bcmp` are as fast as with gcc since patch 0040. `deflate_slow`
+     is 1.8% slower since 0042, and zlib compression 2.2%.
+   - `isTakenCondBranchCheap` (`TargetLowering.h`) keeps `MachineBlockPlacement` from putting the end of a loop at its top.
+     `useBorrow` in `M68kLoopCounter.cpp` makes `if (n-- != 0)` a counter for DBRA that also keeps its value.
+     `changeStepInMemory` and `changeByteMask` in `M68kPeephole.cpp` do `addq` in memory and bytes with an index.
+   - Loop strength reduction sometimes calculates the test at the end of a loop from two other variables (`lea`, `cmpa`), although
+     the counter is there. Seen with `volatile` stores of the counter; not in C programs so far.
    - `joinLoopExit`, `changeLoopBranch` and `keepZeros` in `M68kPeephole.cpp` make the ends of loops. A loop with only one or two
      passes becomes a little slower with a 32-bit counter (`R_DrawColumnFlat`, 1.7%).
    - Division: the library compares before it uses `divu`. To use `divu` and test for an overflow with `bvs` saves 12

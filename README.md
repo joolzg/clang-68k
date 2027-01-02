@@ -90,17 +90,17 @@ negative means that clang is smaller or faster.
 
 | | clang | patched gcc | | stock gcc | |
 |---|---|---|---|---|---|
-| Phoenix, code and constants (bytes) | 68432 | 72696 | -5.9% | 76196 | -10.2% |
-| Galaga, code and constants (bytes) | 94092 | 98576 | -4.5% | 112768 | -16.6% |
-| Phoenix, cycles per frame without key presses | 56955 | 56277 | +1.2% | 56712 | +0.4% |
-| Galaga, cycles per frame without key presses | 114801 | 113802 | +0.9% | 121897 | -5.8% |
-| Phoenix, cycles per frame, 1500 frames with key presses | 89070 | 85813 | +3.8% | 88457 | +0.7% |
-| Galaga, cycles per frame, 1500 frames with key presses | 166457 | 158967 | +4.7% | 172134 | -3.3% |
-| Phoenix, cycles per frame, 8000 frames with key presses | 75146 | 72629 | +3.5% | 74209 | +1.3% |
-| Galaga, cycles per frame, 8000 frames with key presses | 142440 | 139637 | +2.0% | 149897 | -5.0% |
-| Doom for the ST, 128 pictures, million cycles | 334.1 | 326.3 | +2.4% | 393.3 | -15.0% |
-| CoreMark, 10 iterations, million cycles | 30.0 | 27.4 | +9.6% | 32.6 | -8.0% |
-| zlib, compress, million cycles | 185.7 | 179.1 | +3.7% | 229.5 | -19.1% |
+| Phoenix, code and constants (bytes) | 68168 | 72696 | -6.2% | 76196 | -10.5% |
+| Galaga, code and constants (bytes) | 93560 | 98576 | -5.1% | 112768 | -17.0% |
+| Phoenix, cycles per frame without key presses | 56922 | 56277 | +1.1% | 56712 | +0.4% |
+| Galaga, cycles per frame without key presses | 114657 | 113802 | +0.8% | 121897 | -5.9% |
+| Phoenix, cycles per frame, 1500 frames with key presses | 88967 | 85813 | +3.7% | 88457 | +0.6% |
+| Galaga, cycles per frame, 1500 frames with key presses | 165587 | 158967 | +4.2% | 172134 | -3.8% |
+| Phoenix, cycles per frame, 8000 frames with key presses | 75057 | 72629 | +3.3% | 74209 | +1.1% |
+| Galaga, cycles per frame, 8000 frames with key presses | 141999 | 139637 | +1.7% | 149897 | -5.3% |
+| Doom for the ST, 128 pictures, million cycles | 333.4 | 326.3 | +2.2% | 393.3 | -15.2% |
+| CoreMark, 10 iterations, million cycles | 29.9 | 27.4 | +9.1% | 32.6 | -8.4% |
+| zlib, compress, million cycles | 183.0 | 179.1 | +2.2% | 229.5 | -20.2% |
 | zlib, uncompress, million cycles | 20.8 | 18.7 | +11.3% | 21.4 | -2.8% |
 | zlib, CRC-32, million cycles | 7.5 | 6.3 | +19.0% | 9.3 | -18.9% |
 
@@ -174,17 +174,18 @@ for calls in loops.
 | 0039 | An unneeded register when a value becomes wider: `n * 40` with an 8-bit `n` and a 16-bit result saved and restored `%d2`, about 28 cycles on the 68000 |
 | 0040 | Slow loop ends: `dbcc` with a condition (`dbeq`, `dbls` ...) was never used, and `dbra` only for counters that fit in 16 bits. Words that a loop loads with zeros above them were cleared again in every pass. The branch distance of `dbeq` and the others was not checked in assembly |
 | 0041 | A `switch` with the cases 1, 2, 3 ... and results in a straight line subtracted 1 from the index and added an offset to the result, also where the `default` result made both unnecessary |
+| 0042 | Loops that end with a condition had one `bra` too many in each pass, because their end was put at the top. Loops such as `while (n-- != 0)` compared with -1. `x = s->n++` needed four instructions instead of a load and `addq.l #1,(4,a0)`. `and.l #255` after loading a byte with an index |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0041 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0042 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 255 of 255 pass, and two tests of the optimizer. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 257 of 257 pass, and two tests of the optimizer. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
-  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 370 of 370 pass. One of them
+  68020 and 68040, and three programs for all CPUs from 68000 to 68060: 380 of 380 pass. One of them
   tests C++ exceptions.
 - `-g` does not change the code: checked with both games and the GCC programs below,
   except `memclr` and `memcpy-a1` to `-a8`. The only difference is in `builtin-prefetch-2`, an unused stack frame.
@@ -234,7 +235,7 @@ of the GCC programs at -O2 and -Os for each CPU.
 
 `tests/random-int.py` makes random programs with 8 to 64-bit arithmetic and compares them with the compiler of the
 PC. It also checks the code with LLVM's verifier, which finds mistakes that do not change the result of the program.
-It found the bugs of patches 0030 and 0035. With patch 0041, 4400 programs for the 68000, 68020, 68040 and three
+It found the bugs of patches 0030 and 0035. With patch 0042, 4400 programs for the 68000, 68020, 68040 and three
 ColdFire CPUs at -O0 to -O3 and -Os give no difference.
 
 ColdFire was tested with qemu, against gcc:
