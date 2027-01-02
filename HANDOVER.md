@@ -4,7 +4,7 @@ For whoever continues this work. [README.md](README.md) tells how to build and u
 compiler, what each patch fixes, all test results and the known problems. This file
 has the rest: how to change the compiler, how to check a change, and what is next.
 
-State of 2 January 2027: patches 0001 to 0040 for LLVM 23.1.8, all tests in the
+State of 2 January 2027: patches 0001 to 0041 for LLVM 23.1.8, all tests in the
 README pass or are explained there, and nothing is half finished.
 
 ## Goal
@@ -225,7 +225,7 @@ Newer sources give other numbers, with the same compiler too.
      every column, and uses a jump table where gcc compares), `R_DrawMaskedColumn` 1.0, `R_DrawColumnFlat` 0.7,
      `R_DrawFuzzColumn` 0.6, `memchr` 0.5 (gcc uses `dbeq`), `R_LoadColorMap` 0.4, and the division library about 1.2.
      `R_DrawColumnSprite` is as fast as with gcc for each pixel.
-   - **Next step:** the `switch` change below, then `deflate_slow` in zlib (5.5% slower than gcc), then the Linux test
+   - **Next step:** `deflate_slow` in zlib (5.5% slower than gcc), then the Linux test
      at the end of this list. After that `inflate_fast` (10.9%) and the matrix functions of CoreMark (together 15% slower, 59% of its gap). `longest_match` is as fast as with gcc since
      patch 0040, and so is `bcmp` in the run-time library, once the library is built with that patch.
    - `joinLoopExit`, `changeLoopBranch` and `keepZeros` in `M68kPeephole.cpp` make the ends of loops. A loop with only one or two
@@ -238,13 +238,9 @@ Newer sources give other numbers, with the same compiler too.
    - Multiplication by a constant: `MulByConstant` in `M68kISelLowering.cpp` searches for the cheapest shifts and additions
      on the 68000 and 68010 and compares them with `mulu`, `muls` (38 + 2n cycles) and the long sequence. The 68020 and
      later still use LLVM's rule with two shifts; they shift by any count in the same time and need their own numbers.
-   - A `switch` whose cases are a linear function, and whose `default` has the value of the next case (0 -> 0, 1 -> 40,
-     2 -> 80, default 0), subtracts 1 from the index and adds 40 to the result. Both are not needed.
-     **Planned.** Test: `switch (n) { case 1: return 40; case 2: return 80; case 3: return 120; default: return 0; }` with
-     an `unsigned char n` and an `unsigned short` result. It should become the code of `n < 4 ? n * 40 : 0`:
-     - LLVM's `SimplifyCFG.cpp` makes the table index `n - 1` and the value `index * 40 + 40`. If the line through the
-       cases also gives the default value for the next index below or above them, that index can be included. Without the
-       subtraction and the addition the code is 12 cycles and 6 bytes smaller on the 68000.
+   - A `switch` with the cases 1, 2, 3 ... whose results and `default` are on one line (1 -> 40, 2 -> 80, default 0) uses
+     the index directly: `doesDefaultExtendLinearMap` in `SimplifyCFG.cpp`. No benchmark has such a `switch`. Cases that begin
+     elsewhere, or a default next to the last case, still get the subtraction.
    - Ideas: a register copy that must keep the flags goes through the stack (`copyPhysReg`), also where the flags come
      from the same value, so that `move.l` would set them again; memory operands for `muls` and `mulu`, the CRC and inflate loops of zlib
      (zlib is 12% to 21% slower than with gcc).

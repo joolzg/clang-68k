@@ -173,13 +173,14 @@ for calls in loops.
 | 0038 | Slow multiplications by constants on the 68000 and 68010: now the fastest mix of shifts and additions, or `mulu` or `muls`, by their cycles; `x*160` takes 32 in place of 44. Loops such as `while ((*d++ = *s++))` copy with `move.b (a0)+,(a1)+` |
 | 0039 | An unneeded register when a value becomes wider: `n * 40` with an 8-bit `n` and a 16-bit result saved and restored `%d2`, about 28 cycles on the 68000 |
 | 0040 | Slow loop ends: `dbcc` with a condition (`dbeq`, `dbls` ...) was never used, and `dbra` only for counters that fit in 16 bits. Words that a loop loads with zeros above them were cleared again in every pass. The branch distance of `dbeq` and the others was not checked in assembly |
+| 0041 | A `switch` with the cases 1, 2, 3 ... and results in a straight line subtracted 1 from the index and added an offset to the result, also where the `default` result made both unnecessary |
 
-They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0040 has
+They come with regression tests, except 0001 and 0007. None of 0002 to 0024, 0026 to 0041 has
 been submitted upstream.
 
 ## Test results
 
-- LLVM's M68k code generation, assembler and disassembler tests: 255 of 255 pass, and one test of the optimizer. The expected
+- LLVM's M68k code generation, assembler and disassembler tests: 255 of 255 pass, and two tests of the optimizer. The expected
   output of most of them was regenerated, because the code and the comment character
   are different now.
 - `tests/run.sh`, compared with gcc under qemu at -O0, -O1, -O2, -Os and -O2 -g for
@@ -233,7 +234,7 @@ of the GCC programs at -O2 and -Os for each CPU.
 
 `tests/random-int.py` makes random programs with 8 to 64-bit arithmetic and compares them with the compiler of the
 PC. It also checks the code with LLVM's verifier, which finds mistakes that do not change the result of the program.
-It found the bugs of patches 0030 and 0035. With patch 0040, 4400 programs for the 68000, 68020, 68040 and three
+It found the bugs of patches 0030 and 0035. With patch 0041, 4400 programs for the 68000, 68020, 68040 and three
 ColdFire CPUs at -O0 to -O3 and -Os give no difference.
 
 ColdFire was tested with qemu, against gcc:

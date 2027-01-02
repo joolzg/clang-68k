@@ -1,0 +1,178 @@
+From 5b4b96bce140f1361ff9386e14804022a78a5ae2 Mon Sep 17 00:00:00 2001
+From: Julian Gardner <1132664+joolzg@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 01:07:29 +0100
+Subject: [PATCH] [SimplifyCFG] Use the index of a linear switch directly if
+ the default fits
+
+The cases 1, 2, 3 ... got the index n - 1 and the value (n - 1) * 40 + 40. If
+the default result is also on the line, at 0, the table can begin there, and
+neither the subtraction nor the addition is needed: n < 4 ? n * 40 : 0.
+---
+ llvm/lib/Transforms/Utils/SimplifyCFG.cpp     | 45 +++++++++
+ .../SimplifyCFG/M68k/switch-linear.ll         | 91 +++++++++++++++++++
+ 2 files changed, 136 insertions(+)
+ create mode 100644 llvm/test/Transforms/SimplifyCFG/M68k/switch-linear.ll
+
+diff --git a/llvm/lib/Transforms/Utils/SimplifyCFG.cpp b/llvm/lib/Transforms/Utils/SimplifyCFG.cpp
+index 308503666..0bca2dbc8 100644
+--- a/llvm/lib/Transforms/Utils/SimplifyCFG.cpp
++++ b/llvm/lib/Transforms/Utils/SimplifyCFG.cpp
+@@ -7272,6 +7272,48 @@ static bool shouldUseSwitchConditionAsTableIndex(
+   });
+ }
+ 
++/// Return true if the cases are 1, 2, 3 ... without holes, and the default
++/// result continues every result to case 0 in a straight line, such as
++/// 1 -> 40, 2 -> 80, 3 -> 120, default 0. Then case 0 can be part of a linear
++/// map, which needs neither a subtraction from the index nor an offset.
++static bool doesDefaultExtendLinearMap(
++    const ConstantInt &MinCaseVal, const ConstantInt &MaxCaseVal,
++    ArrayRef<PHINode *> PHIs,
++    const SmallDenseMap<PHINode *,
++                        SmallVector<std::pair<ConstantInt *, Constant *>, 4>>
++        &ResultLists,
++    const SmallDenseMap<PHINode *, Constant *> &DefaultResults) {
++  if (!MinCaseVal.isOne())
++    return false;
++  return all_of(PHIs, [&](PHINode *PHI) {
++    const auto &Results = ResultLists.find(PHI)->second;
++    auto It = DefaultResults.find(PHI);
++    auto *Default = It == DefaultResults.end()
++                        ? nullptr
++                        : dyn_cast<ConstantInt>(It->second);
++    if (!Default || MaxCaseVal.getValue() != Results.size())
++      return false;
++    // reuseTableCompare needs a table without the default result.
++    if (any_of(PHI->users(), [](const User *U) { return isa<ICmpInst>(U); }))
++      return false;
++    auto First = find_if(Results, [](const auto &Result) {
++      return Result.first->isOne();
++    });
++    auto *FirstVal = dyn_cast<ConstantInt>(First->second);
++    if (!FirstVal)
++      return false;
++    unsigned Width = Default->getBitWidth();
++    APInt Multiplier = FirstVal->getValue() - Default->getValue();
++    return all_of(Results, [&](const auto &Result) {
++      auto *Val = dyn_cast<ConstantInt>(Result.second);
++      return Val && Val->getValue() ==
++                        Default->getValue() +
++                            Multiplier *
++                                Result.first->getValue().zextOrTrunc(Width);
++    });
++  });
++}
++
+ /// Try to reuse the switch table index compare. Following pattern:
+ /// \code
+ ///     if (idx < tablesize)
+@@ -7435,6 +7477,9 @@ static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
+ 
+   bool UseSwitchConditionAsTableIndex = shouldUseSwitchConditionAsTableIndex(
+       *MinCaseVal, *MaxCaseVal, HasDefaultResults, ResultTypes, DL, TTI);
++  if (!UseSwitchConditionAsTableIndex && HasDefaultResults)
++    UseSwitchConditionAsTableIndex = doesDefaultExtendLinearMap(
++        *MinCaseVal, *MaxCaseVal, PHIs, ResultLists, DefaultResults);
+   uint64_t TableSize;
+   ConstantInt *TableIndexOffset;
+   if (UseSwitchConditionAsTableIndex) {
+diff --git a/llvm/test/Transforms/SimplifyCFG/M68k/switch-linear.ll b/llvm/test/Transforms/SimplifyCFG/M68k/switch-linear.ll
+new file mode 100644
+index 000000000..c8d186299
+--- /dev/null
++++ b/llvm/test/Transforms/SimplifyCFG/M68k/switch-linear.ll
+@@ -0,0 +1,91 @@
++; RUN: opt < %s -mtriple=m68k -mcpu=M68000 -passes='simplifycfg<switch-to-lookup>' -S | FileCheck %s
++
++; The default result continues the results of 1, 2, 3 to 0 in a straight line.
++; The index and the result need no offset.
++
++define i16 @from_zero(i8 %n) {
++; CHECK-LABEL: @from_zero(
++; CHECK-NOT:     {{sub|add}}
++; CHECK:         icmp ult i8 %n, 4
++; CHECK:         mul {{.*}}i16 %{{.*}}, 40
++; CHECK-NOT:     add
++; CHECK:         ret i16
++entry:
++  switch i8 %n, label %exit [
++    i8 1, label %c1
++    i8 2, label %c2
++    i8 3, label %c3
++  ]
++
++c1:
++  br label %exit
++
++c2:
++  br label %exit
++
++c3:
++  br label %exit
++
++exit:
++  %r = phi i16 [ 0, %entry ], [ 40, %c1 ], [ 80, %c2 ], [ 120, %c3 ]
++  ret i16 %r
++}
++
++define i32 @with_offset(i16 %n) {
++; CHECK-LABEL: @with_offset(
++; CHECK-NOT:     sub
++; CHECK:         icmp ult i16 %n, 5
++; CHECK:         mul {{.*}}i32 %{{.*}}, 100
++; CHECK:         add {{.*}}, 7
++; CHECK:         ret i32
++entry:
++  switch i16 %n, label %exit [
++    i16 1, label %c1
++    i16 2, label %c2
++    i16 3, label %c3
++    i16 4, label %c4
++  ]
++
++c1:
++  br label %exit
++
++c2:
++  br label %exit
++
++c3:
++  br label %exit
++
++c4:
++  br label %exit
++
++exit:
++  %r = phi i32 [ 7, %entry ], [ 107, %c1 ], [ 207, %c2 ], [ 307, %c3 ], [ 407, %c4 ]
++  ret i32 %r
++}
++
++; The default result is not on the line.
++define i16 @other_default(i8 %n) {
++; CHECK-LABEL: @other_default(
++; CHECK:         sub i8 %n, 1
++; CHECK:         icmp ult i8 %{{.*}}, 3
++; CHECK:         ret i16
++entry:
++  switch i8 %n, label %exit [
++    i8 1, label %c1
++    i8 2, label %c2
++    i8 3, label %c3
++  ]
++
++c1:
++  br label %exit
++
++c2:
++  br label %exit
++
++c3:
++  br label %exit
++
++exit:
++  %r = phi i16 [ 5, %entry ], [ 40, %c1 ], [ 80, %c2 ], [ 120, %c3 ]
++  ret i16 %r
++}
+-- 
+2.53.0
+

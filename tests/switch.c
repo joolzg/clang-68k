@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
-/* Jump tables: forwards, backwards in a loop, and in a function of more than 32 KB */
+/* Jump tables: forwards, backwards in a loop, and in a function of more than 32 KB; results in a straight line */
 extern void abort(void);
 static int trace;
 __attribute__((noinline)) static int forward(unsigned char c) {
@@ -57,7 +57,75 @@ __attribute__((noinline)) static int large(int i) {
     }
   return r;
 }
+/* The results are a straight line, which also goes through the default result or misses it. */
+__attribute__((noinline)) static unsigned short line(unsigned char n) {
+  switch (n) {
+  case 1: return 40;
+  case 2: return 80;
+  case 3: return 120;
+  }
+  return 0;
+}
+__attribute__((noinline)) static long raised(short n) {
+  switch (n) {
+  case 1: return 107;
+  case 2: return 207;
+  case 3: return 307;
+  case 4: return 407;
+  }
+  return 7;
+}
+__attribute__((noinline)) static int down(signed char n) {
+  switch (n) {
+  case 1: return -3;
+  case 2: return -6;
+  case 3: return -9;
+  }
+  return 0;
+}
+__attribute__((noinline)) static unsigned char byte(long n) {
+  switch (n) {
+  case 1: return 100;
+  case 2: return 200;
+  case 3: return 44;
+  case 4: return 144;
+  }
+  return 0;
+}
+__attribute__((noinline)) static int same(int n) {
+  switch (n) {
+  case 1: return 9;
+  case 2: return 9;
+  case 3: return 9;
+  }
+  return 9;
+}
+__attribute__((noinline)) static unsigned short missed(unsigned char n) {
+  switch (n) {
+  case 1: return 40;
+  case 2: return 80;
+  case 3: return 120;
+  }
+  return 5;
+}
+__attribute__((noinline)) static int later(int n) {
+  switch (n) {
+  case 2: return 80;
+  case 3: return 120;
+  case 4: return 160;
+  }
+  return 40;
+}
+__attribute__((noinline)) static int longlong(long long n) {
+  switch (n) {
+  case 1: return 11;
+  case 2: return 22;
+  case 3: return 33;
+  }
+  return 0;
+}
 int main(void) {
+  long n;
   static const short want[12] = {-1, -1, -1, 30, 41, 52, 63, 74, -1, 95, 106, -1};
   static const signed char program[] = {1, 2, 3, 1, 4, 7, 6, 5, 9, 0};
   int i;
@@ -68,5 +136,14 @@ int main(void) {
   if (wide(-3) != 1 || wide(-2) != -6 || wide(-1) != -33 || wide(0) != -14 || wide(1) != -20 || wide(2) != -11 ||
       wide(3) != 4 || wide(4) != 1 || wide(0x100000000LL) != 1) abort();
   if (large(6) != 347 || large(-1) != 0) abort();
+  for (n = -300; n < 300; n++) {
+    unsigned char u = n;
+    signed char s = n;
+    if (line(n) != (u < 4 ? u * 40 : 0) || missed(n) != (u > 0 && u < 4 ? u * 40 : 5)) abort();
+    if (raised(n) != (n > 0 && n < 5 ? n * 100 + 7 : 7) || down(n) != (s > 0 && s < 4 ? s * -3 : 0)) abort();
+    if (byte(n) != (n > 0 && n < 5 ? (n * 100 & 255) : 0) || same(n) != 9) abort();
+    if (later(n) != (n > 1 && n < 5 ? n * 40 : 40) || longlong(n) != (n > 0 && n < 4 ? n * 11 : 0)) abort();
+  }
+  if (byte(65537) != 0 || byte(0x1000002) != 0 || longlong(0x100000001LL) != 0) abort();
   return 0;
 }
